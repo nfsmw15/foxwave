@@ -126,6 +126,7 @@ export const api = {
   setUserVolume: (client: number, uid: string, volume: number) =>
     invoke<void>("set_user_volume", { client, uid, volume }),
   audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
+  setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
 };
 
 export interface Handlers {

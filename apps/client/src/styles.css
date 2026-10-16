@@ -347,6 +347,19 @@ input[type="range"] {
   flex: 1;
   height: 12px;
 }
+.toggle-test {
+  white-space: nowrap;
+}
+.toggle-test.on {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #10301e;
+}
+.hint {
+  margin: -4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
 
 .menu {
   position: fixed;

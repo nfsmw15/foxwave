@@ -5,7 +5,7 @@ mod settings;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -157,6 +157,8 @@ pub struct App {
     conn: Mutex<Option<Active>>,
     generation: AtomicU64,
     audio: Mutex<Option<AudioEngine>>,
+    /// Microphone test active; reapplied when the engine restarts.
+    loopback: AtomicBool,
     speaking: Mutex<HashMap<ClientId, Instant>>,
 }
 
@@ -187,6 +189,7 @@ impl App {
             conn: Mutex::new(None),
             generation: AtomicU64::new(0),
             audio: Mutex::new(None),
+            loopback: AtomicBool::new(false),
             speaking: Mutex::new(HashMap::new()),
         })
     }
@@ -271,6 +274,7 @@ impl App {
                 for (id, v) in volumes {
                     engine.set_user_volume(id, v);
                 }
+                engine.set_loopback(self.loopback.load(Ordering::Relaxed));
                 *self.audio.lock().unwrap() = Some(engine);
             }
             Err(e) => {
@@ -628,6 +632,14 @@ fn set_user_volume(app: AppState, client: ClientId, uid: String, volume: f32) {
     app.save_settings_file();
 }
 
+#[tauri::command]
+fn set_loopback(app: AppState, on: bool) {
+    app.loopback.store(on, Ordering::Relaxed);
+    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+        audio.set_loopback(on);
+    }
+}
+
 /// Opens the audio devices without a connection so the settings dialog can show the input level.
 #[tauri::command]
 fn audio_preview(app: AppState, on: bool) {
@@ -685,6 +697,7 @@ pub fn run() {
             set_voice_state,
             set_ptt,
             set_user_volume,
+            set_loopback,
             audio_preview
         ])
         .run(tauri::generate_context!())

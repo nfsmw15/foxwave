@@ -22,6 +22,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 960; // 20 ms
 /// Mark set on the last packet of a transmission.
 pub const FLAG_END: u8 = 1;
+/// Speaker slot used to play back one's own voice in loopback mode.
+const LOOPBACK_ID: u32 = u32::MAX;
 
 /// Start playback once this many frames are buffered (absorbs network jitter).
 const JITTER_PRIME_FRAMES: usize = 2;
@@ -115,6 +117,8 @@ struct Controls {
     /// Loudness of the last captured frame, for level meters.
     input_level_db: AtomicF32,
     transmitting: AtomicBool,
+    /// Play encoded frames locally instead of sending them (microphone test).
+    loopback: AtomicBool,
     running: AtomicBool,
 }
 
@@ -182,6 +186,22 @@ struct Playback {
 }
 
 impl Playback {
+    fn push(&mut self, from: u32, seq: u16, flags: u8, opus: &[u8]) {
+        if !self.speakers.contains_key(&from) {
+            let volume = self.volumes.get(&from).copied().unwrap_or(1.0);
+            match Speaker::new(volume) {
+                Ok(s) => {
+                    self.speakers.insert(from, s);
+                }
+                Err(e) => {
+                    tracing::warn!("opus decoder: {e}");
+                    return;
+                }
+            }
+        }
+        self.speakers.get_mut(&from).expect("inserted above").push(seq, flags, opus);
+    }
+
     /// Mixes `out.len()` samples at 48 kHz.
     fn mix(&mut self, out: &mut [f32], master: f32) {
         out.fill(0.0);
@@ -229,6 +249,7 @@ impl AudioEngine {
             deafened: AtomicBool::new(false),
             input_level_db: AtomicF32::new(-100.0),
             transmitting: AtomicBool::new(false),
+            loopback: AtomicBool::new(false),
             running: AtomicBool::new(true),
         });
         let playback = Arc::new(Mutex::new(Playback::default()));
@@ -261,9 +282,10 @@ impl AudioEngine {
 
         let encoder_thread = {
             let controls = controls.clone();
+            let playback = playback.clone();
             thread::Builder::new()
                 .name("audio-encoder".into())
-                .spawn(move || encoder_loop(controls, captured, on_frame))?
+                .spawn(move || encoder_loop(controls, captured, playback, on_frame))?
         };
 
         Ok(Self {
@@ -278,20 +300,15 @@ impl AudioEngine {
         if self.controls.deafened.load(Ordering::Relaxed) {
             return;
         }
-        let mut pb = self.playback.lock().unwrap();
-        let volume = pb.volumes.get(&from).copied().unwrap_or(1.0);
-        if !pb.speakers.contains_key(&from) {
-            match Speaker::new(volume) {
-                Ok(s) => {
-                    pb.speakers.insert(from, s);
-                }
-                Err(e) => {
-                    tracing::warn!("opus decoder: {e}");
-                    return;
-                }
-            }
+        self.playback.lock().unwrap().push(from, seq, flags, opus);
+    }
+
+    /// Microphone test: hear yourself exactly as others would, nothing is sent.
+    pub fn set_loopback(&self, on: bool) {
+        self.controls.loopback.store(on, Ordering::Relaxed);
+        if !on {
+            self.playback.lock().unwrap().speakers.remove(&LOOPBACK_ID);
         }
-        pb.speakers.get_mut(&from).expect("inserted above").push(seq, flags, opus);
     }
 
     pub fn remove_speaker(&self, id: u32) {
@@ -378,26 +395,57 @@ fn open_streams(
 
     let in_cfg = input.default_input_config().context("Mikrofon-Konfiguration")?;
     let out_cfg = output.default_output_config().context("Lautsprecher-Konfiguration")?;
+    let (in_stream_cfg, out_stream_cfg) = (stream_config(&in_cfg), stream_config(&out_cfg));
 
     let in_stream = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), captured.clone()),
-        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), captured.clone()),
-        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), captured.clone()),
-        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), captured.clone()),
-        SampleFormat::F64 => build_input::<f64>(&input, in_cfg.config(), captured.clone()),
+        SampleFormat::F32 => build_input::<f32>(&input, in_stream_cfg, captured.clone()),
+        SampleFormat::I16 => build_input::<i16>(&input, in_stream_cfg, captured.clone()),
+        SampleFormat::I32 => build_input::<i32>(&input, in_stream_cfg, captured.clone()),
+        SampleFormat::U16 => build_input::<u16>(&input, in_stream_cfg, captured.clone()),
+        SampleFormat::F64 => build_input::<f64>(&input, in_stream_cfg, captured.clone()),
         f => Err(anyhow!("Mikrofon-Format {f:?} wird nicht unterstützt")),
     }?;
     let out_stream = match out_cfg.sample_format() {
-        SampleFormat::F32 => build_output::<f32>(&output, out_cfg.config(), controls.clone(), playback.clone()),
-        SampleFormat::I16 => build_output::<i16>(&output, out_cfg.config(), controls.clone(), playback.clone()),
-        SampleFormat::I32 => build_output::<i32>(&output, out_cfg.config(), controls.clone(), playback.clone()),
-        SampleFormat::U16 => build_output::<u16>(&output, out_cfg.config(), controls.clone(), playback.clone()),
-        SampleFormat::F64 => build_output::<f64>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        SampleFormat::F32 => build_output::<f32>(&output, out_stream_cfg, controls.clone(), playback.clone()),
+        SampleFormat::I16 => build_output::<i16>(&output, out_stream_cfg, controls.clone(), playback.clone()),
+        SampleFormat::I32 => build_output::<i32>(&output, out_stream_cfg, controls.clone(), playback.clone()),
+        SampleFormat::U16 => build_output::<u16>(&output, out_stream_cfg, controls.clone(), playback.clone()),
+        SampleFormat::F64 => build_output::<f64>(&output, out_stream_cfg, controls.clone(), playback.clone()),
         f => Err(anyhow!("Lautsprecher-Format {f:?} wird nicht unterstützt")),
     }?;
     in_stream.play().context("Mikrofon starten")?;
     out_stream.play().context("Lautsprecher starten")?;
     Ok((in_stream, out_stream))
+}
+
+/// Device default config with a fixed ~20 ms buffer where the device allows it.
+/// Some backends (e.g. PipeWire via ALSA in remote sessions) default to buffers
+/// so small that playback underruns constantly.
+fn stream_config(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let mut cfg = supported.config();
+    if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
+        let want = cfg.sample_rate / 50;
+        cfg.buffer_size = cpal::BufferSize::Fixed(want.clamp(min, max.max(min)));
+    }
+    cfg
+}
+
+/// Error callback that logs the first error and then at most one summary per 10 s.
+fn throttled_error(what: &'static str) -> impl FnMut(cpal::Error) + Send + 'static {
+    let mut last: Option<Instant> = None;
+    let mut suppressed = 0u64;
+    move |e| match last {
+        Some(t) if t.elapsed() < Duration::from_secs(10) => suppressed += 1,
+        _ => {
+            if suppressed > 0 {
+                tracing::warn!("{what}: {e} (+{suppressed} weitere in den letzten 10 s)");
+            } else {
+                tracing::warn!("{what}: {e}");
+            }
+            suppressed = 0;
+            last = Some(Instant::now());
+        }
+    }
 }
 
 fn build_input<T>(
@@ -431,7 +479,7 @@ where
                 buf.drain(..excess);
             }
         },
-        |e| tracing::error!("Mikrofon-Fehler: {e}"),
+        throttled_error("Mikrofon"),
         None,
     )?;
     Ok(stream)
@@ -469,14 +517,18 @@ where
                 }
             }
         },
-        |e| tracing::error!("Lautsprecher-Fehler: {e}"),
+        throttled_error("Lautsprecher"),
         None,
     )?;
     Ok(stream)
 }
 
-fn encoder_loop<F>(controls: Arc<Controls>, captured: Arc<Mutex<VecDeque<f32>>>, mut on_frame: F)
-where
+fn encoder_loop<F>(
+    controls: Arc<Controls>,
+    captured: Arc<Mutex<VecDeque<f32>>>,
+    playback: Arc<Mutex<Playback>>,
+    mut on_frame: F,
+) where
     F: FnMut(EncodedFrame<'_>),
 {
     let mut encoder = match opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip) {
@@ -537,7 +589,9 @@ where
                 last_voice.is_some_and(|t| t.elapsed() < VAD_HANGOVER)
             }
         };
-        let sending = wants && !controls.muted.load(Ordering::Relaxed);
+        let loopback = controls.loopback.load(Ordering::Relaxed);
+        // Muting must not silence the microphone test.
+        let sending = wants && (loopback || !controls.muted.load(Ordering::Relaxed));
         controls.transmitting.store(sending, Ordering::Relaxed);
 
         if sending || was_sending {
@@ -546,6 +600,10 @@ where
                 frame.fill(0.0);
             }
             match encoder.encode_float(&frame, &mut packet) {
+                Ok(n) if loopback => {
+                    playback.lock().unwrap().push(LOOPBACK_ID, seq, flags, &packet[..n]);
+                    seq = seq.wrapping_add(1);
+                }
                 Ok(n) => {
                     on_frame(EncodedFrame {
                         seq,

@@ -36,6 +36,7 @@ export function SettingsDialog(p: {
   const [s, setS] = useState<Settings>(p.settings);
   const [devices, setDevices] = useState<{ inputs: Device[]; outputs: Device[] }>({ inputs: [], outputs: [] });
   const [recording, setRecording] = useState(false);
+  const [loopback, setLoopback] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,9 +44,15 @@ export function SettingsDialog(p: {
     // Open the microphone so the level meter works while not connected.
     api.audioPreview(true);
     return () => {
+      api.setLoopback(false);
       api.audioPreview(false);
     };
   }, []);
+
+  const toggleLoopback = (on: boolean) => {
+    setLoopback(on);
+    api.setLoopback(on).catch((e) => setError(errorText(e)));
+  };
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((old) => ({ ...old, [k]: v }));
 
@@ -150,7 +157,17 @@ export function SettingsDialog(p: {
         <div className="meter-row">
           <span>Pegel</span>
           <LevelMeter db={p.level} threshold={s.transmit_mode === "voice_activation" ? s.vad_threshold_db : null} />
+          <button className={loopback ? "toggle-test on" : "toggle-test"} onClick={() => toggleLoopback(!loopback)}>
+            {loopback ? "Test beenden" : "Mich selbst hören"}
+          </button>
         </div>
+        {loopback && (
+          <p className="hint">
+            Du hörst dich so, wie andere dich hören, nur leicht verzögert. Es wird nichts an den Server gesendet.
+            Kopfhörer verwenden, sonst gibt es Rückkopplungen.
+            {s.transmit_mode === "push_to_talk" && ` Zum Sprechen ${s.ptt_shortcut} gedrückt halten.`}
+          </p>
+        )}
         <label className="check">
           <input
             type="checkbox"
