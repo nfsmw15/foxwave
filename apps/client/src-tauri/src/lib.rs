@@ -1,0 +1,692 @@
+//! Tauri client: owns the server connection and audio engine and mirrors the
+//! server state to the web UI through events.
+
+mod settings;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use voicechat_audio::{AudioEngine, FLAG_END};
+use voicechat_client_core::protocol::*;
+use voicechat_client_core::{connect, ConnectError, Event, Identity, Session};
+
+use settings::{load_json, save_json, Settings, TransmitMode};
+
+/// A voice packet keeps its sender marked as speaking for this long.
+const SPEAKING_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Serialize)]
+struct GroupView {
+    id: GroupId,
+    name: String,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct PermView {
+    talk: bool,
+    send_text: bool,
+    create_channel: bool,
+    edit_channel: bool,
+    delete_channel: bool,
+    move_clients: bool,
+    kick_clients: bool,
+    assign_groups: bool,
+}
+
+impl From<Permissions> for PermView {
+    fn from(p: Permissions) -> Self {
+        Self {
+            talk: p.contains(Permissions::TALK),
+            send_text: p.contains(Permissions::SEND_TEXT),
+            create_channel: p.contains(Permissions::CREATE_CHANNEL),
+            edit_channel: p.contains(Permissions::EDIT_CHANNEL),
+            delete_channel: p.contains(Permissions::DELETE_CHANNEL),
+            move_clients: p.contains(Permissions::MOVE_CLIENTS),
+            kick_clients: p.contains(Permissions::KICK_CLIENTS),
+            assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
+        }
+    }
+}
+
+/// Everything the UI needs to render the server view.
+#[derive(Clone, Default, Serialize)]
+struct Snapshot {
+    connected: bool,
+    address: String,
+    fingerprint: String,
+    server_name: String,
+    welcome_message: String,
+    my_id: ClientId,
+    default_channel: ChannelId,
+    channels: Vec<ChannelInfo>,
+    clients: Vec<ClientInfo>,
+    groups: Vec<GroupView>,
+    perms: PermView,
+}
+
+#[derive(Clone, Serialize)]
+struct ChatEvent {
+    target: TextTarget,
+    from: ClientId,
+    from_name: String,
+    text: String,
+    time_ms: u64,
+    system: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct Notice {
+    level: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Devices {
+    inputs: Vec<DeviceView>,
+    outputs: Vec<DeviceView>,
+}
+
+#[derive(Serialize)]
+struct DeviceView {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct Bootstrap {
+    settings: Settings,
+    uid: String,
+    snapshot: Snapshot,
+}
+
+struct Active {
+    generation: u64,
+    session: Session,
+    address: String,
+    server_name: String,
+    welcome_message: String,
+    my_id: ClientId,
+    default_channel: ChannelId,
+    channels: BTreeMap<ChannelId, ChannelInfo>,
+    clients: BTreeMap<ClientId, ClientInfo>,
+    groups: BTreeMap<GroupId, GroupInfo>,
+}
+
+impl Active {
+    fn snapshot(&self) -> Snapshot {
+        let my_group = self.clients.get(&self.my_id).map(|c| c.group);
+        let perms = my_group
+            .and_then(|g| self.groups.get(&g))
+            .map(|g| g.permissions)
+            .unwrap_or_default();
+        Snapshot {
+            connected: true,
+            address: self.address.clone(),
+            fingerprint: self.session.fingerprint.clone(),
+            server_name: self.server_name.clone(),
+            welcome_message: self.welcome_message.clone(),
+            my_id: self.my_id,
+            default_channel: self.default_channel,
+            channels: self.channels.values().cloned().collect(),
+            clients: self.clients.values().cloned().collect(),
+            groups: self
+                .groups
+                .values()
+                .map(|g| GroupView {
+                    id: g.id,
+                    name: g.name.clone(),
+                })
+                .collect(),
+            perms: perms.into(),
+        }
+    }
+}
+
+pub struct App {
+    handle: AppHandle,
+    identity: Identity,
+    dir: PathBuf,
+    settings: Mutex<Settings>,
+    /// Pinned certificate fingerprints by server address.
+    known_servers: Mutex<HashMap<String, String>>,
+    conn: Mutex<Option<Active>>,
+    generation: AtomicU64,
+    audio: Mutex<Option<AudioEngine>>,
+    speaking: Mutex<HashMap<ClientId, Instant>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn server_key(address: &str) -> String {
+    address.trim().to_lowercase()
+}
+
+impl App {
+    fn new(handle: AppHandle) -> anyhow::Result<Self> {
+        let dir = handle.path().app_config_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let identity = Identity::load_or_create(&dir.join("identity.key"))?;
+        let settings: Settings = load_json(&dir.join("settings.json"));
+        let known_servers = load_json(&dir.join("known_servers.json"));
+        Ok(Self {
+            handle,
+            identity,
+            dir,
+            settings: Mutex::new(settings),
+            known_servers: Mutex::new(known_servers),
+            conn: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            audio: Mutex::new(None),
+            speaking: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(e) = self.handle.emit(event, payload) {
+            tracing::warn!("emit {event}: {e}");
+        }
+    }
+
+    fn notice(&self, level: &'static str, text: impl Into<String>) {
+        self.emit("notice", Notice { level, text: text.into() });
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Active::snapshot)
+            .unwrap_or_default()
+    }
+
+    fn emit_snapshot(&self) {
+        let snap = self.snapshot();
+        self.emit("snapshot", snap);
+    }
+
+    fn system_chat(&self, text: String) {
+        self.emit(
+            "chat",
+            ChatEvent {
+                target: TextTarget::Server,
+                from: 0,
+                from_name: String::new(),
+                text,
+                time_ms: now_ms(),
+                system: true,
+            },
+        );
+    }
+
+    fn save_settings_file(&self) {
+        let settings = self.settings.lock().unwrap().clone();
+        if let Err(e) = save_json(&self.dir.join("settings.json"), &settings) {
+            self.notice("error", format!("Einstellungen nicht gespeichert: {e:#}"));
+        }
+    }
+
+    /// (Re)starts the audio engine, sending voice to the current session if any.
+    /// Lock order everywhere is conn -> audio, so `audio` is never held while taking `conn`.
+    fn start_audio(&self) {
+        // Release the devices before reopening them.
+        let old = self.audio.lock().unwrap().take();
+        drop(old);
+        let settings = self.settings.lock().unwrap().clone();
+        let (session, me, volumes) = {
+            let conn = self.conn.lock().unwrap();
+            match conn.as_ref() {
+                Some(a) => {
+                    let volumes: Vec<(ClientId, f32)> = a
+                        .clients
+                        .values()
+                        .filter_map(|c| settings.user_volumes.get(&c.uid).map(|v| (c.id, *v)))
+                        .collect();
+                    (Some(a.session.clone()), a.clients.get(&a.my_id).cloned(), volumes)
+                }
+                None => (None, None, Vec::new()),
+            }
+        };
+        let engine = AudioEngine::start(&settings.audio(), move |frame| {
+            if let Some(s) = &session {
+                let _ = s.send_voice(frame.seq, frame.flags, frame.opus);
+            }
+        });
+        match engine {
+            Ok(engine) => {
+                if let Some(me) = me {
+                    engine.set_muted(me.muted);
+                    engine.set_deafened(me.deafened);
+                }
+                for (id, v) in volumes {
+                    engine.set_user_volume(id, v);
+                }
+                *self.audio.lock().unwrap() = Some(engine);
+            }
+            Err(e) => {
+                self.notice("error", format!("Audio konnte nicht gestartet werden: {e:#}"));
+            }
+        }
+    }
+
+    fn stop_audio(&self) {
+        *self.audio.lock().unwrap() = None;
+        self.speaking.lock().unwrap().clear();
+    }
+
+    async fn connect(self: &Arc<Self>, address: String, nickname: String) -> Result<(), String> {
+        self.disconnect();
+        let address = address.trim().to_string();
+        let key = server_key(&address);
+        let pinned = self.known_servers.lock().unwrap().get(&key).cloned();
+        let connected = connect(&address, &nickname, &self.identity, pinned.as_deref())
+            .await
+            .map_err(|e| match e {
+                ConnectError::FingerprintMismatch { actual, .. } => format!("FINGERPRINT_MISMATCH:{actual}"),
+                other => format!("{other:#}"),
+            })?;
+
+        if pinned.is_none() {
+            let mut known = self.known_servers.lock().unwrap();
+            known.insert(key, connected.session.fingerprint.clone());
+            if let Err(e) = save_json(&self.dir.join("known_servers.json"), &*known) {
+                tracing::warn!("saving known servers: {e:#}");
+            }
+        }
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.nickname = nickname;
+            s.last_address = address.clone();
+        }
+        self.save_settings_file();
+
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let w = connected.welcome;
+        *self.conn.lock().unwrap() = Some(Active {
+            generation,
+            session: connected.session,
+            address,
+            server_name: w.server_name,
+            welcome_message: w.welcome_message.clone(),
+            my_id: w.your_id,
+            default_channel: w.default_channel,
+            channels: w.channels.into_iter().map(|c| (c.id, c)).collect(),
+            clients: w.clients.into_iter().map(|c| (c.id, c)).collect(),
+            groups: w.groups.into_iter().map(|g| (g.id, g)).collect(),
+        });
+        self.start_audio();
+        self.emit_snapshot();
+        if !w.welcome_message.is_empty() {
+            self.system_chat(w.welcome_message);
+        }
+
+        let app = self.clone();
+        let mut events = connected.events;
+        tauri::async_runtime::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                if !app.handle_event(generation, ev) {
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn disconnect(&self) {
+        let old = self.conn.lock().unwrap().take();
+        if let Some(a) = old {
+            a.session.close();
+            self.stop_audio();
+            self.emit_snapshot();
+        }
+    }
+
+    /// Returns false once this connection is gone.
+    fn handle_event(&self, generation: u64, ev: Event) -> bool {
+        match ev {
+            Event::Voice(p) => {
+                if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                    audio.push_packet(p.from, p.seq, p.flags, &p.payload);
+                }
+                let mut speaking = self.speaking.lock().unwrap();
+                if p.flags & FLAG_END != 0 {
+                    speaking.remove(&p.from);
+                } else {
+                    speaking.insert(p.from, Instant::now());
+                }
+                true
+            }
+            Event::Disconnected(reason) => {
+                let mut conn = self.conn.lock().unwrap();
+                if conn.as_ref().is_some_and(|a| a.generation == generation) {
+                    *conn = None;
+                    drop(conn);
+                    self.stop_audio();
+                    self.emit_snapshot();
+                    self.notice("error", format!("Verbindung getrennt: {reason}"));
+                }
+                false
+            }
+            Event::Message(msg) => self.handle_message(generation, msg),
+        }
+    }
+
+    fn handle_message(&self, generation: u64, msg: ServerMsg) -> bool {
+        let mut conn = self.conn.lock().unwrap();
+        let Some(a) = conn.as_mut().filter(|a| a.generation == generation) else {
+            return false;
+        };
+        let mut changed = true;
+        match msg {
+            ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => {
+                a.channels.insert(c.id, c);
+            }
+            ServerMsg::ChannelDeleted { id } => {
+                a.channels.remove(&id);
+            }
+            ServerMsg::ClientJoined(c) => {
+                let volume = self.settings.lock().unwrap().user_volumes.get(&c.uid).copied();
+                if let (Some(v), Some(audio)) = (volume, self.audio.lock().unwrap().as_ref()) {
+                    audio.set_user_volume(c.id, v);
+                }
+                self.system_chat(format!("{} hat den Server betreten", c.nickname));
+                a.clients.insert(c.id, c);
+            }
+            ServerMsg::ClientUpdated(c) => {
+                if let Some(old) = a.clients.get(&c.id) {
+                    if old.channel != c.channel {
+                        if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                            audio.remove_speaker(c.id);
+                        }
+                    }
+                }
+                a.clients.insert(c.id, c);
+            }
+            ServerMsg::ClientLeft { id, reason } => {
+                if let Some(c) = a.clients.remove(&id) {
+                    let how = match reason {
+                        LeaveReason::Kicked => "wurde gekickt",
+                        LeaveReason::Disconnected => "hat den Server verlassen",
+                    };
+                    self.system_chat(format!("{} {how}", c.nickname));
+                }
+                if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                    audio.remove_speaker(id);
+                }
+                self.speaking.lock().unwrap().remove(&id);
+            }
+            ServerMsg::Text {
+                from,
+                from_name,
+                target,
+                text,
+            } => {
+                changed = false;
+                self.emit(
+                    "chat",
+                    ChatEvent {
+                        target,
+                        from,
+                        from_name,
+                        text,
+                        time_ms: now_ms(),
+                        system: false,
+                    },
+                );
+            }
+            ServerMsg::Error { message, .. } => {
+                changed = false;
+                self.notice("error", message);
+            }
+            ServerMsg::Kicked { reason } => {
+                changed = false;
+                let text = if reason.is_empty() {
+                    "Du wurdest vom Server gekickt".to_string()
+                } else {
+                    format!("Du wurdest vom Server gekickt: {reason}")
+                };
+                self.notice("error", text);
+            }
+            ServerMsg::Challenge { .. } | ServerMsg::Welcome(_) | ServerMsg::Pong { .. } => {
+                changed = false;
+            }
+        }
+        let snap = changed.then(|| a.snapshot());
+        drop(conn);
+        if let Some(s) = snap {
+            self.emit("snapshot", s);
+        }
+        true
+    }
+
+    fn send(&self, msg: ClientMsg) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let a = conn.as_ref().ok_or("Nicht verbunden")?;
+        a.session.send(msg).map_err(|e| e.to_string())
+    }
+
+    fn set_voice_state(&self, muted: bool, deafened: bool) -> Result<(), String> {
+        if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+            audio.set_muted(muted);
+            audio.set_deafened(deafened);
+        }
+        self.send(ClientMsg::SetVoiceState { muted, deafened })
+    }
+
+    fn set_ptt(&self, pressed: bool) {
+        if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+            audio.set_ptt(pressed);
+        }
+    }
+
+    fn apply_settings(&self, new: Settings) -> Result<(), String> {
+        let old = std::mem::replace(&mut *self.settings.lock().unwrap(), new.clone());
+        self.save_settings_file();
+        let devices_changed = old.input_device != new.input_device || old.output_device != new.output_device;
+        let running = self.audio.lock().unwrap().is_some();
+        if running && devices_changed {
+            self.start_audio();
+        } else if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+            audio.apply(&new.audio());
+        }
+        self.register_ptt()
+    }
+
+    /// The global hotkey is only grabbed in push-to-talk mode, so the key
+    /// stays usable in other programs otherwise.
+    #[cfg(desktop)]
+    fn register_ptt(&self) -> Result<(), String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let (mode, shortcut) = {
+            let s = self.settings.lock().unwrap();
+            (s.transmit_mode, s.ptt_shortcut.clone())
+        };
+        let gs = self.handle.global_shortcut();
+        let _ = gs.unregister_all();
+        if mode != TransmitMode::PushToTalk || shortcut.trim().is_empty() {
+            return Ok(());
+        }
+        gs.register(shortcut.as_str())
+            .map_err(|e| format!("Push-to-Talk-Taste „{shortcut}“ konnte nicht registriert werden: {e}"))
+    }
+
+    #[cfg(mobile)]
+    fn register_ptt(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Periodically pushes speaking indicators and the input level to the UI.
+    async fn ticker(self: Arc<Self>) {
+        let mut last: Vec<ClientId> = Vec::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            let my_id = self.conn.lock().unwrap().as_ref().map(|a| a.my_id);
+            let (transmitting, level) = match self.audio.lock().unwrap().as_ref() {
+                Some(a) => (a.is_transmitting(), Some(a.input_level_db())),
+                None => (false, None),
+            };
+            let mut now: Vec<ClientId> = {
+                let mut speaking = self.speaking.lock().unwrap();
+                speaking.retain(|_, t| t.elapsed() < SPEAKING_TIMEOUT);
+                speaking.keys().copied().collect()
+            };
+            if let (true, Some(id)) = (transmitting, my_id) {
+                now.push(id);
+            }
+            now.sort_unstable();
+            if now != last {
+                self.emit("speaking", now.clone());
+                last = now;
+            }
+            if let Some(db) = level {
+                self.emit("level", db);
+            }
+        }
+    }
+}
+
+type AppState<'a> = State<'a, Arc<App>>;
+
+#[tauri::command]
+fn bootstrap(app: AppState) -> Bootstrap {
+    Bootstrap {
+        settings: app.settings.lock().unwrap().clone(),
+        uid: app.identity.uid(),
+        snapshot: app.snapshot(),
+    }
+}
+
+#[tauri::command]
+fn list_devices() -> Devices {
+    let d = voicechat_audio::list_devices();
+    let view = |v: Vec<voicechat_audio::DeviceInfo>| {
+        v.into_iter()
+            .map(|d| DeviceView { id: d.id, name: d.name })
+            .collect()
+    };
+    Devices {
+        inputs: view(d.inputs),
+        outputs: view(d.outputs),
+    }
+}
+
+#[tauri::command]
+fn save_settings(app: AppState, settings: Settings) -> Result<(), String> {
+    app.apply_settings(settings)
+}
+
+#[tauri::command]
+async fn connect_server(app: AppState<'_>, address: String, nickname: String) -> Result<(), String> {
+    let app = app.inner().clone();
+    app.connect(address, nickname).await
+}
+
+#[tauri::command]
+fn trust_fingerprint(app: AppState, address: String, fingerprint: String) -> Result<(), String> {
+    let mut known = app.known_servers.lock().unwrap();
+    known.insert(server_key(&address), fingerprint);
+    save_json(&app.dir.join("known_servers.json"), &*known).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn disconnect(app: AppState) {
+    app.disconnect();
+}
+
+#[tauri::command]
+fn send(app: AppState, msg: ClientMsg) -> Result<(), String> {
+    app.send(msg)
+}
+
+#[tauri::command]
+fn set_voice_state(app: AppState, muted: bool, deafened: bool) -> Result<(), String> {
+    app.set_voice_state(muted, deafened)
+}
+
+#[tauri::command]
+fn set_ptt(app: AppState, pressed: bool) {
+    app.set_ptt(pressed);
+}
+
+#[tauri::command]
+fn set_user_volume(app: AppState, client: ClientId, uid: String, volume: f32) {
+    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+        audio.set_user_volume(client, volume);
+    }
+    app.settings.lock().unwrap().user_volumes.insert(uid, volume);
+    app.save_settings_file();
+}
+
+/// Opens the audio devices without a connection so the settings dialog can show the input level.
+#[tauri::command]
+fn audio_preview(app: AppState, on: bool) {
+    if app.conn.lock().unwrap().is_some() {
+        return;
+    }
+    if on {
+        app.start_audio();
+    } else {
+        app.stop_audio();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::ShortcutState;
+        builder = builder.plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|handle, _shortcut, event| {
+                    let pressed = event.state() == ShortcutState::Pressed;
+                    handle.state::<Arc<App>>().set_ptt(pressed);
+                    let _ = handle.emit("ptt", pressed);
+                })
+                .build(),
+        );
+    }
+    builder
+        .setup(|tauri_app| {
+            let app = Arc::new(App::new(tauri_app.handle().clone())?);
+            tauri_app.manage(app.clone());
+            if let Err(e) = app.register_ptt() {
+                tracing::warn!("{e}");
+            }
+            tauri::async_runtime::spawn(app.ticker());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            list_devices,
+            save_settings,
+            connect_server,
+            trust_fingerprint,
+            disconnect,
+            send,
+            set_voice_state,
+            set_ptt,
+            set_user_volume,
+            audio_preview
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,154 @@
+// Types mirror the Rust side (serde JSON) and thin wrappers around Tauri commands.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type TextTarget = "Channel" | "Server" | { Client: number };
+
+export interface ChannelInfo {
+  id: number;
+  parent: number | null;
+  name: string;
+  topic: string;
+  has_password: boolean;
+  order: number;
+}
+
+export interface ClientInfo {
+  id: number;
+  uid: string;
+  nickname: string;
+  channel: number;
+  group: number;
+  muted: boolean;
+  deafened: boolean;
+}
+
+export interface Perms {
+  talk: boolean;
+  send_text: boolean;
+  create_channel: boolean;
+  edit_channel: boolean;
+  delete_channel: boolean;
+  move_clients: boolean;
+  kick_clients: boolean;
+  assign_groups: boolean;
+}
+
+export interface Snapshot {
+  connected: boolean;
+  address: string;
+  fingerprint: string;
+  server_name: string;
+  welcome_message: string;
+  my_id: number;
+  default_channel: number;
+  channels: ChannelInfo[];
+  clients: ClientInfo[];
+  groups: { id: number; name: string }[];
+  perms: Perms;
+}
+
+export type TransmitMode = "voice_activation" | "push_to_talk" | "continuous";
+
+export interface Bookmark {
+  name: string;
+  address: string;
+  nickname: string;
+}
+
+export interface Settings {
+  nickname: string;
+  last_address: string;
+  bookmarks: Bookmark[];
+  input_device: string | null;
+  output_device: string | null;
+  transmit_mode: TransmitMode;
+  vad_threshold_db: number;
+  noise_suppression: boolean;
+  input_gain: number;
+  output_volume: number;
+  ptt_shortcut: string;
+  user_volumes: Record<string, number>;
+}
+
+export interface ChatEvent {
+  target: TextTarget;
+  from: number;
+  from_name: string;
+  text: string;
+  time_ms: number;
+  system: boolean;
+}
+
+export interface Notice {
+  level: "error" | "info";
+  text: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+}
+
+/** Control messages the UI may send; same shape as the Rust `ClientMsg` enum. */
+export type ClientMsg =
+  | { JoinChannel: { channel: number; password: string | null } }
+  | { SendText: { target: TextTarget; text: string } }
+  | { CreateChannel: { parent: number | null; name: string; topic: string; password: string | null } }
+  | {
+      EditChannel: {
+        channel: number;
+        name: string | null;
+        topic: string | null;
+        /** "" removes the password, null leaves it unchanged. */
+        password: string | null;
+      };
+    }
+  | { DeleteChannel: { channel: number } }
+  | { MoveClient: { client: number; channel: number } }
+  | { KickClient: { client: number; reason: string } }
+  | { SetClientGroup: { client: number; group: number } }
+  | { UsePrivilegeKey: { key: string } };
+
+export const FINGERPRINT_MISMATCH = "FINGERPRINT_MISMATCH:";
+
+export const api = {
+  bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot }>("bootstrap"),
+  listDevices: () => invoke<{ inputs: Device[]; outputs: Device[] }>("list_devices"),
+  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  connect: (address: string, nickname: string) => invoke<void>("connect_server", { address, nickname }),
+  trustFingerprint: (address: string, fingerprint: string) =>
+    invoke<void>("trust_fingerprint", { address, fingerprint }),
+  disconnect: () => invoke<void>("disconnect"),
+  send: (msg: ClientMsg) => invoke<void>("send", { msg }),
+  setVoiceState: (muted: boolean, deafened: boolean) => invoke<void>("set_voice_state", { muted, deafened }),
+  setPtt: (pressed: boolean) => invoke<void>("set_ptt", { pressed }),
+  setUserVolume: (client: number, uid: string, volume: number) =>
+    invoke<void>("set_user_volume", { client, uid, volume }),
+  audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
+};
+
+export interface Handlers {
+  snapshot: (s: Snapshot) => void;
+  chat: (c: ChatEvent) => void;
+  notice: (n: Notice) => void;
+  speaking: (ids: number[]) => void;
+  level: (db: number) => void;
+  ptt: (pressed: boolean) => void;
+}
+
+export async function subscribe(h: Handlers): Promise<UnlistenFn> {
+  const offs = await Promise.all([
+    listen<Snapshot>("snapshot", (e) => h.snapshot(e.payload)),
+    listen<ChatEvent>("chat", (e) => h.chat(e.payload)),
+    listen<Notice>("notice", (e) => h.notice(e.payload)),
+    listen<number[]>("speaking", (e) => h.speaking(e.payload)),
+    listen<number>("level", (e) => h.level(e.payload)),
+    listen<boolean>("ptt", (e) => h.ptt(e.payload)),
+  ]);
+  return () => offs.forEach((off) => off());
+}
+
+export function errorText(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
+}

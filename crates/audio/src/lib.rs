@@ -1,0 +1,626 @@
+//! Audio engine: capture -> noise suppression -> voice activation -> Opus,
+//! and Opus -> per-speaker jitter buffer -> mixer -> playback.
+//!
+//! Internally everything runs mono at 48 kHz with 20 ms frames; device
+//! streams are converted at the edges.
+
+mod dsp;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
+
+use dsp::{rms_db, Resampler};
+
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const FRAME_SAMPLES: usize = 960; // 20 ms
+/// Mark set on the last packet of a transmission.
+pub const FLAG_END: u8 = 1;
+
+/// Start playback once this many frames are buffered (absorbs network jitter).
+const JITTER_PRIME_FRAMES: usize = 2;
+/// Drop audio beyond this to keep latency bounded.
+const JITTER_MAX_FRAMES: usize = 8;
+/// Keep transmitting this long after voice activity drops below the threshold.
+const VAD_HANGOVER: Duration = Duration::from_millis(400);
+const MAX_OPUS_PACKET: usize = 1275;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransmitMode {
+    VoiceActivation,
+    PushToTalk,
+    Continuous,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSettings {
+    /// Device ids as returned by [`list_devices`]; `None` uses the system default.
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub mode: TransmitMode,
+    pub vad_threshold_db: f32,
+    pub noise_suppression: bool,
+    pub input_gain: f32,
+    pub output_volume: f32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            mode: TransmitMode::VoiceActivation,
+            vad_threshold_db: -45.0,
+            noise_suppression: true,
+            input_gain: 1.0,
+            output_volume: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeviceList {
+    pub inputs: Vec<DeviceInfo>,
+    pub outputs: Vec<DeviceInfo>,
+}
+
+pub fn list_devices() -> DeviceList {
+    let host = cpal::default_host();
+    let describe = |d: cpal::Device| {
+        let id = d.id().ok()?.to_string();
+        let name = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| id.clone());
+        Some(DeviceInfo { id, name })
+    };
+    DeviceList {
+        inputs: host
+            .input_devices()
+            .map(|it| it.filter_map(describe).collect())
+            .unwrap_or_default(),
+        outputs: host
+            .output_devices()
+            .map(|it| it.filter_map(describe).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// An encoded 20 ms frame ready to send.
+pub struct EncodedFrame<'a> {
+    pub seq: u16,
+    pub flags: u8,
+    pub opus: &'a [u8],
+}
+
+/// Settings the audio threads read on every frame.
+struct Controls {
+    mode: Mutex<TransmitMode>,
+    vad_threshold_db: AtomicF32,
+    noise_suppression: AtomicBool,
+    input_gain: AtomicF32,
+    output_volume: AtomicF32,
+    ptt: AtomicBool,
+    muted: AtomicBool,
+    deafened: AtomicBool,
+    /// Loudness of the last captured frame, for level meters.
+    input_level_db: AtomicF32,
+    transmitting: AtomicBool,
+    running: AtomicBool,
+}
+
+struct Speaker {
+    decoder: opus::Decoder,
+    queue: VecDeque<f32>,
+    primed: bool,
+    next_seq: Option<u16>,
+    volume: f32,
+}
+
+impl Speaker {
+    fn new(volume: f32) -> anyhow::Result<Self> {
+        Ok(Self {
+            decoder: opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono)?,
+            queue: VecDeque::new(),
+            primed: false,
+            next_seq: None,
+            volume,
+        })
+    }
+
+    fn push(&mut self, seq: u16, flags: u8, payload: &[u8]) {
+        let mut pcm = [0f32; FRAME_SAMPLES * 6];
+        if let Some(expected) = self.next_seq {
+            let gap = seq.wrapping_sub(expected);
+            if gap >= 0x8000 {
+                return; // late or duplicate packet
+            }
+            // Conceal a few lost frames; longer gaps are a new talk spurt.
+            if gap > 0 && gap <= 3 {
+                for i in 0..gap {
+                    let last = i + 1 == gap;
+                    // The packet after the gap carries FEC for the frame right before it.
+                    let input: &[u8] = if last { payload } else { &[] };
+                    if let Ok(n) = self.decoder.decode_float(input, &mut pcm[..FRAME_SAMPLES], last) {
+                        self.queue.extend(&pcm[..n]);
+                    }
+                }
+            }
+        }
+        self.next_seq = Some(seq.wrapping_add(1));
+        if let Ok(n) = self.decoder.decode_float(payload, &mut pcm, false) {
+            self.queue.extend(&pcm[..n]);
+        }
+        let max = JITTER_MAX_FRAMES * FRAME_SAMPLES;
+        if self.queue.len() > max {
+            let excess = self.queue.len() - JITTER_PRIME_FRAMES * FRAME_SAMPLES;
+            self.queue.drain(..excess);
+        }
+        if flags & FLAG_END != 0 {
+            // Flush what's buffered even if we never reached the priming level.
+            self.primed = true;
+            self.next_seq = None;
+        } else if self.queue.len() >= JITTER_PRIME_FRAMES * FRAME_SAMPLES {
+            self.primed = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Playback {
+    speakers: HashMap<u32, Speaker>,
+    volumes: HashMap<u32, f32>,
+}
+
+impl Playback {
+    /// Mixes `out.len()` samples at 48 kHz.
+    fn mix(&mut self, out: &mut [f32], master: f32) {
+        out.fill(0.0);
+        for sp in self.speakers.values_mut() {
+            if !sp.primed {
+                continue;
+            }
+            for o in out.iter_mut() {
+                match sp.queue.pop_front() {
+                    Some(s) => *o += s * sp.volume,
+                    None => {
+                        sp.primed = false; // underrun: rebuffer before resuming
+                        break;
+                    }
+                }
+            }
+        }
+        for o in out.iter_mut() {
+            *o = (*o * master).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+pub struct AudioEngine {
+    controls: Arc<Controls>,
+    playback: Arc<Mutex<Playback>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl AudioEngine {
+    /// Opens the devices and starts processing. `on_frame` is called from the
+    /// encoder thread for every frame that should be sent.
+    pub fn start<F>(settings: &AudioSettings, on_frame: F) -> anyhow::Result<Self>
+    where
+        F: FnMut(EncodedFrame<'_>) + Send + 'static,
+    {
+        let controls = Arc::new(Controls {
+            mode: Mutex::new(settings.mode),
+            vad_threshold_db: AtomicF32::new(settings.vad_threshold_db),
+            noise_suppression: AtomicBool::new(settings.noise_suppression),
+            input_gain: AtomicF32::new(settings.input_gain),
+            output_volume: AtomicF32::new(settings.output_volume),
+            ptt: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            input_level_db: AtomicF32::new(-100.0),
+            transmitting: AtomicBool::new(false),
+            running: AtomicBool::new(true),
+        });
+        let playback = Arc::new(Mutex::new(Playback::default()));
+        let captured = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+
+        // cpal streams are not Send on every platform, so one thread owns them.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let device_thread = {
+            let controls = controls.clone();
+            let playback = playback.clone();
+            let captured = captured.clone();
+            let settings = settings.clone();
+            thread::Builder::new().name("audio-devices".into()).spawn(move || {
+                let streams = open_streams(&settings, &controls, &playback, &captured);
+                let ok = streams.is_ok();
+                let _ = ready_tx.send(streams.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+                if ok {
+                    while controls.running.load(Ordering::Relaxed) {
+                        thread::park_timeout(Duration::from_millis(200));
+                    }
+                }
+                drop(streams);
+            })?
+        };
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(anyhow!(e)),
+            Err(_) => return Err(anyhow!("audio thread crashed")),
+        }
+
+        let encoder_thread = {
+            let controls = controls.clone();
+            thread::Builder::new()
+                .name("audio-encoder".into())
+                .spawn(move || encoder_loop(controls, captured, on_frame))?
+        };
+
+        Ok(Self {
+            controls,
+            playback,
+            threads: vec![device_thread, encoder_thread],
+        })
+    }
+
+    /// Feeds a received voice packet into the speaker's jitter buffer.
+    pub fn push_packet(&self, from: u32, seq: u16, flags: u8, opus: &[u8]) {
+        if self.controls.deafened.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pb = self.playback.lock().unwrap();
+        let volume = pb.volumes.get(&from).copied().unwrap_or(1.0);
+        if !pb.speakers.contains_key(&from) {
+            match Speaker::new(volume) {
+                Ok(s) => {
+                    pb.speakers.insert(from, s);
+                }
+                Err(e) => {
+                    tracing::warn!("opus decoder: {e}");
+                    return;
+                }
+            }
+        }
+        pb.speakers.get_mut(&from).expect("inserted above").push(seq, flags, opus);
+    }
+
+    pub fn remove_speaker(&self, id: u32) {
+        self.playback.lock().unwrap().speakers.remove(&id);
+    }
+
+    pub fn set_user_volume(&self, id: u32, volume: f32) {
+        let mut pb = self.playback.lock().unwrap();
+        pb.volumes.insert(id, volume);
+        if let Some(s) = pb.speakers.get_mut(&id) {
+            s.volume = volume;
+        }
+    }
+
+    pub fn set_ptt(&self, pressed: bool) {
+        self.controls.ptt.store(pressed, Ordering::Relaxed);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.controls.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.controls.deafened.store(deafened, Ordering::Relaxed);
+        if deafened {
+            self.playback.lock().unwrap().speakers.clear();
+        }
+    }
+
+    /// Applies everything except device changes, which need a restart.
+    pub fn apply(&self, s: &AudioSettings) {
+        *self.controls.mode.lock().unwrap() = s.mode;
+        self.controls.vad_threshold_db.store(s.vad_threshold_db);
+        self.controls.noise_suppression.store(s.noise_suppression, Ordering::Relaxed);
+        self.controls.input_gain.store(s.input_gain);
+        self.controls.output_volume.store(s.output_volume);
+    }
+
+    pub fn input_level_db(&self) -> f32 {
+        self.controls.input_level_db.load()
+    }
+
+    pub fn is_transmitting(&self) -> bool {
+        self.controls.transmitting.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.controls.running.store(false, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+fn find_device(host: &cpal::Host, id: Option<&str>, input: bool) -> anyhow::Result<cpal::Device> {
+    if let Some(id) = id {
+        if let Ok(parsed) = id.parse() {
+            if let Some(d) = host.device_by_id(&parsed) {
+                return Ok(d);
+            }
+        }
+        tracing::warn!("audio device {id} not found, using default");
+    }
+    let d = if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    };
+    d.ok_or_else(|| anyhow!("kein {}gerät gefunden", if input { "Eingabe" } else { "Ausgabe" }))
+}
+
+fn open_streams(
+    settings: &AudioSettings,
+    controls: &Arc<Controls>,
+    playback: &Arc<Mutex<Playback>>,
+    captured: &Arc<Mutex<VecDeque<f32>>>,
+) -> anyhow::Result<(cpal::Stream, cpal::Stream)> {
+    let host = cpal::default_host();
+    let input = find_device(&host, settings.input_device.as_deref(), true)?;
+    let output = find_device(&host, settings.output_device.as_deref(), false)?;
+
+    let in_cfg = input.default_input_config().context("Mikrofon-Konfiguration")?;
+    let out_cfg = output.default_output_config().context("Lautsprecher-Konfiguration")?;
+
+    let in_stream = match in_cfg.sample_format() {
+        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), captured.clone()),
+        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), captured.clone()),
+        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), captured.clone()),
+        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), captured.clone()),
+        SampleFormat::F64 => build_input::<f64>(&input, in_cfg.config(), captured.clone()),
+        f => Err(anyhow!("Mikrofon-Format {f:?} wird nicht unterstützt")),
+    }?;
+    let out_stream = match out_cfg.sample_format() {
+        SampleFormat::F32 => build_output::<f32>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        SampleFormat::I16 => build_output::<i16>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        SampleFormat::I32 => build_output::<i32>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        SampleFormat::U16 => build_output::<u16>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        SampleFormat::F64 => build_output::<f64>(&output, out_cfg.config(), controls.clone(), playback.clone()),
+        f => Err(anyhow!("Lautsprecher-Format {f:?} wird nicht unterstützt")),
+    }?;
+    in_stream.play().context("Mikrofon starten")?;
+    out_stream.play().context("Lautsprecher starten")?;
+    Ok((in_stream, out_stream))
+}
+
+fn build_input<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    captured: Arc<Mutex<VecDeque<f32>>>,
+) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels.max(1) as usize;
+    let mut resampler = Resampler::new(config.sample_rate, SAMPLE_RATE);
+    let mut mono = Vec::new();
+    let mut resampled = Vec::new();
+    let stream = device.build_input_stream::<T, _, _>(
+        config,
+        move |data: &[T], _| {
+            mono.clear();
+            mono.extend(data.chunks(channels).map(|frame| {
+                frame.iter().map(|s| f32::from_sample_(*s)).sum::<f32>() / channels as f32
+            }));
+            resampled.clear();
+            resampler.process(&mono, &mut resampled);
+            let mut buf = captured.lock().unwrap();
+            buf.extend(&resampled);
+            // Never let capture back up by more than half a second.
+            let cap = SAMPLE_RATE as usize / 2;
+            if buf.len() > cap {
+                let excess = buf.len() - cap;
+                buf.drain(..excess);
+            }
+        },
+        |e| tracing::error!("Mikrofon-Fehler: {e}"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+fn build_output<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    controls: Arc<Controls>,
+    playback: Arc<Mutex<Playback>>,
+) -> anyhow::Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels.max(1) as usize;
+    let mut resampler = Resampler::new(SAMPLE_RATE, config.sample_rate);
+    let mut pending: VecDeque<f32> = VecDeque::new();
+    let mut mixed = vec![0f32; 240];
+    let mut resampled = Vec::new();
+    let stream = device.build_output_stream::<T, _, _>(
+        config,
+        move |out: &mut [T], _| {
+            let frames = out.len() / channels;
+            while pending.len() < frames {
+                let master = controls.output_volume.load();
+                playback.lock().unwrap().mix(&mut mixed, master);
+                resampled.clear();
+                resampler.process(&mixed, &mut resampled);
+                pending.extend(&resampled);
+            }
+            for frame in out.chunks_mut(channels) {
+                let s = pending.pop_front().unwrap_or(0.0);
+                for o in frame {
+                    *o = T::from_sample_(s);
+                }
+            }
+        },
+        |e| tracing::error!("Lautsprecher-Fehler: {e}"),
+        None,
+    )?;
+    Ok(stream)
+}
+
+fn encoder_loop<F>(controls: Arc<Controls>, captured: Arc<Mutex<VecDeque<f32>>>, mut on_frame: F)
+where
+    F: FnMut(EncodedFrame<'_>),
+{
+    let mut encoder = match opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!("opus encoder: {e}");
+            return;
+        }
+    };
+    let _ = encoder.set_bitrate(opus::Bitrate::Bits(40_000));
+    let _ = encoder.set_inband_fec(true);
+    let _ = encoder.set_packet_loss_perc(10);
+
+    let mut denoiser = nnnoiseless::DenoiseState::new();
+    let mut frame = vec![0f32; FRAME_SAMPLES];
+    let mut scratch = [0f32; nnnoiseless::DenoiseState::FRAME_SIZE];
+    let mut packet = [0u8; MAX_OPUS_PACKET];
+    let mut seq: u16 = 0;
+    let mut last_voice: Option<Instant> = None;
+    let mut was_sending = false;
+
+    while controls.running.load(Ordering::Relaxed) {
+        {
+            let mut buf = captured.lock().unwrap();
+            if buf.len() < FRAME_SAMPLES {
+                drop(buf);
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            for (dst, src) in frame.iter_mut().zip(buf.drain(..FRAME_SAMPLES)) {
+                *dst = src;
+            }
+        }
+
+        let gain = controls.input_gain.load();
+        frame.iter_mut().for_each(|s| *s *= gain);
+        if controls.noise_suppression.load(Ordering::Relaxed) {
+            // RNNoise works on 10 ms frames in 16-bit sample scale.
+            for chunk in frame.chunks_mut(nnnoiseless::DenoiseState::FRAME_SIZE) {
+                chunk.iter_mut().for_each(|s| *s *= 32768.0);
+                denoiser.process_frame(&mut scratch, chunk);
+                for (d, s) in chunk.iter_mut().zip(scratch.iter()) {
+                    *d = s / 32768.0;
+                }
+            }
+        }
+        let level = rms_db(&frame);
+        controls.input_level_db.store(level);
+
+        let mode = *controls.mode.lock().unwrap();
+        let wants = match mode {
+            TransmitMode::Continuous => true,
+            TransmitMode::PushToTalk => controls.ptt.load(Ordering::Relaxed),
+            TransmitMode::VoiceActivation => {
+                if level >= controls.vad_threshold_db.load() {
+                    last_voice = Some(Instant::now());
+                }
+                last_voice.is_some_and(|t| t.elapsed() < VAD_HANGOVER)
+            }
+        };
+        let sending = wants && !controls.muted.load(Ordering::Relaxed);
+        controls.transmitting.store(sending, Ordering::Relaxed);
+
+        if sending || was_sending {
+            let flags = if sending { 0 } else { FLAG_END };
+            if !sending {
+                frame.fill(0.0);
+            }
+            match encoder.encode_float(&frame, &mut packet) {
+                Ok(n) => {
+                    on_frame(EncodedFrame {
+                        seq,
+                        flags,
+                        opus: &packet[..n],
+                    });
+                    seq = seq.wrapping_add(1);
+                }
+                Err(e) => tracing::warn!("opus encode: {e}"),
+            }
+            if !sending {
+                let _ = encoder.reset_state();
+            }
+        }
+        was_sending = sending;
+    }
+}
+
+/// f32 stored in an AtomicU32.
+struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    fn new(v: f32) -> Self {
+        Self(AtomicU32::new(v.to_bits()))
+    }
+    fn load(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+    fn store(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_tone(enc: &mut opus::Encoder, i: usize) -> Vec<u8> {
+        let frame: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|n| ((i * FRAME_SAMPLES + n) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3)
+            .collect();
+        let mut out = [0u8; MAX_OPUS_PACKET];
+        let n = enc.encode_float(&frame, &mut out).unwrap();
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn jitter_buffer_primes_and_conceals_loss() {
+        let mut enc = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut sp = Speaker::new(1.0).unwrap();
+        sp.push(0, 0, &encode_tone(&mut enc, 0));
+        assert!(!sp.primed, "one frame is not enough to start");
+        // seq 1 lost; seq 2 arrives -> one concealed frame plus the real one
+        sp.push(2, 0, &encode_tone(&mut enc, 2));
+        assert!(sp.primed);
+        assert_eq!(sp.queue.len(), 3 * FRAME_SAMPLES);
+        // late packet is ignored
+        sp.push(1, 0, &encode_tone(&mut enc, 1));
+        assert_eq!(sp.queue.len(), 3 * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn mixer_plays_and_rebuffers_on_underrun() {
+        let mut enc = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut pb = Playback::default();
+        let mut sp = Speaker::new(1.0).unwrap();
+        for i in 0..2 {
+            sp.push(i, 0, &encode_tone(&mut enc, i as usize));
+        }
+        pb.speakers.insert(1, sp);
+        let mut out = vec![0f32; 2 * FRAME_SAMPLES];
+        pb.mix(&mut out, 1.0);
+        assert!(rms_db(&out) > -40.0, "tone should be audible");
+        pb.mix(&mut out, 1.0);
+        assert!(!pb.speakers[&1].primed);
+        assert!(rms_db(&out) < -90.0);
+    }
+}

@@ -1,0 +1,394 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  errorText,
+  subscribe,
+  type ChannelInfo,
+  type ChatEvent,
+  type ClientInfo,
+  type Notice,
+  type Settings,
+  type Snapshot,
+} from "./api";
+import { ChannelTree } from "./ChannelTree";
+import { Chat, chatKey, type ChatLine } from "./Chat";
+import { ConnectDialog } from "./ConnectDialog";
+import { SettingsDialog } from "./SettingsDialog";
+import { ChannelDialog, PromptDialog, VolumeDialog } from "./Dialogs";
+import { ContextMenu, type MenuItem } from "./ContextMenu";
+
+const EMPTY: Snapshot = {
+  connected: false,
+  address: "",
+  fingerprint: "",
+  server_name: "",
+  welcome_message: "",
+  my_id: 0,
+  default_channel: 0,
+  channels: [],
+  clients: [],
+  groups: [],
+  perms: {
+    talk: false,
+    send_text: false,
+    create_channel: false,
+    edit_channel: false,
+    delete_channel: false,
+    move_clients: false,
+    kick_clients: false,
+    assign_groups: false,
+  },
+};
+
+type Dialog =
+  | { kind: "connect" }
+  | { kind: "settings" }
+  | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
+  | { kind: "prompt"; title: string; label: string; secret?: boolean; onOk: (v: string) => void }
+  | { kind: "volume"; client: ClientInfo }
+  | null;
+
+interface Toast extends Notice {
+  id: number;
+}
+
+export default function App() {
+  const [snap, setSnap] = useState<Snapshot>(EMPTY);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [speaking, setSpeaking] = useState<Set<number>>(new Set());
+  const [level, setLevel] = useState(-100);
+  const [pttDown, setPttDown] = useState(false);
+  const [chats, setChats] = useState<Record<string, ChatLine[]>>({});
+  const [unread, setUnread] = useState<Record<string, number>>({});
+  const [tab, setTab] = useState("server");
+  const [dialog, setDialog] = useState<Dialog>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
+
+  const snapRef = useRef(snap);
+  snapRef.current = snap;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+
+  const toast = useCallback((n: Notice) => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t, { ...n, id }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
+  }, []);
+
+  const addChat = useCallback((key: string, line: ChatLine) => {
+    setChats((c) => ({ ...c, [key]: [...(c[key] ?? []), line].slice(-500) }));
+    if (key !== tabRef.current) setUnread((u) => ({ ...u, [key]: (u[key] ?? 0) + 1 }));
+  }, []);
+
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    subscribe({
+      snapshot: setSnap,
+      chat: (c: ChatEvent) => addChat(chatKey(c.target, c.from, snapRef.current.my_id), { ...c }),
+      notice: toast,
+      speaking: (ids) => setSpeaking(new Set(ids)),
+      level: setLevel,
+      ptt: setPttDown,
+    }).then((u) => (cancelled ? u() : (off = u)));
+    api
+      .bootstrap()
+      .then((b) => {
+        setSettings(b.settings);
+        setSnap(b.snapshot);
+        if (!b.snapshot.connected) setDialog({ kind: "connect" });
+      })
+      .catch((e) => toast({ level: "error", text: errorText(e) }));
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [addChat, toast]);
+
+  // Nobody is speaking once the connection is gone.
+  useEffect(() => {
+    if (!snap.connected) {
+      setSpeaking(new Set());
+    }
+  }, [snap.connected]);
+
+  const me = snap.clients.find((c) => c.id === snap.my_id);
+  const clientsById = useMemo(() => new Map(snap.clients.map((c) => [c.id, c])), [snap.clients]);
+
+  const run = (p: Promise<unknown>) => p.catch((e) => toast({ level: "error", text: errorText(e) }));
+
+  const joinChannel = (ch: ChannelInfo) => {
+    if (!me || me.channel === ch.id) return;
+    if (ch.has_password && !snap.perms.move_clients) {
+      setDialog({
+        kind: "prompt",
+        title: `„${ch.name}“ betreten`,
+        label: "Kanal-Passwort",
+        secret: true,
+        onOk: (pw) => run(api.send({ JoinChannel: { channel: ch.id, password: pw } })),
+      });
+    } else {
+      run(api.send({ JoinChannel: { channel: ch.id, password: null } }));
+    }
+  };
+
+  const moveClient = (client: ClientInfo, channel: ChannelInfo) => {
+    if (client.id === snap.my_id) joinChannel(channel);
+    else run(api.send({ MoveClient: { client: client.id, channel: channel.id } }));
+  };
+
+  const channelMenu = (ch: ChannelInfo, x: number, y: number) => {
+    const items: MenuItem[] = [{ label: "Betreten", action: () => joinChannel(ch), disabled: me?.channel === ch.id }];
+    if (snap.perms.create_channel)
+      items.push({ label: "Unterkanal erstellen …", action: () => setDialog({ kind: "channel", parent: ch.id }) });
+    if (snap.perms.edit_channel)
+      items.push({ label: "Bearbeiten …", action: () => setDialog({ kind: "channel", parent: ch.parent, edit: ch }) });
+    if (snap.perms.delete_channel)
+      items.push({
+        label: "Löschen",
+        danger: true,
+        action: () => run(api.send({ DeleteChannel: { channel: ch.id } })),
+      });
+    setMenu({ x, y, items });
+  };
+
+  const clientMenu = (c: ClientInfo, x: number, y: number) => {
+    const self = c.id === snap.my_id;
+    const items: MenuItem[] = [];
+    if (!self) {
+      items.push({ label: "Private Nachricht", action: () => openTab(`pm:${c.id}`) });
+      items.push({ label: "Lautstärke …", action: () => setDialog({ kind: "volume", client: c }) });
+    }
+    if (!self && snap.perms.move_clients && me && c.channel !== me.channel)
+      items.push({
+        label: "In meinen Kanal holen",
+        action: () => run(api.send({ MoveClient: { client: c.id, channel: me.channel } })),
+      });
+    if (!self && snap.perms.assign_groups)
+      for (const g of snap.groups)
+        items.push({
+          label: `Gruppe: ${g.name}`,
+          disabled: c.group === g.id,
+          action: () => run(api.send({ SetClientGroup: { client: c.id, group: g.id } })),
+        });
+    if (!self && snap.perms.kick_clients)
+      items.push({
+        label: "Vom Server kicken …",
+        danger: true,
+        action: () =>
+          setDialog({
+            kind: "prompt",
+            title: `${c.nickname} kicken`,
+            label: "Grund (optional)",
+            onOk: (reason) => run(api.send({ KickClient: { client: c.id, reason } })),
+          }),
+      });
+    if (items.length) setMenu({ x, y, items });
+  };
+
+  const openTab = (key: string) => {
+    setTab(key);
+    setUnread((u) => ({ ...u, [key]: 0 }));
+  };
+
+  const toggleMute = () => me && run(api.setVoiceState(!me.muted, me.deafened));
+  const toggleDeafen = () => me && run(api.setVoiceState(me.muted, !me.deafened));
+
+  const ptt = (pressed: boolean) => {
+    setPttDown(pressed);
+    run(api.setPtt(pressed));
+  };
+
+  const saveSettings = async (s: Settings) => {
+    await api.saveSettings(s);
+    setSettings(s);
+  };
+
+  const groupName = (id: number) => snap.groups.find((g) => g.id === id)?.name ?? "";
+  const transmitting = speaking.has(snap.my_id);
+
+  return (
+    <div className="app" onClick={() => setMenu(null)}>
+      <header className="toolbar">
+        {snap.connected ? (
+          <button onClick={() => run(api.disconnect())}>Trennen</button>
+        ) : (
+          <button className="primary" onClick={() => setDialog({ kind: "connect" })}>
+            Verbinden
+          </button>
+        )}
+        <span className="sep" />
+        <button
+          className={me?.muted ? "toggle on" : "toggle"}
+          disabled={!me}
+          onClick={toggleMute}
+          title="Mikrofon stummschalten"
+        >
+          {me?.muted ? "Mikro aus" : "Mikro an"}
+        </button>
+        <button
+          className={me?.deafened ? "toggle on" : "toggle"}
+          disabled={!me}
+          onClick={toggleDeafen}
+          title="Lautsprecher stummschalten"
+        >
+          {me?.deafened ? "Ton aus" : "Ton an"}
+        </button>
+        {settings?.transmit_mode === "push_to_talk" && (
+          <button
+            className={pttDown ? "ptt active" : "ptt"}
+            disabled={!me}
+            onPointerDown={() => ptt(true)}
+            onPointerUp={() => ptt(false)}
+            onPointerLeave={() => pttDown && ptt(false)}
+            title={`Gedrückt halten zum Sprechen (Taste: ${settings.ptt_shortcut})`}
+          >
+            Sprechen
+          </button>
+        )}
+        <span className="sep" />
+        {snap.connected && snap.perms.create_channel && (
+          <button onClick={() => setDialog({ kind: "channel", parent: null })}>Kanal erstellen</button>
+        )}
+        {snap.connected && (
+          <button
+            onClick={() =>
+              setDialog({
+                kind: "prompt",
+                title: "Berechtigungsschlüssel einlösen",
+                label: "Schlüssel",
+                onOk: (key) => run(api.send({ UsePrivilegeKey: { key } })),
+              })
+            }
+          >
+            Schlüssel einlösen
+          </button>
+        )}
+        <span className="grow" />
+        <button onClick={() => setDialog({ kind: "settings" })}>Einstellungen</button>
+      </header>
+
+      <main className="main">
+        <section className="tree-pane">
+          {snap.connected ? (
+            <ChannelTree
+              snap={snap}
+              speaking={speaking}
+              selected={selectedChannel}
+              onSelect={setSelectedChannel}
+              onJoin={joinChannel}
+              onChannelMenu={channelMenu}
+              onClientMenu={clientMenu}
+              onMove={moveClient}
+              groupName={groupName}
+            />
+          ) : (
+            <div className="empty">Nicht verbunden</div>
+          )}
+        </section>
+        <section className="chat-pane">
+          <Chat
+            snap={snap}
+            chats={chats}
+            unread={unread}
+            tab={tab}
+            onTab={openTab}
+            onClose={(key) => {
+              if (tab === key) openTab("server");
+              setChats(({ [key]: _, ...rest }) => rest);
+            }}
+            clientsById={clientsById}
+            onError={(e) => toast({ level: "error", text: e })}
+          />
+        </section>
+      </main>
+
+      <footer className="statusbar">
+        <span className={snap.connected ? "dot online" : "dot"} />
+        <span>{snap.connected ? `${snap.server_name} (${snap.address})` : "Getrennt"}</span>
+        <span className="grow" />
+        {me && (
+          <>
+            <span className={transmitting ? "tx on" : "tx"}>{transmitting ? "Sendet" : "Still"}</span>
+            <LevelMeter db={level} threshold={settings?.transmit_mode === "voice_activation" ? settings.vad_threshold_db : null} />
+          </>
+        )}
+      </footer>
+
+      {menu && <ContextMenu {...menu} onClose={() => setMenu(null)} />}
+
+      <div className="toasts">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.level}`} onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+
+      {dialog?.kind === "connect" && settings && (
+        <ConnectDialog
+          settings={settings}
+          onSettings={saveSettings}
+          onClose={() => setDialog(null)}
+          onConnected={() => {
+            setChats({});
+            setUnread({});
+            openTab("server");
+            setDialog(null);
+          }}
+        />
+      )}
+      {dialog?.kind === "settings" && settings && (
+        <SettingsDialog
+          settings={settings}
+          level={level}
+          connected={snap.connected}
+          onSave={saveSettings}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "channel" && (
+        <ChannelDialog
+          parent={dialog.parent}
+          edit={dialog.edit}
+          parentName={snap.channels.find((c) => c.id === dialog.parent)?.name}
+          onClose={() => setDialog(null)}
+          onSubmit={(msg) => run(api.send(msg))}
+        />
+      )}
+      {dialog?.kind === "prompt" && (
+        <PromptDialog
+          title={dialog.title}
+          label={dialog.label}
+          secret={dialog.secret}
+          onClose={() => setDialog(null)}
+          onOk={dialog.onOk}
+        />
+      )}
+      {dialog?.kind === "volume" && settings && (
+        <VolumeDialog
+          client={dialog.client}
+          initial={settings.user_volumes[dialog.client.uid] ?? 1}
+          onChange={(v) => {
+            run(api.setUserVolume(dialog.client.id, dialog.client.uid, v));
+            setSettings({ ...settings, user_volumes: { ...settings.user_volumes, [dialog.client.uid]: v } });
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function LevelMeter({ db, threshold }: { db: number; threshold: number | null }) {
+  // Map -70..0 dB onto 0..100 %.
+  const pct = (v: number) => Math.max(0, Math.min(100, ((v + 70) / 70) * 100));
+  return (
+    <div className="meter" title={`${db.toFixed(0)} dB`}>
+      <div className="meter-fill" style={{ width: `${pct(db)}%` }} />
+      {threshold !== null && <div className="meter-threshold" style={{ left: `${pct(threshold)}%` }} />}
+    </div>
+  );
+}

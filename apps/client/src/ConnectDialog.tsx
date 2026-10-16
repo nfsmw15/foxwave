@@ -1,0 +1,118 @@
+import { useState } from "react";
+import { api, errorText, FINGERPRINT_MISMATCH, type Settings } from "./api";
+import { Modal } from "./Dialogs";
+
+export function ConnectDialog(p: {
+  settings: Settings;
+  onSettings: (s: Settings) => Promise<void>;
+  onConnected: () => void;
+  onClose: () => void;
+}) {
+  const [address, setAddress] = useState(p.settings.last_address || "localhost");
+  const [nickname, setNickname] = useState(p.settings.nickname);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mismatch, setMismatch] = useState<string | null>(null);
+
+  const connect = async () => {
+    setBusy(true);
+    setError(null);
+    setMismatch(null);
+    try {
+      await api.connect(address, nickname);
+      p.onConnected();
+    } catch (e) {
+      const text = errorText(e);
+      if (text.startsWith(FINGERPRINT_MISMATCH)) setMismatch(text.slice(FINGERPRINT_MISMATCH.length));
+      else setError(text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const trustAndConnect = async () => {
+    if (!mismatch) return;
+    await api.trustFingerprint(address, mismatch);
+    await connect();
+  };
+
+  const saveBookmark = () =>
+    p.onSettings({
+      ...p.settings,
+      bookmarks: [
+        ...p.settings.bookmarks.filter((b) => b.address !== address),
+        { name: address, address, nickname },
+      ],
+    });
+
+  const removeBookmark = (addr: string) =>
+    p.onSettings({ ...p.settings, bookmarks: p.settings.bookmarks.filter((b) => b.address !== addr) });
+
+  const valid = address.trim() && nickname.trim();
+
+  return (
+    <Modal title="Mit Server verbinden" onClose={p.onClose}>
+      {p.settings.bookmarks.length > 0 && (
+        <div className="bookmarks">
+          {p.settings.bookmarks.map((b) => (
+            <div key={b.address} className="bookmark">
+              <button
+                className="link"
+                onClick={() => {
+                  setAddress(b.address);
+                  setNickname(b.nickname || nickname);
+                }}
+              >
+                {b.name}
+              </button>
+              <button className="small" title="Lesezeichen entfernen" onClick={() => removeBookmark(b.address)}>
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <label>
+        Serveradresse
+        <input
+          autoFocus
+          value={address}
+          placeholder="host oder host:9987"
+          onChange={(e) => setAddress(e.target.value)}
+        />
+      </label>
+      <label>
+        Nickname
+        <input
+          value={nickname}
+          maxLength={32}
+          onChange={(e) => setNickname(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && valid && !busy && connect()}
+        />
+      </label>
+      {error && <p className="error">{error}</p>}
+      {mismatch && (
+        <div className="warning">
+          <p>
+            <strong>Achtung:</strong> Der Server weist sich mit einem anderen Zertifikat aus als beim letzten Mal. Das
+            passiert, wenn der Server neu aufgesetzt wurde, kann aber auch ein Angriff sein.
+          </p>
+          <p className="mono">{mismatch}</p>
+          <button className="danger" onClick={trustAndConnect} disabled={busy}>
+            Neuem Zertifikat vertrauen und verbinden
+          </button>
+        </div>
+      )}
+      <div className="actions">
+        <button onClick={saveBookmark} disabled={!valid}>
+          Als Lesezeichen
+        </button>
+        <span className="grow" />
+        <button onClick={p.onClose}>Abbrechen</button>
+        <button className="primary" disabled={!valid || busy} onClick={connect}>
+          {busy ? "Verbinde …" : "Verbinden"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
