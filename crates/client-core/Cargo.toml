@@ -1,0 +1,19 @@
+[package]
+name = "voicechat-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+voicechat-protocol.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true

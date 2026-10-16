@@ -1,0 +1,350 @@
+//! Wire protocol shared by server and client.
+//!
+//! Transport is QUIC. The client opens one bidirectional stream for control
+//! messages (length-prefixed postcard frames) and sends voice as unreliable
+//! QUIC datagrams.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const ALPN: &[u8] = b"voicechat/1";
+pub const DEFAULT_PORT: u16 = 9987;
+/// TLS server name the client always uses; certificates are pinned by fingerprint instead.
+pub const SERVER_NAME: &str = "voicechat";
+pub const MAX_FRAME_LEN: usize = 1 << 20;
+pub const MAX_NICKNAME_LEN: usize = 32;
+pub const MAX_CHANNEL_NAME_LEN: usize = 64;
+pub const MAX_TOPIC_LEN: usize = 256;
+pub const MAX_TEXT_LEN: usize = 4096;
+
+pub type ClientId = u32;
+pub type ChannelId = u32;
+pub type GroupId = u32;
+
+/// Bit set of server-wide permissions granted by a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions(pub u64);
+
+impl Permissions {
+    pub const NONE: Self = Self(0);
+    pub const TALK: Self = Self(1 << 0);
+    pub const SEND_TEXT: Self = Self(1 << 1);
+    pub const CREATE_CHANNEL: Self = Self(1 << 2);
+    pub const EDIT_CHANNEL: Self = Self(1 << 3);
+    pub const DELETE_CHANNEL: Self = Self(1 << 4);
+    pub const MOVE_CLIENTS: Self = Self(1 << 5);
+    pub const KICK_CLIENTS: Self = Self(1 << 6);
+    pub const ASSIGN_GROUPS: Self = Self(1 << 7);
+    pub const JOIN_WITHOUT_PASSWORD: Self = Self(1 << 8);
+    pub const ALL: Self = Self(u64::MAX);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// True if `self` grants nothing that `other` lacks. Used as a rank check:
+    /// you may only act on clients whose permissions are a subset of yours.
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        self.0 & !other.0 == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub id: ChannelId,
+    pub parent: Option<ChannelId>,
+    pub name: String,
+    pub topic: String,
+    pub has_password: bool,
+    pub order: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: ClientId,
+    /// Stable identity (hex of the client's public key).
+    pub uid: String,
+    pub nickname: String,
+    pub channel: ChannelId,
+    pub group: GroupId,
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub id: GroupId,
+    pub name: String,
+    pub permissions: Permissions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextTarget {
+    Channel,
+    Server,
+    Client(ClientId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    Hello {
+        version: u32,
+        nickname: String,
+        public_key: [u8; 32],
+    },
+    Auth {
+        signature: Vec<u8>,
+    },
+    JoinChannel {
+        channel: ChannelId,
+        password: Option<String>,
+    },
+    SendText {
+        target: TextTarget,
+        text: String,
+    },
+    CreateChannel {
+        parent: Option<ChannelId>,
+        name: String,
+        topic: String,
+        password: Option<String>,
+    },
+    EditChannel {
+        channel: ChannelId,
+        name: Option<String>,
+        topic: Option<String>,
+        /// `Some(None)` removes the password.
+        password: Option<Option<String>>,
+    },
+    DeleteChannel {
+        channel: ChannelId,
+    },
+    MoveClient {
+        client: ClientId,
+        channel: ChannelId,
+    },
+    KickClient {
+        client: ClientId,
+        reason: String,
+    },
+    SetClientGroup {
+        client: ClientId,
+        group: GroupId,
+    },
+    UsePrivilegeKey {
+        key: String,
+    },
+    SetVoiceState {
+        muted: bool,
+        deafened: bool,
+    },
+    Ping {
+        nonce: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub your_id: ClientId,
+    pub server_name: String,
+    pub welcome_message: String,
+    pub default_channel: ChannelId,
+    pub channels: Vec<ChannelInfo>,
+    pub clients: Vec<ClientInfo>,
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    VersionMismatch,
+    AuthFailed,
+    InvalidRequest,
+    PermissionDenied,
+    NotFound,
+    WrongPassword,
+    NameInUse,
+    ChannelNotEmpty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaveReason {
+    Disconnected,
+    Kicked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Challenge {
+        nonce: [u8; 32],
+    },
+    Welcome(Welcome),
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+    ChannelCreated(ChannelInfo),
+    ChannelUpdated(ChannelInfo),
+    ChannelDeleted {
+        id: ChannelId,
+    },
+    ClientJoined(ClientInfo),
+    ClientUpdated(ClientInfo),
+    ClientLeft {
+        id: ClientId,
+        reason: LeaveReason,
+    },
+    Text {
+        from: ClientId,
+        from_name: String,
+        target: TextTarget,
+        text: String,
+    },
+    Kicked {
+        reason: String,
+    },
+    Pong {
+        nonce: u64,
+    },
+}
+
+/// The bytes a client signs with its identity key to answer a challenge.
+pub fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
+    let mut msg = b"voicechat-auth-v1".to_vec();
+    msg.extend_from_slice(nonce);
+    msg
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("frame too large: {0} bytes")]
+    TooLarge(usize),
+    #[error("decode: {0}")]
+    Codec(#[from] postcard::Error),
+}
+
+pub async fn write_frame<W, T>(w: &mut W, msg: &T) -> Result<(), FrameError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = postcard::to_stdvec(msg)?;
+    if body.len() > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge(body.len()));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    w.write_all(&buf).await?;
+    Ok(())
+}
+
+pub async fn read_frame<R, T>(r: &mut R) -> Result<T, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let len = r.read_u32().await? as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(FrameError::TooLarge(len));
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).await?;
+    Ok(postcard::from_bytes(&body)?)
+}
+
+/// Flag bit: last packet of a transmission (push-to-talk released / silence).
+pub const VOICE_FLAG_END: u8 = 1;
+
+/// A voice packet as received by a client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePacket {
+    pub from: ClientId,
+    pub seq: u16,
+    pub flags: u8,
+    /// One Opus frame.
+    pub payload: Bytes,
+}
+
+/// Client -> server datagram: `seq:u16 | flags:u8 | opus`.
+pub fn encode_client_voice(seq: u16, flags: u8, opus: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(3 + opus.len());
+    b.put_u16(seq);
+    b.put_u8(flags);
+    b.put_slice(opus);
+    b.freeze()
+}
+
+pub fn decode_client_voice(data: &Bytes) -> Option<(u16, u8, Bytes)> {
+    if data.len() < 3 {
+        return None;
+    }
+    let seq = u16::from_be_bytes([data[0], data[1]]);
+    Some((seq, data[2], data.slice(3..)))
+}
+
+/// Server -> client datagram: `from:u32 | seq:u16 | flags:u8 | opus`.
+pub fn encode_server_voice(from: ClientId, seq: u16, flags: u8, opus: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(7 + opus.len());
+    b.put_u32(from);
+    b.put_u16(seq);
+    b.put_u8(flags);
+    b.put_slice(opus);
+    b.freeze()
+}
+
+pub fn decode_server_voice(data: &Bytes) -> Option<VoicePacket> {
+    if data.len() < 7 {
+        return None;
+    }
+    Some(VoicePacket {
+        from: u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+        seq: u16::from_be_bytes([data[4], data[5]]),
+        flags: data[6],
+        payload: data.slice(7..),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_roundtrip() {
+        let msg = ClientMsg::SendText {
+            target: TextTarget::Client(7),
+            text: "hallo".into(),
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).await.unwrap();
+        let back: ClientMsg = read_frame(&mut buf.as_slice()).await.unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn voice_roundtrip() {
+        let c = encode_client_voice(513, VOICE_FLAG_END, b"opus");
+        assert_eq!(
+            decode_client_voice(&c),
+            Some((513, VOICE_FLAG_END, Bytes::from_static(b"opus")))
+        );
+        let s = encode_server_voice(42, 9, 0, b"xy");
+        let p = decode_server_voice(&s).unwrap();
+        assert_eq!((p.from, p.seq, p.flags, &p.payload[..]), (42, 9, 0, &b"xy"[..]));
+    }
+
+    #[test]
+    fn permission_ranks() {
+        let normal = Permissions::TALK.union(Permissions::SEND_TEXT);
+        assert!(normal.is_subset_of(Permissions::ALL));
+        assert!(!Permissions::ALL.is_subset_of(normal));
+        assert!(Permissions::ALL.contains(Permissions::KICK_CLIENTS));
+    }
+}
