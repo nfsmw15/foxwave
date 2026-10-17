@@ -667,3 +667,23 @@ textarea {
   font-size: 13px;
   user-select: all;
 }
+
+.dot.waiting {
+  background: var(--warn);
+}
+.ping {
+  font-variant-numeric: tabular-nums;
+}
+.ping.good {
+  color: var(--ok);
+}
+.ping.ok {
+  color: var(--warn);
+}
+.ping.bad {
+  color: var(--danger);
+}
+.statusbar button.small {
+  padding: 1px 8px;
+  font-size: 12px;
+}

@@ -38,6 +38,8 @@ pub struct Settings {
     pub ptt_shortcut: String,
     /// Per-user playback volume, keyed by uid so it survives reconnects.
     pub user_volumes: HashMap<String, f32>,
+    pub sounds_enabled: bool,
+    pub sounds_volume: f32,
 }
 
 impl Default for Settings {
@@ -56,6 +58,8 @@ impl Default for Settings {
             output_volume: audio.output_volume,
             ptt_shortcut: "F8".into(),
             user_volumes: HashMap::new(),
+            sounds_enabled: true,
+            sounds_volume: 0.5,
         }
     }
 }

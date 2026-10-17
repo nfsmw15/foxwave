@@ -4928,7 +4928,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicechat-audio"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -4939,7 +4939,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-client"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4959,7 +4959,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-client-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4977,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-protocol"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -4989,7 +4989,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-server"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "argon2",

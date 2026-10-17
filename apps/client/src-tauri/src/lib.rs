@@ -223,7 +223,44 @@ pub struct App {
     icons: Mutex<HashMap<String, String>>,
     /// Icons we asked for; anything else a server sends is dropped.
     icon_requests: Mutex<HashSet<String>>,
+    /// Set while connected (or reconnecting) by the user's choice.
+    resume: Mutex<Option<Resume>>,
+    /// Bumped whenever the user connects or disconnects, cancelling a running reconnect loop.
+    reconnect_epoch: AtomicU64,
+    /// The server removed us on purpose; don't reconnect.
+    kicked: AtomicBool,
 }
+
+/// What's needed to reconnect after the connection drops.
+#[derive(Clone)]
+struct Resume {
+    address: String,
+    nickname: String,
+    password: Option<String>,
+    channel: Option<ChannelId>,
+    /// Passwords the user entered for channels, to rejoin after reconnecting.
+    channel_passwords: HashMap<ChannelId, String>,
+    muted: bool,
+    deafened: bool,
+}
+
+/// Connection state shown in the status bar.
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum ConnectionState {
+    Connected,
+    Reconnecting { attempt: u32, delay_secs: u64 },
+    Disconnected,
+}
+
+struct ConnectFailure {
+    message: String,
+    /// Retrying can't help (ban, wrong password, changed certificate, old version).
+    fatal: bool,
+}
+
+/// Longest wait between reconnect attempts.
+const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 
 /// Cached custom icons at most (each up to ~22 KB as data URL).
 const MAX_CACHED_ICONS: usize = 512;
@@ -260,6 +297,9 @@ impl App {
             speaking: Mutex::new(HashMap::new()),
             icons: Mutex::new(HashMap::new()),
             icon_requests: Mutex::new(HashSet::new()),
+            resume: Mutex::new(None),
+            reconnect_epoch: AtomicU64::new(0),
+            kicked: AtomicBool::new(false),
         })
     }
 
@@ -359,14 +399,38 @@ impl App {
         self.speaking.lock().unwrap().clear();
     }
 
+    /// Connects on the user's request; cancels any reconnect in progress.
     async fn connect(
         self: &Arc<Self>,
         address: String,
         nickname: String,
         password: Option<String>,
     ) -> Result<(), String> {
-        self.disconnect();
+        self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.resume.lock().unwrap() = None;
+        self.drop_connection();
         let address = address.trim().to_string();
+        self.connect_inner(address.clone(), nickname.clone(), password.clone())
+            .await
+            .map_err(|f| f.message)?;
+        *self.resume.lock().unwrap() = Some(Resume {
+            address,
+            nickname,
+            password,
+            channel: None,
+            channel_passwords: HashMap::new(),
+            muted: false,
+            deafened: false,
+        });
+        Ok(())
+    }
+
+    async fn connect_inner(
+        self: &Arc<Self>,
+        address: String,
+        nickname: String,
+        password: Option<String>,
+    ) -> Result<(), ConnectFailure> {
         let key = server_key(&address);
         let pinned = self.known_servers.lock().unwrap().get(&key).cloned();
         let counter_before = self.identity.counter();
@@ -377,11 +441,29 @@ impl App {
                 tracing::warn!("saving identity: {e:#}");
             }
         }
-        let connected = result
-            .map_err(|e| match e {
-                ConnectError::FingerprintMismatch { actual, .. } => format!("FINGERPRINT_MISMATCH:{actual}"),
-                other => format!("{other:#}"),
-            })?;
+        let connected = result.map_err(|e| match e {
+            ConnectError::FingerprintMismatch { actual, .. } => ConnectFailure {
+                message: format!("FINGERPRINT_MISMATCH:{actual}"),
+                fatal: true,
+            },
+            ConnectError::Rejected { code, message } => ConnectFailure {
+                fatal: matches!(
+                    code,
+                    ErrorCode::Banned
+                        | ErrorCode::WrongServerPassword
+                        | ErrorCode::VersionMismatch
+                        | ErrorCode::AuthFailed
+                        | ErrorCode::SecurityLevelTooLow(_)
+                        | ErrorCode::InvalidRequest
+                ),
+                message: format!("Server lehnt ab: {message}"),
+            },
+            other => ConnectFailure {
+                message: format!("{other:#}"),
+                fatal: false,
+            },
+        })?;
+        self.kicked.store(false, Ordering::SeqCst);
 
         if pinned.is_none() {
             let mut known = self.known_servers.lock().unwrap();
@@ -413,6 +495,7 @@ impl App {
         });
         self.start_audio();
         self.emit_snapshot();
+        self.emit("connection", ConnectionState::Connected);
         if !w.server.description.is_empty() {
             self.system_chat(w.server.description);
         }
@@ -429,7 +512,15 @@ impl App {
         Ok(())
     }
 
+    /// Disconnects on the user's request; stops reconnecting.
     fn disconnect(&self) {
+        self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.resume.lock().unwrap() = None;
+        self.drop_connection();
+        self.emit("connection", ConnectionState::Disconnected);
+    }
+
+    fn drop_connection(&self) {
         let old = self.conn.lock().unwrap().take();
         if let Some(a) = old {
             a.session.close();
@@ -438,8 +529,62 @@ impl App {
         }
     }
 
+    /// Retries with growing delays until it works, the user cancels, or the
+    /// server refuses for good.
+    async fn reconnect_loop(self: Arc<Self>, epoch: u64) {
+        let mut attempt: u32 = 0;
+        loop {
+            let delay_secs = (1u64 << attempt.min(5)).min(MAX_RECONNECT_DELAY_SECS);
+            self.emit(
+                "connection",
+                ConnectionState::Reconnecting {
+                    attempt: attempt + 1,
+                    delay_secs,
+                },
+            );
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            let current = || self.reconnect_epoch.load(Ordering::SeqCst) == epoch;
+            let Some(resume) = self.resume.lock().unwrap().clone().filter(|_| current()) else {
+                return;
+            };
+            match self
+                .connect_inner(resume.address.clone(), resume.nickname.clone(), resume.password.clone())
+                .await
+            {
+                Ok(()) if !current() => {
+                    // The user disconnected while we were connecting.
+                    self.drop_connection();
+                    return;
+                }
+                Ok(()) => {
+                    self.restore_session(&resume);
+                    self.notice("info", "Wieder verbunden");
+                    return;
+                }
+                Err(f) if f.fatal => {
+                    *self.resume.lock().unwrap() = None;
+                    self.emit("connection", ConnectionState::Disconnected);
+                    self.notice("error", format!("Neu verbinden nicht möglich: {}", f.message));
+                    return;
+                }
+                Err(_) => attempt += 1,
+            }
+        }
+    }
+
+    /// Back to the previous channel and voice state after reconnecting.
+    fn restore_session(&self, resume: &Resume) {
+        if let Some(channel) = resume.channel {
+            let password = resume.channel_passwords.get(&channel).cloned();
+            let _ = self.send(ClientMsg::JoinChannel { channel, password });
+        }
+        if resume.muted || resume.deafened {
+            let _ = self.set_voice_state(resume.muted, resume.deafened);
+        }
+    }
+
     /// Returns false once this connection is gone.
-    fn handle_event(&self, generation: u64, ev: Event) -> bool {
+    fn handle_event(self: &Arc<Self>, generation: u64, ev: Event) -> bool {
         match ev {
             Event::Voice(p) => {
                 if let Some(audio) = self.audio.lock().unwrap().as_ref() {
@@ -460,7 +605,18 @@ impl App {
                     drop(conn);
                     self.stop_audio();
                     self.emit_snapshot();
-                    self.notice("error", format!("Verbindung getrennt: {reason}"));
+                    let kicked = self.kicked.swap(false, Ordering::SeqCst);
+                    if !kicked && self.resume.lock().unwrap().is_some() {
+                        self.notice("error", format!("Verbindung verloren ({reason}), verbinde neu …"));
+                        let epoch = self.reconnect_epoch.load(Ordering::SeqCst);
+                        tauri::async_runtime::spawn(self.clone().reconnect_loop(epoch));
+                    } else {
+                        *self.resume.lock().unwrap() = None;
+                        self.emit("connection", ConnectionState::Disconnected);
+                        if !kicked {
+                            self.notice("error", format!("Verbindung getrennt: {reason}"));
+                        }
+                    }
                 }
                 false
             }
@@ -487,6 +643,19 @@ impl App {
                     audio.set_user_volume(c.id, v);
                 }
                 self.system_chat(format!("{} hat den Server betreten", c.nickname));
+                a.clients.insert(c.id, c);
+            }
+            ServerMsg::ClientUpdated(c) if c.id == a.my_id => {
+                if let Some(r) = self.resume.lock().unwrap().as_mut() {
+                    r.channel = Some(c.channel);
+                    r.muted = c.muted;
+                    r.deafened = c.deafened;
+                }
+                if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                    if a.clients.get(&c.id).is_some_and(|old| old.channel != c.channel) {
+                        audio.remove_speaker(c.id);
+                    }
+                }
                 a.clients.insert(c.id, c);
             }
             ServerMsg::ClientUpdated(c) => {
@@ -592,6 +761,7 @@ impl App {
             }
             ServerMsg::Kicked { reason } => {
                 changed = false;
+                self.kicked.store(true, Ordering::SeqCst);
                 let text = if reason.contains("gebannt") {
                     reason
                 } else if reason.is_empty() {
@@ -621,6 +791,15 @@ impl App {
     }
 
     fn send(&self, msg: ClientMsg) -> Result<(), String> {
+        if let ClientMsg::JoinChannel {
+            channel,
+            password: Some(p),
+        } = &msg
+        {
+            if let Some(r) = self.resume.lock().unwrap().as_mut() {
+                r.channel_passwords.insert(*channel, p.clone());
+            }
+        }
         let conn = self.conn.lock().unwrap();
         let a = conn.as_ref().ok_or("Nicht verbunden")?;
         a.session.send(msg).map_err(|e| e.to_string())
@@ -679,10 +858,20 @@ impl App {
     /// Periodically pushes speaking indicators and the input level to the UI.
     async fn ticker(self: Arc<Self>) {
         let mut last: Vec<ClientId> = Vec::new();
+        let mut ticks: u64 = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
             interval.tick().await;
-            let my_id = self.conn.lock().unwrap().as_ref().map(|a| a.my_id);
+            ticks += 1;
+            let (my_id, rtt) = match self.conn.lock().unwrap().as_ref() {
+                Some(a) => (Some(a.my_id), Some(a.session.rtt())),
+                None => (None, None),
+            };
+            if ticks % 10 == 0 {
+                if let Some(rtt) = rtt {
+                    self.emit("ping", rtt.as_millis() as u64);
+                }
+            }
             let (transmitting, level) = match self.audio.lock().unwrap().as_ref() {
                 Some(a) => (a.is_transmitting(), Some(a.input_level_db())),
                 None => (false, None),

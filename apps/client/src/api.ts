@@ -155,7 +155,14 @@ export interface Settings {
   output_volume: number;
   ptt_shortcut: string;
   user_volumes: Record<string, number>;
+  sounds_enabled: boolean;
+  sounds_volume: number;
 }
+
+export type ConnectionState =
+  | { state: "connected" }
+  | { state: "reconnecting"; attempt: number; delay_secs: number }
+  | { state: "disconnected" };
 
 export interface ChatEvent {
   target: TextTarget;
@@ -265,6 +272,8 @@ export interface Handlers {
   iconUploaded: (id: string) => void;
   keys: (keys: PrivilegeKeyInfo[]) => void;
   keyCreated: (key: string) => void;
+  connection: (state: ConnectionState) => void;
+  ping: (ms: number) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -281,6 +290,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<string>("icon-uploaded", (e) => h.iconUploaded(e.payload)),
     listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys(e.payload)),
     listen<string>("key-created", (e) => h.keyCreated(e.payload)),
+    listen<ConnectionState>("connection", (e) => h.connection(e.payload)),
+    listen<number>("ping", (e) => h.ping(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

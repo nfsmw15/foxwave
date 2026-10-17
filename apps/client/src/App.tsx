@@ -4,6 +4,7 @@ import {
   errorText,
   subscribe,
   type BanInfo,
+  type ConnectionState,
   type PrivilegeKeyInfo,
   type ChannelInfo,
   type ChatEvent,
@@ -21,6 +22,7 @@ import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, ServerSettingsDi
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { iconArrived, iconUploaded } from "./icons";
 import { GroupsDialog } from "./Groups";
+import { configureSounds, sounds } from "./sounds";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -85,6 +87,10 @@ export default function App() {
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
   const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
+  const [ping, setPing] = useState<number | null>(null);
+  const prevSnap = useRef<Snapshot>(EMPTY);
+  const connectionRef = useRef<ConnectionState>({ state: "disconnected" });
 
   const snapRef = useRef(snap);
   snapRef.current = snap;
@@ -107,7 +113,10 @@ export default function App() {
     let cancelled = false;
     subscribe({
       snapshot: setSnap,
-      chat: (c: ChatEvent) => addChat(chatKey(c.target, c.from, snapRef.current.my_id), { ...c }),
+      chat: (c: ChatEvent) => {
+        if (!c.system && c.from !== snapRef.current.my_id) sounds.message();
+        addChat(chatKey(c.target, c.from, snapRef.current.my_id), { ...c });
+      },
       notice: toast,
       speaking: (ids) => setSpeaking(new Set(ids)),
       level: setLevel,
@@ -118,6 +127,15 @@ export default function App() {
       iconUploaded,
       keys: setKeys,
       keyCreated: setCreatedKey,
+      connection: (c) => {
+        const prev = connectionRef.current;
+        if (c.state === "reconnecting" && prev.state === "connected") sounds.connectionLost();
+        if (c.state === "connected" && prev.state === "reconnecting") sounds.connected();
+        connectionRef.current = c;
+        setConnection(c);
+        if (c.state !== "connected") setPing(null);
+      },
+      ping: setPing,
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()
@@ -132,6 +150,26 @@ export default function App() {
       off?.();
     };
   }, [addChat, toast]);
+
+  useEffect(() => {
+    if (settings) configureSounds(settings.sounds_enabled, settings.sounds_volume);
+  }, [settings]);
+
+  // Sounds when someone enters or leaves our channel (not when we move ourselves).
+  useEffect(() => {
+    const prev = prevSnap.current;
+    prevSnap.current = snap;
+    if (!prev.connected || !snap.connected || prev.my_id !== snap.my_id) return;
+    const myChannel = (s: Snapshot) => s.clients.find((c) => c.id === s.my_id)?.channel;
+    const channel = myChannel(snap);
+    if (channel === undefined || channel !== myChannel(prev)) return;
+    const inChannel = (s: Snapshot) =>
+      new Set(s.clients.filter((c) => c.channel === channel && c.id !== s.my_id).map((c) => c.id));
+    const before = inChannel(prev);
+    const now = inChannel(snap);
+    if ([...now].some((id) => !before.has(id))) sounds.join();
+    else if ([...before].some((id) => !now.has(id))) sounds.leave();
+  }, [snap]);
 
   // Nobody is speaking once the connection is gone.
   useEffect(() => {
@@ -251,8 +289,16 @@ export default function App() {
     setUnread((u) => ({ ...u, [key]: 0 }));
   };
 
-  const toggleMute = () => me && run(api.setVoiceState(!me.muted, me.deafened));
-  const toggleDeafen = () => me && run(api.setVoiceState(me.muted, !me.deafened));
+  const toggleMute = () => {
+    if (!me) return;
+    (me.muted ? sounds.micOn : sounds.micOff)();
+    run(api.setVoiceState(!me.muted, me.deafened));
+  };
+  const toggleDeafen = () => {
+    if (!me) return;
+    (me.deafened ? sounds.micOn : sounds.micOff)();
+    run(api.setVoiceState(me.muted, !me.deafened));
+  };
 
   const ptt = (pressed: boolean) => {
     setPttDown(pressed);
@@ -366,12 +412,28 @@ export default function App() {
       </main>
 
       <footer className="statusbar">
-        <span className={snap.connected ? "dot online" : "dot"} />
-        <span>
-          {snap.connected
-            ? `${snap.server_name} (${snap.address}) · ${snap.clients.length}/${snap.max_clients} Nutzer${snap.has_password ? " · privat" : ""}`
-            : "Getrennt"}
-        </span>
+        <span className={snap.connected ? "dot online" : connection.state === "reconnecting" ? "dot waiting" : "dot"} />
+        {connection.state === "reconnecting" && !snap.connected ? (
+          <>
+            <span>
+              Verbindung verloren, neuer Versuch in {connection.delay_secs} s (Versuch {connection.attempt})
+            </span>
+            <button className="small" onClick={() => run(api.disconnect())}>
+              Abbrechen
+            </button>
+          </>
+        ) : (
+          <span>
+            {snap.connected
+              ? `${snap.server_name} (${snap.address}) · ${snap.clients.length}/${snap.max_clients} Nutzer${snap.has_password ? " · privat" : ""}`
+              : "Getrennt"}
+          </span>
+        )}
+        {snap.connected && ping !== null && (
+          <span className={ping < 60 ? "ping good" : ping < 150 ? "ping ok" : "ping bad"} title="Verzögerung zum Server">
+            {ping} ms
+          </span>
+        )}
         <span className="grow" />
         {me && (
           <>

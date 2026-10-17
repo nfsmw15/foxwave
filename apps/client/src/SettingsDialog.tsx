@@ -200,6 +200,30 @@ export function SettingsDialog(p: {
         </label>
       </fieldset>
 
+      <fieldset>
+        <legend>Benachrichtigungstöne</legend>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={s.sounds_enabled}
+            onChange={(e) => set("sounds_enabled", e.target.checked)}
+          />
+          Töne abspielen (Betreten, Verlassen, Nachrichten, Stummschalten, Verbindung)
+        </label>
+        <label>
+          Lautstärke der Töne: {Math.round(s.sounds_volume * 100)} %
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={s.sounds_volume}
+            disabled={!s.sounds_enabled}
+            onChange={(e) => set("sounds_volume", Number(e.target.value))}
+          />
+        </label>
+      </fieldset>
+
       <div className="grid">
         <label>
           Mikrofon-Verstärkung: {Math.round(s.input_gain * 100)} %
