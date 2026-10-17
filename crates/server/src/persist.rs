@@ -1,7 +1,9 @@
 //! Server data that survives restarts, stored as JSON in the data directory.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
@@ -13,12 +15,12 @@ pub const GROUP_MODERATOR: GroupId = 2;
 pub const GROUP_NORMAL: GroupId = 3;
 
 /// Argon2id hash in PHC string format.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PasswordHash(String);
 
-/// Light Argon2id parameters (4 MiB, 3 passes, a few ms): verification runs
-/// while the server state is locked, and attempts are rate limited per IP.
+/// Light Argon2id parameters (4 MiB, 3 passes, a few ms). Channel passwords
+/// guard rooms, not accounts, and attempts are rate limited per IP.
 fn hasher() -> Argon2<'static> {
     let params = Params::new(4 * 1024, 3, 1, None).expect("valid argon2 params");
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
@@ -95,8 +97,10 @@ impl Ban {
         }
     }
 
+    /// Times are whole seconds; a ban counts as active through its last
+    /// second, so it never lasts shorter than requested.
     pub fn expired(&self, now: u64) -> bool {
-        self.expires_at.is_some_and(|t| t <= now)
+        self.expires_at.is_some_and(|t| t < now)
     }
 }
 
@@ -227,5 +231,57 @@ impl Persisted {
             group: GROUP_ADMIN,
         });
         Some(key)
+    }
+}
+
+enum PersistCmd {
+    Save(Box<Persisted>),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Writes snapshots of the server data on a background thread, so disk I/O
+/// never happens while the server state is locked. Bursts of saves coalesce
+/// into one write of the latest snapshot.
+#[derive(Clone)]
+pub struct Persister {
+    tx: mpsc::Sender<PersistCmd>,
+}
+
+impl Persister {
+    pub fn start(path: PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<PersistCmd>();
+        std::thread::Builder::new().name("persist".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut latest = None;
+                let mut acks = Vec::new();
+                for cmd in std::iter::once(first).chain(rx.try_iter()) {
+                    match cmd {
+                        PersistCmd::Save(db) => latest = Some(db),
+                        PersistCmd::Flush(ack) => acks.push(ack),
+                    }
+                }
+                if let Some(db) = latest {
+                    if let Err(e) = db.save(&path) {
+                        tracing::error!("saving server data failed: {e:#}");
+                    }
+                }
+                for ack in acks {
+                    let _ = ack.send(());
+                }
+            }
+        })?;
+        Ok(Self { tx })
+    }
+
+    pub fn save(&self, db: &Persisted) {
+        let _ = self.tx.send(PersistCmd::Save(Box::new(db.clone())));
+    }
+
+    /// Blocks until everything queued so far is on disk.
+    pub fn flush(&self) {
+        let (ack, done) = mpsc::channel();
+        if self.tx.send(PersistCmd::Flush(ack)).is_ok() {
+            let _ = done.recv_timeout(Duration::from_secs(5));
+        }
     }
 }

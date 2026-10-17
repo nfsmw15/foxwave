@@ -696,3 +696,140 @@ async fn bans_can_be_listed_and_lifted() {
         .await
         .expect("unbanned");
 }
+
+#[tokio::test]
+async fn moderators_cannot_act_on_each_other() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut m1 = join(&server, "mod1").await;
+    let m2 = join(&server, "mod2").await;
+    for c in [m1.welcome.your_id, m2.welcome.your_id] {
+        admin.session.send(ClientMsg::SetClientGroup { client: c, group: 2 }).unwrap();
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == c && x.group == 2)).await;
+    }
+    m1.session
+        .send(ClientMsg::KickClient {
+            client: m2.welcome.your_id,
+            reason: String::new(),
+        })
+        .unwrap();
+    expect_msg(&mut m1.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    // ...and certainly not on the admin.
+    m1.session.send(ban(admin.welcome.your_id, None, false)).unwrap();
+    expect_msg(&mut m1.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+/// Regression test for an authentication relay found in an audit: a malicious
+/// server M forwards a victim's handshake to server B to log in as the victim.
+/// The signature is bound to the TLS session, so B must reject it.
+#[tokio::test]
+async fn relayed_authentication_is_rejected() {
+    use std::sync::Arc;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let b = start_server().await;
+    let victim = test_identity();
+    // The victim is a known admin on B.
+    join_admin(&b, "victim", &victim).await.session.close();
+
+    // Malicious server M with its own certificate.
+    let cert = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    let m = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let m_addr = m.local_addr().unwrap().to_string();
+    let b_addr: std::net::SocketAddr = b.addr.parse().unwrap();
+    let b_fingerprint = b.fingerprint.clone();
+
+    let relay = tokio::spawn(async move {
+        let conn = m.accept().await.unwrap().await.unwrap();
+        let (mut v_send, mut v_recv) = conn.accept_bi().await.unwrap();
+        let hello: ClientMsg = read_frame(&mut v_recv).await.unwrap();
+
+        // M connects to B as a client, pinning B's real certificate.
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(accept_pinned(&b_fingerprint));
+        let b_conn = ep.connect(b_addr, SERVER_NAME).unwrap().await.unwrap();
+        let (mut b_send, mut b_recv) = b_conn.open_bi().await.unwrap();
+        write_frame(&mut b_send, &hello).await.unwrap();
+        let challenge: ServerMsg = read_frame(&mut b_recv).await.unwrap();
+        write_frame(&mut v_send, &challenge).await.unwrap();
+        let auth: ClientMsg = read_frame(&mut v_recv).await.unwrap();
+        write_frame(&mut b_send, &auth).await.unwrap();
+        read_frame::<_, ServerMsg>(&mut b_recv).await.unwrap()
+    });
+
+    // The victim connects to M (trust on first use: no pinned fingerprint).
+    let _ = timeout(Duration::from_secs(5), connect(&m_addr, "victim", &victim, None, None)).await;
+    let answer = timeout(Duration::from_secs(5), relay).await.unwrap().unwrap();
+    assert!(
+        matches!(answer, ServerMsg::Error { code: ErrorCode::AuthFailed, .. }),
+        "B accepted a relayed login: {answer:?}"
+    );
+}
+
+/// Client config for the relay test that accepts only the given certificate.
+fn accept_pinned(fingerprint: &str) -> quinn::ClientConfig {
+    use std::sync::Arc;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    #[derive(Debug)]
+    struct Pinned(String, Arc<rustls::crypto::CryptoProvider>);
+    impl ServerCertVerifier for Pinned {
+        fn verify_server_cert(
+            &self,
+            cert: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            if voicechat_client_core::fingerprint_of(cert) == self.0 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("wrong cert".into()))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.1.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.1.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.1.signature_verification_algorithms.supported_schemes()
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned(fingerprint.to_string(), provider)))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()))
+}

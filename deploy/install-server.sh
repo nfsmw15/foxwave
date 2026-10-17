@@ -39,7 +39,9 @@ if [[ -n $IMPORT ]]; then
   # With DynamicUser the real directory is /var/lib/private/voicechat.
   install -d -m 0700 /var/lib/private
   install -d -m 0700 /var/lib/private/voicechat
-  cp -a "$IMPORT"/. /var/lib/private/voicechat/
+  # Don't keep the importing user's ownership; systemd hands the directory
+  # to the service's dynamic user on start.
+  cp -r --preserve=mode,timestamps "$IMPORT"/. /var/lib/private/voicechat/
   rm -f /var/lib/private/voicechat/*.tmp
   echo "Daten importiert aus $IMPORT"
 fi

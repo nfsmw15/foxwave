@@ -299,9 +299,18 @@ pub fn find_pow_counter(public_key: &[u8; 32], start: u64, level: u8) -> u64 {
         .expect("level is reachable")
 }
 
+/// TLS exporter label (RFC 5705/8446) for the authentication channel binding.
+pub const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-voicechat-auth";
+
 /// The bytes a client signs with its identity key to answer a challenge.
-pub fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
-    let mut msg = b"voicechat-auth-v1".to_vec();
+///
+/// `channel_binding` is keying material exported from this very TLS session
+/// (both sides derive the same value with [`AUTH_EXPORTER_LABEL`]). A server
+/// that relays the challenge to another server has a different TLS session
+/// there, so a relayed signature does not verify.
+pub fn auth_message(nonce: &[u8; 32], channel_binding: &[u8; 32]) -> Vec<u8> {
+    let mut msg = b"voicechat-auth-v2".to_vec();
+    msg.extend_from_slice(channel_binding);
     msg.extend_from_slice(nonce);
     msg
 }

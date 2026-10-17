@@ -2,14 +2,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
 use crate::limits::{Bucket, FailureLimiter, Limits};
-use crate::persist::{Ban, PasswordHash, Persisted, StoredChannel, StoredUser};
+use crate::persist::{Ban, PasswordHash, Persisted, Persister, StoredChannel, StoredUser};
 
 /// Longest temporary ban; anything longer should be permanent.
 const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -42,9 +41,19 @@ pub struct Session {
     last_rate_notice: Option<Instant>,
 }
 
+/// Work that must not run while the state is locked. The connection task
+/// performs it and reports back (see [`State::finish_join`]).
+pub enum Deferred {
+    CheckChannelPassword {
+        channel: ChannelId,
+        hash: PasswordHash,
+        password: String,
+    },
+}
+
 pub struct State {
     pub db: Persisted,
-    db_path: PathBuf,
+    persister: Persister,
     sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
     server_name: String,
@@ -128,10 +137,16 @@ fn deliver(s: &Session, msg: ServerMsg) {
 }
 
 impl State {
-    pub fn new(db: Persisted, db_path: PathBuf, server_name: String, welcome_message: String, limits: Limits) -> Self {
+    pub fn new(
+        db: Persisted,
+        persister: Persister,
+        server_name: String,
+        welcome_message: String,
+        limits: Limits,
+    ) -> Self {
         Self {
             db,
-            db_path,
+            persister,
             sessions: HashMap::new(),
             next_id: 1,
             server_name,
@@ -141,10 +156,9 @@ impl State {
         }
     }
 
+    /// Queues a snapshot for the background writer; no disk I/O under the lock.
     fn save(&self) {
-        if let Err(e) = self.db.save(&self.db_path) {
-            tracing::error!("saving server data failed: {e:#}");
-        }
+        self.persister.save(&self.db);
     }
 
     fn broadcast(&self, msg: &ServerMsg) {
@@ -174,12 +188,14 @@ impl State {
         }
     }
 
-    /// The actor may only act on targets that don't outrank them.
+    /// The actor may only act on clients of strictly lower rank: fewer
+    /// permissions than their own. Equals (two moderators) can't act on each other.
     fn require_rank(&self, actor: ClientId, target: ClientId) -> Reply {
-        if self.permissions(target).is_subset_of(self.permissions(actor)) {
+        let (a, t) = (self.permissions(actor), self.permissions(target));
+        if t.is_subset_of(a) && t != a {
             Ok(())
         } else {
-            deny(ErrorCode::PermissionDenied, "Ziel hat einen höheren Rang")
+            deny(ErrorCode::PermissionDenied, "Ziel hat denselben oder einen höheren Rang")
         }
     }
 
@@ -294,17 +310,17 @@ impl State {
         }
     }
 
-    pub fn handle(&mut self, id: ClientId, msg: ClientMsg) {
+    pub fn handle(&mut self, id: ClientId, msg: ClientMsg) -> Option<Deferred> {
         // A kicked client's connection may still deliver queued messages.
         let Some(session) = self.sessions.get_mut(&id) else {
-            return;
+            return None;
         };
         if !session.control.take() {
             session.dropped += 1;
             if session.dropped > MAX_DROPPED {
                 tracing::warn!(id, "client flooding, disconnecting");
                 session.conn.close(3u32.into(), b"flooding");
-                return;
+                return None;
             }
             // Tell the client, but at most once per second.
             let notify = session
@@ -320,11 +336,19 @@ impl State {
                     },
                 );
             }
-            return;
+            return None;
         }
-        if let Err((code, message)) = self.dispatch(id, msg) {
+        let result = match msg {
+            ClientMsg::JoinChannel { channel, password } => match self.prepare_join(id, channel, password) {
+                Ok(deferred) => return deferred,
+                Err(e) => Err(e),
+            },
+            msg => self.dispatch(id, msg),
+        };
+        if let Err((code, message)) = result {
             self.send_to(id, ServerMsg::Error { code, message });
         }
+        None
     }
 
     fn dispatch(&mut self, id: ClientId, msg: ClientMsg) -> Reply {
@@ -336,7 +360,7 @@ impl State {
                 self.send_to(id, ServerMsg::Pong { nonce });
                 Ok(())
             }
-            ClientMsg::JoinChannel { channel, password } => self.join(id, channel, password),
+            ClientMsg::JoinChannel { .. } => unreachable!("handled in handle()"),
             ClientMsg::SendText { target, text } => self.send_text(id, target, text),
             ClientMsg::CreateChannel {
                 parent,
@@ -396,24 +420,57 @@ impl State {
         self.broadcast(&msg);
     }
 
-    fn join(&mut self, id: ClientId, channel: ChannelId, password: Option<String>) -> Reply {
+    /// Joins directly, or hands back the password check, which is too slow
+    /// (Argon2) to run while every other client waits for the lock.
+    fn prepare_join(
+        &mut self,
+        id: ClientId,
+        channel: ChannelId,
+        password: Option<String>,
+    ) -> Result<Option<Deferred>, (ErrorCode, String)> {
         let Some(ch) = self.db.channels.get(&channel) else {
-            return deny(ErrorCode::NotFound, "Kanal existiert nicht");
+            return Err((ErrorCode::NotFound, "Kanal existiert nicht".into()));
         };
-        if let Some(hash) = ch.password.clone() {
-            if !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD) {
-                self.require_attempt_allowed(id)?;
-                let ok = password
-                    .as_deref()
-                    .is_some_and(|p| p.chars().count() <= MAX_PASSWORD_LEN && hash.verify(p));
-                if !ok {
-                    let ip = self.ip_of(id);
-                    self.failures.record_failure(ip);
-                    return deny(ErrorCode::WrongPassword, "Falsches Kanal-Passwort");
-                }
+        let needs_password =
+            ch.password.is_some() && !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD);
+        if !needs_password {
+            self.move_client(id, channel)?;
+            return Ok(None);
+        }
+        let hash = ch.password.clone().expect("checked above");
+        self.require_attempt_allowed(id)?;
+        match password.filter(|p| !p.is_empty() && p.chars().count() <= MAX_PASSWORD_LEN) {
+            Some(password) => Ok(Some(Deferred::CheckChannelPassword {
+                channel,
+                hash,
+                password,
+            })),
+            None => {
+                let ip = self.ip_of(id);
+                self.failures.record_failure(ip);
+                Err((ErrorCode::WrongPassword, "Falsches Kanal-Passwort".into()))
             }
         }
-        self.move_client(id, channel)
+    }
+
+    /// Completes a join after the password was checked outside the lock.
+    pub fn finish_join(&mut self, id: ClientId, channel: ChannelId, checked: &PasswordHash, ok: bool) {
+        if !self.sessions.contains_key(&id) {
+            return;
+        }
+        let result = if !ok {
+            let ip = self.ip_of(id);
+            self.failures.record_failure(ip);
+            deny(ErrorCode::WrongPassword, "Falsches Kanal-Passwort")
+        } else if self.db.channels.get(&channel).and_then(|c| c.password.as_ref()) != Some(checked) {
+            // Deleted or password changed while we were checking.
+            deny(ErrorCode::WrongPassword, "Das Kanal-Passwort wurde gerade geändert")
+        } else {
+            self.move_client(id, channel)
+        };
+        if let Err((code, message)) = result {
+            self.send_to(id, ServerMsg::Error { code, message });
+        }
     }
 
     fn move_client(&mut self, client: ClientId, channel: ChannelId) -> Reply {

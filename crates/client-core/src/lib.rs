@@ -260,7 +260,10 @@ async fn connect_once(
         ServerMsg::Challenge { nonce } => nonce,
         other => return Err(anyhow!("unexpected message: {other:?}").into()),
     };
-    let signature = identity.key.sign(&auth_message(&nonce)).to_bytes().to_vec();
+    let mut binding = [0u8; 32];
+    conn.export_keying_material(&mut binding, AUTH_EXPORTER_LABEL, b"")
+        .map_err(|_| anyhow!("TLS channel binding unavailable"))?;
+    let signature = identity.key.sign(&auth_message(&nonce, &binding)).to_bytes().to_vec();
     write_frame(&mut send, &ClientMsg::Auth { signature })
         .await
         .context("sending auth")?;

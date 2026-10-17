@@ -22,8 +22,8 @@ use voicechat_protocol::*;
 
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
-use persist::Persisted;
-use state::{State, OUTBOX_CAPACITY};
+use persist::{Persisted, Persister};
+use state::{Deferred, State, OUTBOX_CAPACITY};
 use tls::ServerIdentity;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +54,7 @@ struct Shared {
 pub struct Server {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
+    persister: Persister,
     limits: Limits,
     /// SHA-256 of the server certificate, for clients to verify.
     pub fingerprint: String,
@@ -98,6 +99,7 @@ impl Server {
         let mut db = Persisted::load_or_create(&db_path)?;
         let admin_key = db.ensure_admin_key();
         db.save(&db_path)?;
+        let persister = Persister::start(db_path)?;
 
         let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
             .with_context(|| format!("binding {}", config.bind))?;
@@ -107,7 +109,7 @@ impl Server {
             .map(|p| Sha256::digest(p.as_bytes()).into());
         let state = State::new(
             db,
-            db_path,
+            persister.clone(),
             config.server_name,
             config.welcome_message,
             config.limits.clone(),
@@ -120,6 +122,7 @@ impl Server {
                 password_digest,
                 min_security_level: config.limits.min_security_level,
             }),
+            persister,
             limits: config.limits,
             fingerprint: identity.fingerprint(),
             admin_key,
@@ -132,6 +135,11 @@ impl Server {
 
     pub fn has_password(&self) -> bool {
         self.shared.password_digest.is_some()
+    }
+
+    /// Handle to write pending data to disk, e.g. before shutting down.
+    pub fn persister(&self) -> Persister {
+        self.persister.clone()
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
@@ -188,84 +196,26 @@ async fn reject(send: &mut quinn::SendStream, code: ErrorCode, message: impl Int
 }
 
 async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
-    let conn = timeout(HANDSHAKE_TIMEOUT, incoming).await??;
-    let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await??;
-
-
-    let body = timeout(HANDSHAKE_TIMEOUT, read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN)).await??;
-    match hello_version(&body) {
-        Some(PROTOCOL_VERSION) => {}
-        Some(v) => {
-            return reject(
-                &mut send,
-                ErrorCode::VersionMismatch,
-                format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den Client aktualisieren."),
-            )
-            .await
-        }
-        None => bail!("expected Hello"),
-    }
-    let ClientMsg::Hello {
-        nickname,
-        public_key,
-        pow_counter,
-        server_password,
-        ..
-    } = decode(&body)?
-    else {
-        bail!("expected Hello");
+    // One deadline for the whole handshake. Per-step timeouts are not enough:
+    // a client can stall any single write by advertising no receive window.
+    let (conn, mut send, mut recv, id) = match timeout(HANDSHAKE_TIMEOUT, handshake(incoming, ip, &shared)).await {
+        Ok(Ok(Some(done))) => done,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => bail!("handshake timed out"),
     };
-
-    if security_level(&public_key, pow_counter) < shared.min_security_level {
-        let level = shared.min_security_level;
-        return reject(
-            &mut send,
-            ErrorCode::SecurityLevelTooLow(level),
-            format!("Der Server verlangt Sicherheitsstufe {level}"),
-        )
-        .await;
-    }
-
-    if let Some(expected) = &shared.password_digest {
-        if !shared.state.lock().failures.allowed(ip) {
-            return reject(&mut send, ErrorCode::RateLimited, "Zu viele Fehlversuche, bitte später erneut versuchen").await;
-        }
-        let given: [u8; 32] = Sha256::digest(server_password.unwrap_or_default().as_bytes()).into();
-        if !bool::from(given.ct_eq(expected)) {
-            shared.state.lock().failures.record_failure(ip);
-            return reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await;
-        }
-    }
-
-    let nonce: [u8; 32] = rand::random();
-    write_frame(&mut send, &ServerMsg::Challenge { nonce }).await?;
-    let body = timeout(HANDSHAKE_TIMEOUT, read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN)).await??;
-    let ClientMsg::Auth { signature } = decode(&body)? else {
-        bail!("expected Auth");
-    };
-    let verified = VerifyingKey::from_bytes(&public_key).ok().is_some_and(|key| {
-        Signature::from_slice(&signature)
-            .is_ok_and(|sig| key.verify_strict(&auth_message(&nonce), &sig).is_ok())
-    });
-    if !verified {
-        return reject(&mut send, ErrorCode::AuthFailed, "Identität konnte nicht bestätigt werden").await;
-    }
-
-    let uid = hex::encode(public_key);
-    let uid_ban = shared.state.lock().ban_check(&uid, ip);
-    if let Some(message) = uid_ban {
-        return reject(&mut send, ErrorCode::Banned, message).await;
-    }
     let (tx, mut rx) = mpsc::channel(OUTBOX_CAPACITY);
-    let registered = shared.state.lock().register(uid, &nickname, ip, conn.clone(), tx);
+    let registered = shared.state.lock().register(id.uid.clone(), &id.nickname, ip, conn.clone(), tx);
     let (id, welcome) = match registered {
         Ok(r) => r,
         Err((code, message)) => return reject(&mut send, code, message).await,
     };
     tracing::info!(id, %ip, "client connected");
-    write_frame(&mut send, &ServerMsg::Welcome(welcome)).await?;
 
     let writer = tokio::spawn(async move {
+        if write_frame(&mut send, &ServerMsg::Welcome(welcome)).await.is_err() {
+            return;
+        }
         while let Some(msg) = rx.recv().await {
             let kicked = matches!(msg, ServerMsg::Kicked { .. });
             if write_frame(&mut send, &msg).await.is_err() {
@@ -284,10 +234,23 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
             Ok(body) => decode::<ClientMsg>(&body),
             Err(e) => break e,
         };
-        match msg {
-            Ok(msg) => shared.state.lock().handle(id, msg),
+        let msg = match msg {
+            Ok(msg) => msg,
             // Malformed input is a broken or hostile client; drop it.
             Err(e) => break e,
+        };
+        let deferred = shared.state.lock().handle(id, msg);
+        if let Some(Deferred::CheckChannelPassword {
+            channel,
+            hash,
+            password,
+        }) = deferred
+        {
+            let checked = hash.clone();
+            let ok = tokio::task::spawn_blocking(move || checked.verify(&password))
+                .await
+                .unwrap_or(false);
+            shared.state.lock().finish_join(id, channel, &hash, ok);
         }
     };
 
@@ -297,6 +260,88 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
     conn.close(0u32.into(), b"bye");
     tracing::info!(id, "client disconnected: {result}");
     Ok(())
+}
+
+struct Verified {
+    uid: String,
+    nickname: String,
+}
+
+type Handshaken = (quinn::Connection, quinn::SendStream, quinn::RecvStream, Verified);
+
+/// Runs the handshake up to a verified identity. `Ok(None)` means the client
+/// was rejected with an error message.
+async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> anyhow::Result<Option<Handshaken>> {
+    let conn = incoming.await?;
+    let (mut send, mut recv) = conn.accept_bi().await?;
+
+    let body = read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await?;
+    match hello_version(&body) {
+        Some(PROTOCOL_VERSION) => {}
+        Some(v) => {
+            let message = format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den Client aktualisieren.");
+            reject(&mut send, ErrorCode::VersionMismatch, message).await.ok();
+            return Ok(None);
+        }
+        None => bail!("expected Hello"),
+    }
+    let ClientMsg::Hello {
+        nickname,
+        public_key,
+        pow_counter,
+        server_password,
+        ..
+    } = decode(&body)?
+    else {
+        bail!("expected Hello");
+    };
+
+    if security_level(&public_key, pow_counter) < shared.min_security_level {
+        let level = shared.min_security_level;
+        let message = format!("Der Server verlangt Sicherheitsstufe {level}");
+        reject(&mut send, ErrorCode::SecurityLevelTooLow(level), message).await.ok();
+        return Ok(None);
+    }
+
+    if let Some(expected) = &shared.password_digest {
+        if !shared.state.lock().failures.allowed(ip) {
+            let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
+            reject(&mut send, ErrorCode::RateLimited, message).await.ok();
+            return Ok(None);
+        }
+        let given: [u8; 32] = Sha256::digest(server_password.unwrap_or_default().as_bytes()).into();
+        if !bool::from(given.ct_eq(expected)) {
+            shared.state.lock().failures.record_failure(ip);
+            reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
+            return Ok(None);
+        }
+    }
+
+    let nonce: [u8; 32] = rand::random();
+    write_frame(&mut send, &ServerMsg::Challenge { nonce }).await?;
+    let body = read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await?;
+    let ClientMsg::Auth { signature } = decode(&body)? else {
+        bail!("expected Auth");
+    };
+    let mut binding = [0u8; 32];
+    conn.export_keying_material(&mut binding, AUTH_EXPORTER_LABEL, b"")
+        .map_err(|_| anyhow::anyhow!("TLS channel binding unavailable"))?;
+    let verified = VerifyingKey::from_bytes(&public_key).ok().is_some_and(|key| {
+        Signature::from_slice(&signature)
+            .is_ok_and(|sig| key.verify_strict(&auth_message(&nonce, &binding), &sig).is_ok())
+    });
+    if !verified {
+        reject(&mut send, ErrorCode::AuthFailed, "Identität konnte nicht bestätigt werden").await.ok();
+        return Ok(None);
+    }
+
+    let uid = hex::encode(public_key);
+    let ban = shared.state.lock().ban_check(&uid, ip);
+    if let Some(message) = ban {
+        reject(&mut send, ErrorCode::Banned, message).await.ok();
+        return Ok(None);
+    }
+    Ok(Some((conn, send, recv, Verified { uid, nickname })))
 }
 
 /// Relays a client's voice datagrams to everyone listening in the same channel.
