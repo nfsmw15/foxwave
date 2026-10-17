@@ -32,6 +32,7 @@ const JITTER_MAX_FRAMES: usize = 8;
 /// Keep transmitting this long after voice activity drops below the threshold.
 const VAD_HANGOVER: Duration = Duration::from_millis(400);
 const MAX_OPUS_PACKET: usize = 1275;
+const DEFAULT_BITRATE: u32 = 32_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransmitMode {
@@ -121,6 +122,9 @@ struct Controls {
     loopback: AtomicBool,
     /// Server echo test: send even while muted.
     echo_test: AtomicBool,
+    /// Channel codec: music mode and Opus bitrate.
+    codec_music: AtomicBool,
+    codec_bitrate: AtomicU32,
     running: AtomicBool,
 }
 
@@ -253,6 +257,8 @@ impl AudioEngine {
             transmitting: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
             echo_test: AtomicBool::new(false),
+            codec_music: AtomicBool::new(false),
+            codec_bitrate: AtomicU32::new(DEFAULT_BITRATE),
             running: AtomicBool::new(true),
         });
         let playback = Arc::new(Mutex::new(Playback::default()));
@@ -324,6 +330,14 @@ impl AudioEngine {
         if let Some(s) = pb.speakers.get_mut(&id) {
             s.volume = volume;
         }
+    }
+
+    /// Encoder settings of the current channel. Music mode uses Opus' full-band
+    /// "audio" application and skips noise suppression, which would treat
+    /// music as noise.
+    pub fn set_codec(&self, music: bool, bitrate: u32) {
+        self.controls.codec_music.store(music, Ordering::Relaxed);
+        self.controls.codec_bitrate.store(bitrate, Ordering::Relaxed);
     }
 
     /// Server echo test: frames are sent even while muted; the server returns them to us only.
@@ -539,16 +553,11 @@ fn encoder_loop<F>(
 ) where
     F: FnMut(EncodedFrame<'_>),
 {
-    let mut encoder = match opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!("opus encoder: {e}");
-            return;
-        }
+    let mut music = controls.codec_music.load(Ordering::Relaxed);
+    let mut bitrate = controls.codec_bitrate.load(Ordering::Relaxed);
+    let Some(mut encoder) = make_encoder(music, bitrate) else {
+        return;
     };
-    let _ = encoder.set_bitrate(opus::Bitrate::Bits(40_000));
-    let _ = encoder.set_inband_fec(true);
-    let _ = encoder.set_packet_loss_perc(10);
 
     let mut denoiser = nnnoiseless::DenoiseState::new();
     let mut frame = vec![0f32; FRAME_SAMPLES];
@@ -571,9 +580,24 @@ fn encoder_loop<F>(
             }
         }
 
+        // Follow channel codec changes.
+        let (want_music, want_bitrate) = (
+            controls.codec_music.load(Ordering::Relaxed),
+            controls.codec_bitrate.load(Ordering::Relaxed),
+        );
+        if want_music != music {
+            if let Some(e) = make_encoder(want_music, want_bitrate) {
+                encoder = e;
+                (music, bitrate) = (want_music, want_bitrate);
+            }
+        } else if want_bitrate != bitrate {
+            let _ = encoder.set_bitrate(opus::Bitrate::Bits(want_bitrate as i32));
+            bitrate = want_bitrate;
+        }
+
         let gain = controls.input_gain.load();
         frame.iter_mut().for_each(|s| *s *= gain);
-        if controls.noise_suppression.load(Ordering::Relaxed) {
+        if controls.noise_suppression.load(Ordering::Relaxed) && !music {
             // RNNoise works on 10 ms frames in 16-bit sample scale.
             for chunk in frame.chunks_mut(nnnoiseless::DenoiseState::FRAME_SIZE) {
                 chunk.iter_mut().for_each(|s| *s *= 32768.0);
@@ -631,6 +655,25 @@ fn encoder_loop<F>(
     }
 }
 
+fn make_encoder(music: bool, bitrate: u32) -> Option<opus::Encoder> {
+    let application = if music {
+        opus::Application::Audio
+    } else {
+        opus::Application::Voip
+    };
+    let mut encoder = match opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, application) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!("opus encoder: {e}");
+            return None;
+        }
+    };
+    let _ = encoder.set_bitrate(opus::Bitrate::Bits(bitrate as i32));
+    let _ = encoder.set_inband_fec(true);
+    let _ = encoder.set_packet_loss_perc(10);
+    Some(encoder)
+}
+
 /// f32 stored in an AtomicU32.
 struct AtomicF32(AtomicU32);
 
@@ -657,6 +700,20 @@ mod tests {
         let mut out = [0u8; MAX_OPUS_PACKET];
         let n = enc.encode_float(&frame, &mut out).unwrap();
         out[..n].to_vec()
+    }
+
+    #[test]
+    fn music_encoder_produces_larger_frames_at_high_bitrate() {
+        let mut low = make_encoder(false, 8_000).unwrap();
+        let mut high = make_encoder(true, 192_000).unwrap();
+        let mut n_low = 0;
+        let mut n_high = 0;
+        for i in 0..10 {
+            n_low += encode_tone(&mut low, i).len();
+            n_high += encode_tone(&mut high, i).len();
+        }
+        assert!(n_high > n_low * 4, "low {n_low}, high {n_high}");
+        assert!(n_high / 10 <= MAX_OPUS_PACKET);
     }
 
     #[test]

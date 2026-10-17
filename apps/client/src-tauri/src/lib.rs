@@ -125,6 +125,15 @@ struct Active {
 }
 
 impl Active {
+    /// Codec of the channel we're in.
+    fn my_codec(&self) -> Codec {
+        self.clients
+            .get(&self.my_id)
+            .and_then(|me| self.channels.get(&me.channel))
+            .map(|ch| ch.codec)
+            .unwrap_or_default()
+    }
+
     fn snapshot(&self) -> Snapshot {
         let my_group = self.clients.get(&self.my_id).map(|c| c.group);
         let perms = my_group
@@ -258,7 +267,7 @@ impl App {
         let old = self.audio.lock().unwrap().take();
         drop(old);
         let settings = self.settings.lock().unwrap().clone();
-        let (session, me, volumes) = {
+        let (session, me, volumes, codec) = {
             let conn = self.conn.lock().unwrap();
             match conn.as_ref() {
                 Some(a) => {
@@ -267,9 +276,9 @@ impl App {
                         .values()
                         .filter_map(|c| settings.user_volumes.get(&c.uid).map(|v| (c.id, *v)))
                         .collect();
-                    (Some(a.session.clone()), a.clients.get(&a.my_id).cloned(), volumes)
+                    (Some(a.session.clone()), a.clients.get(&a.my_id).cloned(), volumes, a.my_codec())
                 }
-                None => (None, None, Vec::new()),
+                None => (None, None, Vec::new(), Codec::DEFAULT),
             }
         };
         let engine = AudioEngine::start(&settings.audio(), move |frame| {
@@ -286,6 +295,7 @@ impl App {
                 for (id, v) in volumes {
                     engine.set_user_volume(id, v);
                 }
+                engine.set_codec(codec.kind == CodecKind::Music, codec.bitrate());
                 engine.set_loopback(self.loopback.load(Ordering::Relaxed));
                 engine.set_echo_test(self.echo_test.load(Ordering::Relaxed));
                 *self.audio.lock().unwrap() = Some(engine);
@@ -505,6 +515,13 @@ impl App {
             }
             ServerMsg::Challenge { .. } | ServerMsg::Welcome(_) | ServerMsg::Pong { .. } => {
                 changed = false;
+            }
+        }
+        if changed {
+            // Our channel or its codec may have changed.
+            if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                let codec = a.my_codec();
+                audio.set_codec(codec.kind == CodecKind::Music, codec.bitrate());
             }
         }
         let snap = changed.then(|| a.snapshot());

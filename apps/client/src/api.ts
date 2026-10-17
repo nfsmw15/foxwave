@@ -4,6 +4,27 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type TextTarget = "Channel" | "Server" | { Client: number };
 
+export type CodecKind = "Voice" | "Music";
+
+export interface Codec {
+  kind: CodecKind;
+  /** 0..=10 */
+  quality: number;
+}
+
+export const DEFAULT_CODEC: Codec = { kind: "Voice", quality: 6 };
+
+/** Same table as the Rust `Codec::bitrate`, in kbit/s. */
+export function codecKbps(c: Codec): number {
+  const voice = [8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64];
+  const music = [24, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192];
+  return (c.kind === "Music" ? music : voice)[Math.max(0, Math.min(10, c.quality))];
+}
+
+export function codecLabel(c: Codec): string {
+  return `${c.kind === "Music" ? "Musik" : "Sprache"}, Stufe ${c.quality} (${codecKbps(c)} kbit/s)`;
+}
+
 export interface ChannelInfo {
   id: number;
   parent: number | null;
@@ -11,6 +32,7 @@ export interface ChannelInfo {
   topic: string;
   has_password: boolean;
   order: number;
+  codec: Codec;
 }
 
 export interface ClientInfo {
@@ -114,7 +136,7 @@ export interface Device {
 export type ClientMsg =
   | { JoinChannel: { channel: number; password: string | null } }
   | { SendText: { target: TextTarget; text: string } }
-  | { CreateChannel: { parent: number | null; name: string; topic: string; password: string | null } }
+  | { CreateChannel: { parent: number | null; name: string; topic: string; password: string | null; codec: Codec } }
   | {
       EditChannel: {
         channel: number;
@@ -122,6 +144,7 @@ export type ClientMsg =
         topic: string | null;
         /** "" removes the password, null leaves it unchanged. */
         password: string | null;
+        codec: Codec | null;
       };
     }
   | { DeleteChannel: { channel: number } }

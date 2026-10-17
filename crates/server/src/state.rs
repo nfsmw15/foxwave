@@ -364,13 +364,15 @@ impl State {
                 name,
                 topic,
                 password,
-            } => self.create_channel(id, parent, name, topic, password),
+                codec,
+            } => self.create_channel(id, parent, name, topic, password, codec),
             ClientMsg::EditChannel {
                 channel,
                 name,
                 topic,
                 password,
-            } => self.edit_channel(id, channel, name, topic, password),
+                codec,
+            } => self.edit_channel(id, channel, name, topic, password, codec),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveClient { client, channel } => {
                 self.require(id, Permissions::MOVE_CLIENTS)?;
@@ -559,6 +561,7 @@ impl State {
         name: String,
         topic: String,
         password: Option<String>,
+        codec: Codec,
     ) -> Reply {
         self.require(id, Permissions::CREATE_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -582,6 +585,9 @@ impl State {
         if !valid_password(&password) {
             return deny(ErrorCode::InvalidRequest, "Passwort zu lang");
         }
+        if !codec.is_valid() {
+            return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
+        }
         if self.sibling_name_taken(parent, &name, None) {
             return deny(ErrorCode::NameInUse, "Kanalname existiert bereits");
         }
@@ -600,6 +606,7 @@ impl State {
             topic,
             password: password.filter(|p| !p.is_empty()).map(|p| PasswordHash::new(&p)),
             order,
+            codec,
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
@@ -616,6 +623,7 @@ impl State {
         name: Option<String>,
         topic: Option<String>,
         password: Option<Option<String>>,
+        codec: Option<Codec>,
     ) -> Reply {
         self.require(id, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -640,6 +648,9 @@ impl State {
         if password.as_ref().is_some_and(|p| !valid_password(p)) {
             return deny(ErrorCode::InvalidRequest, "Passwort zu lang");
         }
+        if codec.is_some_and(|c| !c.is_valid()) {
+            return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
+        }
         let ch = self.db.channels.get_mut(&channel).expect("checked above");
         if let Some(n) = name {
             ch.name = n;
@@ -649,6 +660,9 @@ impl State {
         }
         if let Some(p) = password {
             ch.password = p.filter(|p| !p.is_empty()).map(|p| PasswordHash::new(&p));
+        }
+        if let Some(c) = codec {
+            ch.codec = c;
         }
         let info = ch.info();
         self.save();

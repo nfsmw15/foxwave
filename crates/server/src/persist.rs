@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -47,6 +47,8 @@ pub struct StoredChannel {
     pub topic: String,
     pub password: Option<PasswordHash>,
     pub order: i32,
+    #[serde(default)]
+    pub codec: Codec,
 }
 
 impl StoredChannel {
@@ -58,6 +60,7 @@ impl StoredChannel {
             topic: self.topic.clone(),
             has_password: self.password.is_some(),
             order: self.order,
+            codec: self.codec,
         }
     }
 }
@@ -209,6 +212,7 @@ impl Persisted {
             topic: "Willkommen!".into(),
             password: None,
             order: 0,
+            codec: Codec::DEFAULT,
         };
         Self {
             channels: BTreeMap::from([(1, lobby)]),

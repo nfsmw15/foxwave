@@ -204,6 +204,27 @@ export default function App() {
     if (items.length) setMenu({ x, y, items });
   };
 
+  const openServerSettings = () => {
+    setServerSettings(null);
+    setDialog({ kind: "server" });
+    run(api.send("GetServerSettings"));
+  };
+
+  const openBanList = () => {
+    setBans(null);
+    setDialog({ kind: "banlist" });
+    run(api.send("ListBans"));
+  };
+
+  const serverMenu = (x: number, y: number) => {
+    const items: MenuItem[] = [];
+    if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
+    if (snap.perms.create_channel)
+      items.push({ label: "Kanal erstellen …", action: () => setDialog({ kind: "channel", parent: null }) });
+    if (snap.perms.ban_clients) items.push({ label: "Bannliste", action: openBanList });
+    if (items.length) setMenu({ x, y, items });
+  };
+
   const openTab = (key: string) => {
     setTab(key);
     setUnread((u) => ({ ...u, [key]: 0 }));
@@ -282,28 +303,7 @@ export default function App() {
             Schlüssel einlösen
           </button>
         )}
-        {snap.connected && snap.perms.edit_server && (
-          <button
-            onClick={() => {
-              setServerSettings(null);
-              setDialog({ kind: "server" });
-              run(api.send("GetServerSettings"));
-            }}
-          >
-            Server bearbeiten
-          </button>
-        )}
-        {snap.connected && snap.perms.ban_clients && (
-          <button
-            onClick={() => {
-              setBans(null);
-              setDialog({ kind: "banlist" });
-              run(api.send("ListBans"));
-            }}
-          >
-            Bannliste
-          </button>
-        )}
+        {snap.connected && snap.perms.ban_clients && <button onClick={openBanList}>Bannliste</button>}
         <span className="grow" />
         <button onClick={() => setDialog({ kind: "settings" })}>Einstellungen</button>
       </header>
@@ -319,6 +319,7 @@ export default function App() {
               onJoin={joinChannel}
               onChannelMenu={channelMenu}
               onClientMenu={clientMenu}
+              onServerMenu={serverMenu}
               onMove={moveClient}
               groupName={groupName}
             />

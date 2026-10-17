@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, PasswordChange, ServerSettings } from "./api";
+import { codecKbps, DEFAULT_CODEC } from "./api";
+import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, Codec, PasswordChange, ServerSettings } from "./api";
 
 export function Modal(p: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   return (
@@ -57,6 +58,7 @@ export function ChannelDialog(p: {
   const [topic, setTopic] = useState(p.edit?.topic ?? "");
   const [password, setPassword] = useState("");
   const [removePassword, setRemovePassword] = useState(false);
+  const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
 
   const submit = () => {
     if (!name.trim()) return;
@@ -67,10 +69,11 @@ export function ChannelDialog(p: {
           name: name !== p.edit.name ? name : null,
           topic: topic !== p.edit.topic ? topic : null,
           password: removePassword ? "" : password ? password : null,
+          codec: p.edit.codec.kind !== codec.kind || p.edit.codec.quality !== codec.quality ? codec : null,
         },
       });
     } else {
-      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic, password: password || null } });
+      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic, password: password || null, codec } });
     }
     p.onClose();
   };
@@ -107,6 +110,43 @@ export function ChannelDialog(p: {
           Passwort entfernen
         </label>
       )}
+      <fieldset>
+        <legend>Audioqualität</legend>
+        <div className="radios">
+          <label className="check">
+            <input
+              type="radio"
+              checked={codec.kind === "Voice"}
+              onChange={() => setCodec({ ...codec, kind: "Voice" })}
+            />
+            Sprache
+          </label>
+          <label className="check">
+            <input
+              type="radio"
+              checked={codec.kind === "Music"}
+              onChange={() => setCodec({ ...codec, kind: "Music" })}
+            />
+            Musik
+          </label>
+        </div>
+        <label>
+          Qualität: Stufe {codec.quality} ({codecKbps(codec)} kbit/s pro Sprecher)
+          <input
+            type="range"
+            min={0}
+            max={10}
+            step={1}
+            value={codec.quality}
+            onChange={(e) => setCodec({ ...codec, quality: Number(e.target.value) })}
+          />
+        </label>
+        <p className="hint">
+          {codec.kind === "Music"
+            ? "Für Musik und Streams. Die Rauschunterdrückung ist in diesem Kanal aus."
+            : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
+        </p>
+      </fieldset>
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
         <button className="primary" disabled={!name.trim()} onClick={submit}>

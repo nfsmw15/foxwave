@@ -1,3 +1,4 @@
+import { codecLabel } from "./api";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
 
 interface Props {
@@ -8,6 +9,7 @@ interface Props {
   onJoin: (ch: ChannelInfo) => void;
   onChannelMenu: (ch: ChannelInfo, x: number, y: number) => void;
   onClientMenu: (c: ClientInfo, x: number, y: number) => void;
+  onServerMenu: (x: number, y: number) => void;
   onMove: (c: ClientInfo, ch: ChannelInfo) => void;
   groupName: (id: number) => string;
 }
@@ -36,7 +38,7 @@ export function ChannelTree(p: Props) {
         <div
           className={`row channel${p.selected === ch.id ? " selected" : ""}`}
           style={{ paddingLeft: 8 + depth * 16 }}
-          title={ch.topic || undefined}
+          title={[ch.topic, codecLabel(ch.codec)].filter(Boolean).join("\n")}
           onClick={() => p.onSelect(ch.id)}
           onDoubleClick={() => p.onJoin(ch)}
           onContextMenu={(e) => {
@@ -53,7 +55,7 @@ export function ChannelTree(p: Props) {
             if (c && c.channel !== ch.id) p.onMove(c, ch);
           }}
         >
-          <span className="icon">{ch.has_password ? "🔒" : "#"}</span>
+          <span className="icon">{ch.has_password ? "🔒" : ch.codec.kind === "Music" ? "♪" : "#"}</span>
           <span className="name">{ch.name}</span>
           {ch.topic && <span className="topic">{ch.topic}</span>}
         </div>
@@ -89,7 +91,15 @@ export function ChannelTree(p: Props) {
 
   return (
     <div className="tree">
-      <div className="row server" title={p.snap.description || undefined}>
+      <div
+        className="row server"
+        title={p.snap.description || undefined}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          p.onServerMenu(e.clientX, e.clientY);
+        }}
+      >
         <span className="name">{p.snap.server_name}</span>
         {p.snap.has_password && <span className="badge" title="Privater Server">🔒</span>}
       </div>

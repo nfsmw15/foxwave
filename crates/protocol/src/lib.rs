@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -74,6 +74,53 @@ impl Permissions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodecKind {
+    /// Opus tuned for speech intelligibility.
+    Voice,
+    /// Opus tuned for full-band audio such as music.
+    Music,
+}
+
+pub const MAX_CODEC_QUALITY: u8 = 10;
+
+/// Audio settings of a channel; everyone talking in it encodes with these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Codec {
+    pub kind: CodecKind,
+    /// 0..=MAX_CODEC_QUALITY
+    pub quality: u8,
+}
+
+impl Codec {
+    /// Speech at 32 kbit/s.
+    pub const DEFAULT: Self = Self {
+        kind: CodecKind::Voice,
+        quality: 6,
+    };
+
+    /// Opus bitrate in bits per second for this setting.
+    pub fn bitrate(&self) -> u32 {
+        const VOICE_KBPS: [u32; 11] = [8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64];
+        const MUSIC_KBPS: [u32; 11] = [24, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192];
+        let q = self.quality.min(MAX_CODEC_QUALITY) as usize;
+        1000 * match self.kind {
+            CodecKind::Voice => VOICE_KBPS[q],
+            CodecKind::Music => MUSIC_KBPS[q],
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.quality <= MAX_CODEC_QUALITY
+    }
+}
+
+impl Default for Codec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelInfo {
     pub id: ChannelId,
@@ -82,6 +129,7 @@ pub struct ChannelInfo {
     pub topic: String,
     pub has_password: bool,
     pub order: i32,
+    pub codec: Codec,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +186,7 @@ pub enum ClientMsg {
         name: String,
         topic: String,
         password: Option<String>,
+        codec: Codec,
     },
     EditChannel {
         channel: ChannelId,
@@ -145,6 +194,7 @@ pub enum ClientMsg {
         topic: Option<String>,
         /// `Some(None)` removes the password.
         password: Option<Option<String>>,
+        codec: Option<Codec>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -539,6 +589,18 @@ mod tests {
         let key = [42u8; 32];
         let c = find_pow_counter(&key, 0, 10);
         assert!(security_level(&key, c) >= 10);
+    }
+
+    #[test]
+    fn codec_bitrates_cover_all_qualities() {
+        for q in 0..=MAX_CODEC_QUALITY {
+            for kind in [CodecKind::Voice, CodecKind::Music] {
+                let b = Codec { kind, quality: q }.bitrate();
+                assert!((8_000..=192_000).contains(&b));
+            }
+        }
+        assert_eq!(Codec::DEFAULT.bitrate(), 32_000);
+        assert!(!Codec { kind: CodecKind::Voice, quality: 11 }.is_valid());
     }
 
     #[test]

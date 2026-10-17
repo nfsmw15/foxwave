@@ -185,6 +185,7 @@ async fn normal_user_cannot_create_channel_but_admin_can() {
         name: "Gaming".into(),
         topic: String::new(),
         password: Some("geheim".into()),
+        codec: Codec::DEFAULT,
     };
     c.session.send(create()).unwrap();
     let err = expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { .. })).await;
@@ -223,6 +224,7 @@ async fn channel_password_is_enforced() {
             name: "Privat".into(),
             topic: String::new(),
             password: Some("pw".into()),
+            codec: Codec::DEFAULT,
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -535,6 +537,7 @@ async fn channel_count_is_capped() {
         name: name.into(),
         topic: String::new(),
         password: None,
+        codec: Codec::DEFAULT,
     };
     admin.session.send(create("eins")).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
@@ -847,6 +850,7 @@ async fn correct_password_spam_is_rate_limited() {
             name: "Privat".into(),
             topic: String::new(),
             password: Some("pw".into()),
+            codec: Codec::DEFAULT,
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1037,4 +1041,45 @@ async fn server_settings_survive_restart() {
     tokio::spawn(again.run());
     let c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
     assert_eq!(c.welcome.server.name, "Gespeichert");
+}
+
+#[tokio::test]
+async fn channel_codec_can_be_set_and_is_validated() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let music = Codec { kind: CodecKind::Music, quality: 10 };
+    admin
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: None,
+            name: "Musik".into(),
+            topic: String::new(),
+            password: None,
+            codec: music,
+        })
+        .unwrap();
+    let ServerMsg::ChannelCreated(ch) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(ch.codec, music);
+
+    let voice = Codec { kind: CodecKind::Voice, quality: 3 };
+    let edit = |codec| ClientMsg::EditChannel {
+        channel: ch.id,
+        name: None,
+        topic: None,
+        password: None,
+        codec: Some(codec),
+    };
+    admin.session.send(edit(voice)).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.codec == voice)).await;
+    admin.session.send(edit(Codec { kind: CodecKind::Voice, quality: 11 })).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // Normal users may not change it.
+    let mut user = join(&server, "user").await;
+    user.session.send(edit(music)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
