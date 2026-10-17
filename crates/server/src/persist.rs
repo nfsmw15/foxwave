@@ -293,6 +293,12 @@ impl Persisted {
             // Only users with a non-default group are worth remembering.
             let default_group = db.default_group;
             db.users.retain(|_, u| u.group != default_group);
+            // IP bans used to store the exact address; IPv6 bans now cover the /64.
+            for ban in &mut db.bans {
+                if let Some(ip) = ban.ip.as_deref().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
+                    ban.ip = Some(crate::limits::ban_key(ip));
+                }
+            }
             return Ok(db);
         }
         let fresh = Self::fresh();
@@ -424,6 +430,11 @@ pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<V
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
+        if name.ends_with(".tmp") {
+            // Left over from a crash between write and rename.
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
         if !voicechat_protocol::is_icon_id(&name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }

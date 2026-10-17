@@ -159,27 +159,36 @@ impl FailureLimiter {
 }
 
 /// Counts open connections in total and per IP.
+/// Open connections per network, and how many are still in the handshake.
 #[derive(Default)]
 pub struct ConnectionCounter {
-    total: usize,
+    handshaking: usize,
     per_ip: HashMap<IpAddr, usize>,
 }
 
 impl ConnectionCounter {
-    pub fn try_acquire(&mut self, ip: IpAddr, max_total: usize, max_per_ip: usize) -> bool {
+    /// A new connection starts in the handshake; `max_handshaking` bounds
+    /// those server-wide, `max_per_ip` all connections of one network.
+    pub fn try_acquire(&mut self, ip: IpAddr, max_handshaking: usize, max_per_ip: usize) -> bool {
         let ip = limit_key(ip);
         let n = self.per_ip.get(&ip).copied().unwrap_or(0);
-        if self.total >= max_total || n >= max_per_ip {
+        if self.handshaking >= max_handshaking || n >= max_per_ip {
             return false;
         }
-        self.total += 1;
+        self.handshaking += 1;
         self.per_ip.insert(ip, n + 1);
         true
     }
 
-    pub fn release(&mut self, ip: IpAddr) {
+    pub fn end_handshake(&mut self) {
+        self.handshaking = self.handshaking.saturating_sub(1);
+    }
+
+    pub fn release(&mut self, ip: IpAddr, still_handshaking: bool) {
         let ip = limit_key(ip);
-        self.total = self.total.saturating_sub(1);
+        if still_handshaking {
+            self.end_handshake();
+        }
         if let Some(n) = self.per_ip.get_mut(&ip) {
             *n -= 1;
             if *n == 0 {
@@ -222,6 +231,8 @@ mod tests {
         assert!(c.try_acquire(a, 10, 1));
         assert!(!c.try_acquire(b, 10, 1), "same /64");
         assert!(c.try_acquire(other, 10, 1));
+        c.release(a, true);
+        assert!(c.try_acquire(b, 10, 1), "slot freed");
         assert_eq!(ban_key(a), "2001:db8:1:2::/64");
         assert_eq!(ban_key(b), ban_key(a));
         let mapped: IpAddr = "::ffff:192.0.2.5".parse().unwrap();
@@ -241,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_counter_limits_per_ip_and_total() {
+    fn connection_counter_limits_per_ip_and_handshakes() {
         let mut c = ConnectionCounter::default();
         let a: IpAddr = "198.51.100.1".parse().unwrap();
         let b: IpAddr = "198.51.100.2".parse().unwrap();
@@ -249,8 +260,13 @@ mod tests {
         assert!(c.try_acquire(a, 3, 2));
         assert!(!c.try_acquire(a, 3, 2), "per-IP cap");
         assert!(c.try_acquire(b, 3, 2));
-        assert!(!c.try_acquire(b, 3, 2), "total cap");
-        c.release(a);
+        assert!(!c.try_acquire(b, 3, 2), "handshake cap");
+        // Finished handshakes free handshake capacity but still count per IP.
+        c.end_handshake();
+        c.end_handshake();
         assert!(c.try_acquire(b, 3, 2));
+        assert!(!c.try_acquire(a, 3, 2), "a's established connections still count");
+        c.release(a, false);
+        assert!(c.try_acquire(a, 3, 2));
     }
 }

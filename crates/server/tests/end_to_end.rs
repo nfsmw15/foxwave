@@ -1386,3 +1386,80 @@ async fn privilege_keys_can_be_created_used_and_revoked() {
     late.session.send(ClientMsg::UsePrivilegeKey { key: second }).unwrap();
     expect_msg(&mut late.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
 }
+
+#[tokio::test]
+async fn managers_cannot_mint_peers_but_full_admins_can_make_co_admins() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let manager_perms = Permissions::TALK
+        .union(Permissions::SEND_TEXT)
+        .union(Permissions::MANAGE_GROUPS)
+        .union(Permissions::ASSIGN_GROUPS);
+    let managers = new_group(&mut admin, "Manager", manager_perms).await;
+    let mut m = join(&server, "manager").await;
+    let mid = m.welcome.your_id;
+    admin.session.send(ClientMsg::SetClientGroup { client: mid, group: managers.id }).unwrap();
+    expect_msg(&mut m.events, |x| matches!(x, ServerMsg::ClientUpdated(c) if c.id == mid && c.group == managers.id)).await;
+
+    let denied = |x: &ServerMsg| matches!(x, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
+    // A group equal to the manager's own rights...
+    m.session
+        .send(ClientMsg::CreateGroup { name: "Klon".into(), permissions: manager_perms })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+    // ...keys for the manager's own group...
+    m.session
+        .send(ClientMsg::CreatePrivilegeKey { group: managers.id, description: String::new() })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+    // ...and assigning it to someone else are all refused.
+    let other = join(&server, "other").await;
+    m.session
+        .send(ClientMsg::SetClientGroup { client: other.welcome.your_id, group: managers.id })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+
+    // A full admin may still create co-admins.
+    admin
+        .session
+        .send(ClientMsg::CreatePrivilegeKey { group: 1, description: "Co-Admin".into() })
+        .unwrap();
+    expect_msg(&mut admin.events, |x| matches!(x, ServerMsg::PrivilegeKeyCreated { .. })).await;
+    // The manager doesn't even see that key.
+    m.session.send(ClientMsg::ListPrivilegeKeys).unwrap();
+    let ServerMsg::PrivilegeKeys(keys) = expect_msg(&mut m.events, |x| matches!(x, ServerMsg::PrivilegeKeys(_))).await
+    else {
+        unreachable!()
+    };
+    assert!(keys.iter().all(|k| k.group != 1), "{keys:?}");
+}
+
+#[tokio::test]
+async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    let config = || Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "x".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+        reset_settings: false,
+    };
+    drop(Server::bind(config()).unwrap());
+    // Simulate a ban written by an older version: exact IPv6 address.
+    let path = dir.join("server.json");
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["bans"] = serde_json::json!([{
+        "id": 1, "uid": null, "ip": "2001:db8:1:2::5", "nickname": "alt", "reason": "",
+        "banned_by": "admin", "created_at": 0, "expires_at": null
+    }]);
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let server = Server::bind(config()).unwrap();
+    server.persister().flush();
+    drop(server);
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(json["bans"][0]["ip"], "2001:db8:1:2::/64");
+}

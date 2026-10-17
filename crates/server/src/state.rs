@@ -33,7 +33,7 @@ fn unix_now() -> u64 {
 pub const OUTBOX_CAPACITY: usize = 512;
 /// Bytes queued for one client, so a few large messages (icons, long texts)
 /// can't add up to megabytes per client either.
-const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
 /// Stored bans at most; keeps the ban list well within one frame.
 const MAX_BANS: usize = 500;
 
@@ -46,6 +46,10 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::IconData { data, .. } => data.len() + 96,
         ServerMsg::Text { text, from_name, .. } => text.len() + from_name.len() + 32,
         ServerMsg::BanList(list) => list.len() * 512 + 16,
+        ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
+        ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
+        ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
+        ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => c.name.len() + c.topic.len() + 256,
         _ => 512,
     }
 }
@@ -205,6 +209,16 @@ impl State {
         self.db.settings.as_ref().expect("checked in State::new")
     }
 
+    /// Replaces a legacy Argon2 server password with the cheap salted form
+    /// after a successful login, so the slow check stops running pre-auth.
+    pub fn upgrade_legacy_password(&mut self, password: &str) {
+        let settings = self.db.settings.as_mut().expect("checked in State::new");
+        if matches!(settings.password, Some(ServerPassword::Legacy(_))) {
+            settings.password = Some(ServerPassword::new(password));
+            self.save();
+        }
+    }
+
     /// Queues a snapshot for the background writer; no disk I/O under the lock.
     fn save(&self) {
         self.persister.save(&self.db);
@@ -263,6 +277,15 @@ impl State {
     }
 
     /// Guards password and privilege-key checks against guessing.
+    /// Whether the actor may hand out (create, assign, key) a group with these
+    /// permissions: only groups strictly below themselves, so nobody can mint
+    /// peers they couldn't remove again. Only a full admin may create equals
+    /// (co-admins).
+    fn may_grant(&self, id: ClientId, group_perms: Permissions) -> bool {
+        let mine = self.permissions(id);
+        group_perms.is_subset_of(mine) && (group_perms != mine || mine == Permissions::ALL)
+    }
+
     fn require_attempt_allowed(&mut self, id: ClientId) -> Reply {
         let ip = self.ip_of(id);
         if self.failures.allowed(ip) {
@@ -988,8 +1011,8 @@ impl State {
             return deny(ErrorCode::LimitReached, "Maximale Anzahl an Gruppen erreicht");
         }
         let permissions = Permissions(permissions.0 & Permissions::KNOWN.0);
-        if !permissions.is_subset_of(self.permissions(id)) {
-            return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte mehr Rechte als du selbst");
+        if !self.may_grant(id, permissions) {
+            return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte so viele Rechte wie du oder mehr");
         }
         let group = GroupInfo {
             id: self.db.groups.keys().max().copied().unwrap_or(0) + 1,
@@ -1082,11 +1105,10 @@ impl State {
 
     /// Keys for groups within the actor's own permissions.
     fn visible_keys(&self, id: ClientId) -> Vec<PrivilegeKeyInfo> {
-        let mine = self.permissions(id);
         self.db
             .privilege_keys
             .iter()
-            .filter(|k| self.db.group_permissions(k.group).is_subset_of(mine))
+            .filter(|k| self.may_grant(id, self.db.group_permissions(k.group)))
             .map(|k| PrivilegeKeyInfo {
                 key: k.key.clone(),
                 group: k.group,
@@ -1108,8 +1130,8 @@ impl State {
         let Some(perms) = self.db.groups.get(&group).map(|g| g.permissions) else {
             return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
         };
-        if !perms.is_subset_of(self.permissions(id)) {
-            return deny(ErrorCode::PermissionDenied, "Gruppe ist höher als deine eigene");
+        if !self.may_grant(id, perms) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe steht nicht unter deinem Rang");
         }
         if group == self.db.default_group {
             return deny(ErrorCode::InvalidRequest, "Für die Standardgruppe braucht es keinen Schlüssel");
@@ -1135,12 +1157,11 @@ impl State {
     fn delete_key(&mut self, id: ClientId, key: &str) -> Reply {
         self.require(id, Permissions::ASSIGN_GROUPS)?;
         self.rate(id, |s| &mut s.channel_ops)?;
-        let mine = self.permissions(id);
         let Some(pos) = self.db.privilege_keys.iter().position(|k| k.key == key) else {
             return deny(ErrorCode::NotFound, "Schlüssel existiert nicht");
         };
-        if !self.db.group_permissions(self.db.privilege_keys[pos].group).is_subset_of(mine) {
-            return deny(ErrorCode::PermissionDenied, "Gruppe ist höher als deine eigene");
+        if !self.may_grant(id, self.db.group_permissions(self.db.privilege_keys[pos].group)) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe steht nicht unter deinem Rang");
         }
         self.db.privilege_keys.remove(pos);
         self.save();
@@ -1205,8 +1226,8 @@ impl State {
         let Some(target_perms) = self.db.groups.get(&group).map(|g| g.permissions) else {
             return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
         };
-        if !target_perms.is_subset_of(self.permissions(id)) {
-            return deny(ErrorCode::PermissionDenied, "Gruppe ist höher als deine eigene");
+        if !self.may_grant(id, target_perms) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe steht nicht unter deinem Rang");
         }
         self.require_rank(id, client)?;
         self.assign_group(client, group)

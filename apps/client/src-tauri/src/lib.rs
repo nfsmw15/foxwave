@@ -5,7 +5,7 @@ mod settings;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,7 +196,8 @@ impl Active {
                         .map(|(_, n)| *n)
                         .collect(),
                     editable: g.permissions.is_subset_of(perms) && g.permissions != perms,
-                    assignable: g.permissions.is_subset_of(perms),
+                    assignable: g.permissions.is_subset_of(perms)
+                        && (g.permissions != perms || perms == Permissions::ALL),
                 })
                 .collect(),
             perms: perms.into(),
@@ -229,6 +230,9 @@ pub struct App {
     reconnect_epoch: AtomicU64,
     /// The server removed us on purpose; don't reconnect.
     kicked: AtomicBool,
+    connected_since: Mutex<Option<Instant>>,
+    /// Consecutive short-lived connections; the next backoff starts here.
+    reconnect_streak: AtomicU32,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -261,6 +265,9 @@ struct ConnectFailure {
 
 /// Longest wait between reconnect attempts.
 const MAX_RECONNECT_DELAY_SECS: u64 = 30;
+/// A connection must hold this long before the reconnect backoff resets, so
+/// a server that drops us right after connecting can't force a tight loop.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 
 /// Cached custom icons at most (each up to ~22 KB as data URL).
 const MAX_CACHED_ICONS: usize = 512;
@@ -300,6 +307,8 @@ impl App {
             resume: Mutex::new(None),
             reconnect_epoch: AtomicU64::new(0),
             kicked: AtomicBool::new(false),
+            connected_since: Mutex::new(None),
+            reconnect_streak: AtomicU32::new(0),
         })
     }
 
@@ -407,6 +416,7 @@ impl App {
         password: Option<String>,
     ) -> Result<(), String> {
         self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+        self.reconnect_streak.store(0, Ordering::SeqCst);
         *self.resume.lock().unwrap() = None;
         self.drop_connection();
         let address = address.trim().to_string();
@@ -464,6 +474,7 @@ impl App {
             },
         })?;
         self.kicked.store(false, Ordering::SeqCst);
+        *self.connected_since.lock().unwrap() = Some(Instant::now());
 
         if pinned.is_none() {
             let mut known = self.known_servers.lock().unwrap();
@@ -532,7 +543,7 @@ impl App {
     /// Retries with growing delays until it works, the user cancels, or the
     /// server refuses for good.
     async fn reconnect_loop(self: Arc<Self>, epoch: u64) {
-        let mut attempt: u32 = 0;
+        let mut attempt = self.reconnect_streak.load(Ordering::SeqCst);
         loop {
             let delay_secs = (1u64 << attempt.min(5)).min(MAX_RECONNECT_DELAY_SECS);
             self.emit(
@@ -606,6 +617,16 @@ impl App {
                     self.stop_audio();
                     self.emit_snapshot();
                     let kicked = self.kicked.swap(false, Ordering::SeqCst);
+                    let stable = self
+                        .connected_since
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|t| t.elapsed() >= STABLE_CONNECTION);
+                    if stable {
+                        self.reconnect_streak.store(0, Ordering::SeqCst);
+                    } else {
+                        self.reconnect_streak.fetch_add(1, Ordering::SeqCst);
+                    }
                     if !kicked && self.resume.lock().unwrap().is_some() {
                         self.notice("error", format!("Verbindung verloren ({reason}), verbinde neu …"));
                         let epoch = self.reconnect_epoch.load(Ordering::SeqCst);

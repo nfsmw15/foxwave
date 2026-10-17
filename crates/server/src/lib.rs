@@ -26,8 +26,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tls::ServerIdentity;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Extra connection slots for handshakes in progress beyond `max_clients`.
-const HANDSHAKE_SLACK: usize = 16;
+/// Connections still in the handshake at once. Counted apart from
+/// established clients, so a full server still lets admins (who may exceed
+/// the client limit) through the handshake.
+const MAX_HANDSHAKES: usize = 32;
 /// Voice packets per client: 50/s is normal for 20 ms frames.
 const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 /// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
@@ -71,11 +73,21 @@ pub struct Server {
 struct Slot {
     shared: Arc<Shared>,
     ip: IpAddr,
+    handshaking: std::sync::atomic::AtomicBool,
+}
+
+impl Slot {
+    fn mark_established(&self) {
+        if self.handshaking.swap(false, Ordering::SeqCst) {
+            self.shared.connections.lock().end_handshake();
+        }
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.shared.connections.lock().release(self.ip);
+        let handshaking = *self.handshaking.get_mut();
+        self.shared.connections.lock().release(self.ip, handshaking);
     }
 }
 
@@ -169,13 +181,10 @@ impl Server {
                 continue;
             }
             let ip = incoming.remote_address().ip().to_canonical();
-            // Limits can change at runtime through the admin settings.
-            let (max_total, max_per_ip) = {
-                let state = self.shared.state.lock();
-                let s = state.settings();
-                (s.max_clients + HANDSHAKE_SLACK, s.max_connections_per_ip)
-            };
-            let acquired = self.shared.connections.lock().try_acquire(ip, max_total, max_per_ip);
+            // The per-IP limit can change at runtime through the admin settings;
+            // the client limit itself is enforced at registration.
+            let max_per_ip = self.shared.state.lock().settings().max_connections_per_ip;
+            let acquired = self.shared.connections.lock().try_acquire(ip, MAX_HANDSHAKES, max_per_ip);
             if !acquired {
                 tracing::debug!(%ip, "connection refused: limit reached");
                 incoming.refuse();
@@ -184,10 +193,11 @@ impl Server {
             let slot = Slot {
                 shared: self.shared.clone(),
                 ip,
+                handshaking: std::sync::atomic::AtomicBool::new(true),
             };
             let shared = self.shared.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(incoming, ip, shared).await {
+                if let Err(e) = handle_connection(incoming, ip, shared, &slot).await {
                     tracing::debug!(%ip, "connection ended: {e:#}");
                 }
                 drop(slot);
@@ -209,7 +219,12 @@ async fn reject(send: &mut quinn::SendStream, code: ErrorCode, message: impl Int
     bail!("rejected: {code:?}");
 }
 
-async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
+async fn handle_connection(
+    incoming: quinn::Incoming,
+    ip: IpAddr,
+    shared: Arc<Shared>,
+    slot: &Slot,
+) -> anyhow::Result<()> {
     // One deadline for the whole handshake. Per-step timeouts are not enough:
     // a client can stall any single write by advertising no receive window.
     let (conn, mut send, mut recv, id) = match timeout(HANDSHAKE_TIMEOUT, handshake(incoming, ip, &shared)).await {
@@ -218,6 +233,7 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
         Ok(Err(e)) => return Err(e),
         Err(_) => bail!("handshake timed out"),
     };
+    slot.mark_established();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(OUTBOX_CAPACITY);
     let queued = Arc::new(AtomicUsize::new(0));
     let registered = shared
@@ -355,7 +371,13 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         let ok = plausible
             && match (expected.verify_fast(&given), expected) {
                 (Some(ok), _) => ok,
-                (None, ServerPassword::Legacy(hash)) => verify_password(shared, hash, given).await,
+                (None, ServerPassword::Legacy(hash)) => {
+                    let ok = verify_password(shared, hash, given.clone()).await;
+                    if ok {
+                        shared.state.lock().upgrade_legacy_password(&given);
+                    }
+                    ok
+                }
                 (None, _) => false,
             };
         if !ok {
