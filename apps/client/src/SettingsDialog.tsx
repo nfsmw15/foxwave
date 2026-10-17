@@ -68,7 +68,7 @@ export function SettingsDialog(p: {
       api.saveSettings(s).catch((e) => setError(errorText(e)));
     }, 150);
     return () => clearTimeout(t);
-  }, [s.vad_threshold_db, s.input_gain, s.output_volume, s.noise_suppression, s.transmit_mode]);
+  }, [s.vad_threshold_db, s.input_gain, s.output_volume, s.noise_suppression, s.echo_cancellation, s.auto_gain, s.transmit_mode]);
 
   const save = async () => {
     try {
@@ -197,6 +197,18 @@ export function SettingsDialog(p: {
             onChange={(e) => set("noise_suppression", e.target.checked)}
           />
           Rauschunterdrückung
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={s.echo_cancellation}
+            onChange={(e) => set("echo_cancellation", e.target.checked)}
+          />
+          Echounterdrückung (wichtig ohne Headset, über Lautsprecher)
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={s.auto_gain} onChange={(e) => set("auto_gain", e.target.checked)} />
+          Automatische Lautstärke (gleicht leises und lautes Sprechen aus)
         </label>
       </fieldset>
 

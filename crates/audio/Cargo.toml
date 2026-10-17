@@ -10,3 +10,4 @@ tracing.workspace = true
 cpal = "0.18"
 opus = "0.4"
 nnnoiseless = { version = "0.5", default-features = false }
+sonora = "0.2"

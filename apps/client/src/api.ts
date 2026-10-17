@@ -151,6 +151,8 @@ export interface Settings {
   transmit_mode: TransmitMode;
   vad_threshold_db: number;
   noise_suppression: boolean;
+  echo_cancellation: boolean;
+  auto_gain: boolean;
   input_gain: number;
   output_volume: number;
   ptt_shortcut: string;

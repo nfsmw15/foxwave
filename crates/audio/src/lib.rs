@@ -49,6 +49,10 @@ pub struct AudioSettings {
     pub mode: TransmitMode,
     pub vad_threshold_db: f32,
     pub noise_suppression: bool,
+    /// Removes our own playback from the microphone signal (speakers instead of a headset).
+    pub echo_cancellation: bool,
+    /// Evens out microphone loudness automatically.
+    pub auto_gain: bool,
     pub input_gain: f32,
     pub output_volume: f32,
 }
@@ -61,6 +65,8 @@ impl Default for AudioSettings {
             mode: TransmitMode::VoiceActivation,
             vad_threshold_db: -45.0,
             noise_suppression: true,
+            echo_cancellation: true,
+            auto_gain: false,
             input_gain: 1.0,
             output_volume: 1.0,
         }
@@ -122,6 +128,8 @@ struct Controls {
     loopback: AtomicBool,
     /// Server echo test: send even while muted.
     echo_test: AtomicBool,
+    echo_cancellation: AtomicBool,
+    auto_gain: AtomicBool,
     /// Channel codec: music mode and Opus bitrate.
     codec_music: AtomicBool,
     codec_bitrate: AtomicU32,
@@ -257,12 +265,16 @@ impl AudioEngine {
             transmitting: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
             echo_test: AtomicBool::new(false),
+            echo_cancellation: AtomicBool::new(settings.echo_cancellation),
+            auto_gain: AtomicBool::new(settings.auto_gain),
             codec_music: AtomicBool::new(false),
             codec_bitrate: AtomicU32::new(DEFAULT_BITRATE),
             running: AtomicBool::new(true),
         });
         let playback = Arc::new(Mutex::new(Playback::default()));
         let captured = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+        // What we play, as the echo canceller's reference (48 kHz mono).
+        let rendered = Arc::new(Mutex::new(VecDeque::<f32>::new()));
 
         // cpal streams are not Send on every platform, so one thread owns them.
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -270,9 +282,10 @@ impl AudioEngine {
             let controls = controls.clone();
             let playback = playback.clone();
             let captured = captured.clone();
+            let rendered = rendered.clone();
             let settings = settings.clone();
             thread::Builder::new().name("audio-devices".into()).spawn(move || {
-                let streams = open_streams(&settings, &controls, &playback, &captured);
+                let streams = open_streams(&settings, &controls, &playback, &captured, &rendered);
                 let ok = streams.is_ok();
                 let _ = ready_tx.send(streams.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
                 if ok {
@@ -294,7 +307,7 @@ impl AudioEngine {
             let playback = playback.clone();
             thread::Builder::new()
                 .name("audio-encoder".into())
-                .spawn(move || encoder_loop(controls, captured, playback, on_frame))?
+                .spawn(move || encoder_loop(controls, captured, rendered, playback, on_frame))?
         };
 
         Ok(Self {
@@ -365,6 +378,8 @@ impl AudioEngine {
         *self.controls.mode.lock().unwrap() = s.mode;
         self.controls.vad_threshold_db.store(s.vad_threshold_db);
         self.controls.noise_suppression.store(s.noise_suppression, Ordering::Relaxed);
+        self.controls.echo_cancellation.store(s.echo_cancellation, Ordering::Relaxed);
+        self.controls.auto_gain.store(s.auto_gain, Ordering::Relaxed);
         self.controls.input_gain.store(s.input_gain);
         self.controls.output_volume.store(s.output_volume);
     }
@@ -410,6 +425,7 @@ fn open_streams(
     controls: &Arc<Controls>,
     playback: &Arc<Mutex<Playback>>,
     captured: &Arc<Mutex<VecDeque<f32>>>,
+    rendered: &Arc<Mutex<VecDeque<f32>>>,
 ) -> anyhow::Result<(cpal::Stream, cpal::Stream)> {
     let host = cpal::default_host();
     let input = find_device(&host, settings.input_device.as_deref(), true)?;
@@ -428,11 +444,11 @@ fn open_streams(
         f => Err(anyhow!("Mikrofon-Format {f:?} wird nicht unterstützt")),
     }?;
     let out_stream = match out_cfg.sample_format() {
-        SampleFormat::F32 => build_output::<f32>(&output, out_stream_cfg, controls.clone(), playback.clone()),
-        SampleFormat::I16 => build_output::<i16>(&output, out_stream_cfg, controls.clone(), playback.clone()),
-        SampleFormat::I32 => build_output::<i32>(&output, out_stream_cfg, controls.clone(), playback.clone()),
-        SampleFormat::U16 => build_output::<u16>(&output, out_stream_cfg, controls.clone(), playback.clone()),
-        SampleFormat::F64 => build_output::<f64>(&output, out_stream_cfg, controls.clone(), playback.clone()),
+        SampleFormat::F32 => build_output::<f32>(&output, out_stream_cfg, controls.clone(), playback.clone(), rendered.clone()),
+        SampleFormat::I16 => build_output::<i16>(&output, out_stream_cfg, controls.clone(), playback.clone(), rendered.clone()),
+        SampleFormat::I32 => build_output::<i32>(&output, out_stream_cfg, controls.clone(), playback.clone(), rendered.clone()),
+        SampleFormat::U16 => build_output::<u16>(&output, out_stream_cfg, controls.clone(), playback.clone(), rendered.clone()),
+        SampleFormat::F64 => build_output::<f64>(&output, out_stream_cfg, controls.clone(), playback.clone(), rendered.clone()),
         f => Err(anyhow!("Lautsprecher-Format {f:?} wird nicht unterstützt")),
     }?;
     in_stream.play().context("Mikrofon starten")?;
@@ -512,6 +528,7 @@ fn build_output<T>(
     config: cpal::StreamConfig,
     controls: Arc<Controls>,
     playback: Arc<Mutex<Playback>>,
+    rendered: Arc<Mutex<VecDeque<f32>>>,
 ) -> anyhow::Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -528,6 +545,7 @@ where
             while pending.len() < frames {
                 let master = controls.output_volume.load();
                 playback.lock().unwrap().mix(&mut mixed, master);
+                feed_echo_reference(&controls, &rendered, &mixed);
                 resampled.clear();
                 resampler.process(&mixed, &mut resampled);
                 pending.extend(&resampled);
@@ -545,9 +563,114 @@ where
     Ok(stream)
 }
 
+/// Hands what we play to the echo canceller. Skipped during microphone tests:
+/// there the "echo" is our own voice, which must not be cancelled.
+fn feed_echo_reference(controls: &Controls, rendered: &Mutex<VecDeque<f32>>, mixed: &[f32]) {
+    let testing = controls.loopback.load(Ordering::Relaxed) || controls.echo_test.load(Ordering::Relaxed);
+    if !controls.echo_cancellation.load(Ordering::Relaxed) || testing {
+        return;
+    }
+    let mut r = rendered.lock().unwrap();
+    r.extend(mixed);
+    let cap = SAMPLE_RATE as usize / 2;
+    if r.len() > cap {
+        let excess = r.len() - cap;
+        r.drain(..excess);
+    }
+}
+
+/// 10 ms at 48 kHz, the block size of the WebRTC audio processing.
+const APM_FRAME: usize = 480;
+
+/// WebRTC audio processing (echo cancellation, automatic gain) for the
+/// microphone signal, rebuilt when the settings change.
+struct CaptureProcessing {
+    apm: Option<sonora::AudioProcessing>,
+    state: (bool, bool),
+    render_frame: Vec<f32>,
+    out: Vec<f32>,
+}
+
+impl CaptureProcessing {
+    fn new() -> Self {
+        Self {
+            apm: None,
+            state: (false, false),
+            render_frame: vec![0.0; APM_FRAME],
+            out: vec![0.0; APM_FRAME],
+        }
+    }
+
+    fn configure(&mut self, echo_cancellation: bool, auto_gain: bool) {
+        if self.apm.is_some() && self.state == (echo_cancellation, auto_gain) {
+            return;
+        }
+        self.state = (echo_cancellation, auto_gain);
+        if !echo_cancellation && !auto_gain {
+            self.apm = None;
+            return;
+        }
+        use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter};
+        let config = sonora::Config {
+            high_pass_filter: Some(HighPassFilter::default()),
+            echo_canceller: echo_cancellation.then(EchoCanceller::default),
+            gain_controller2: auto_gain.then(|| GainController2 {
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stream = sonora::StreamConfig::new(SAMPLE_RATE, 1);
+        self.apm = Some(
+            sonora::AudioProcessing::builder()
+                .config(config)
+                .capture_config(stream)
+                .render_config(stream)
+                .build(),
+        );
+    }
+
+    /// Processes 20 ms of microphone audio in place.
+    fn process(&mut self, frame: &mut [f32], rendered: &Mutex<VecDeque<f32>>) {
+        let Some(apm) = self.apm.as_mut() else {
+            rendered.lock().unwrap().clear();
+            return;
+        };
+        for chunk in frame.chunks_mut(APM_FRAME) {
+            // One far-end block per near-end block, as WebRTC expects. If
+            // playback ran ahead (bursty callbacks), catch up but keep one
+            // block in reserve; if nothing is playing, feed silence so the
+            // two streams stay aligned.
+            {
+                let mut r = rendered.lock().unwrap();
+                while r.len() >= 3 * APM_FRAME {
+                    for (d, s) in self.render_frame.iter_mut().zip(r.drain(..APM_FRAME)) {
+                        *d = s;
+                    }
+                    let mut sink = [0f32; APM_FRAME];
+                    let _ = apm.process_render_f32(&[&self.render_frame], &mut [&mut sink]);
+                }
+                if r.len() >= APM_FRAME {
+                    for (d, s) in self.render_frame.iter_mut().zip(r.drain(..APM_FRAME)) {
+                        *d = s;
+                    }
+                } else {
+                    self.render_frame.fill(0.0);
+                }
+            }
+            let mut sink = [0f32; APM_FRAME];
+            let _ = apm.process_render_f32(&[&self.render_frame], &mut [&mut sink]);
+            if apm.process_capture_f32(&[&*chunk], &mut [&mut self.out]).is_ok() {
+                chunk.copy_from_slice(&self.out);
+            }
+        }
+    }
+}
+
 fn encoder_loop<F>(
     controls: Arc<Controls>,
     captured: Arc<Mutex<VecDeque<f32>>>,
+    rendered: Arc<Mutex<VecDeque<f32>>>,
     playback: Arc<Mutex<Playback>>,
     mut on_frame: F,
 ) where
@@ -560,6 +683,7 @@ fn encoder_loop<F>(
     };
 
     let mut denoiser = nnnoiseless::DenoiseState::new();
+    let mut processing = CaptureProcessing::new();
     let mut frame = vec![0f32; FRAME_SAMPLES];
     let mut scratch = [0f32; nnnoiseless::DenoiseState::FRAME_SIZE];
     let mut packet = [0u8; MAX_OPUS_PACKET];
@@ -597,6 +721,11 @@ fn encoder_loop<F>(
 
         let gain = controls.input_gain.load();
         frame.iter_mut().for_each(|s| *s *= gain);
+        processing.configure(
+            controls.echo_cancellation.load(Ordering::Relaxed),
+            controls.auto_gain.load(Ordering::Relaxed),
+        );
+        processing.process(&mut frame, &rendered);
         if controls.noise_suppression.load(Ordering::Relaxed) && !music {
             // RNNoise works on 10 ms frames in 16-bit sample scale.
             for chunk in frame.chunks_mut(nnnoiseless::DenoiseState::FRAME_SIZE) {
@@ -714,6 +843,49 @@ mod tests {
         }
         assert!(n_high > n_low * 4, "low {n_low}, high {n_high}");
         assert!(n_high / 10 <= MAX_OPUS_PACKET);
+    }
+
+    /// Speech-like test signal: broadband noise with a syllable-rate envelope
+    /// (pure tones are periodic and make echo path estimation ambiguous).
+    fn voice_like(n: usize, _seed: f32) -> f32 {
+        let mut x = (n as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^= x >> 33;
+        let noise = (x as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        let t = n as f32 / SAMPLE_RATE as f32;
+        let env = 0.5 + 0.5 * (t * 4.0 * std::f32::consts::TAU).sin().abs();
+        0.3 * env * noise
+    }
+
+    #[test]
+    fn echo_canceller_removes_delayed_playback_from_microphone() {
+        let rendered = Mutex::new(VecDeque::new());
+        let mut p = CaptureProcessing::new();
+        p.configure(true, false);
+        let delay = 480; // 10 ms acoustic path
+        let mut played = vec![0f32; delay];
+        let (mut before, mut after) = (0f64, 0f64);
+        for f in 0..300 {
+            // 6 s of far-end audio; the microphone hears it attenuated and delayed.
+            let block: Vec<f32> = (0..FRAME_SAMPLES).map(|i| voice_like(f * FRAME_SAMPLES + i, 0.0)).collect();
+            rendered.lock().unwrap().extend(&block);
+            played.extend(&block);
+            let mut mic: Vec<f32> = played[f * FRAME_SAMPLES..f * FRAME_SAMPLES + FRAME_SAMPLES]
+                .iter()
+                .map(|s| s * 0.5)
+                .collect();
+            let echo: f64 = mic.iter().map(|s| (*s as f64).powi(2)).sum();
+            p.process(&mut mic, &rendered);
+            if f >= 200 {
+                // Measure after the canceller has converged.
+                before += echo;
+                after += mic.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+            }
+        }
+        let reduction_db = 10.0 * (before / after.max(1e-12)).log10();
+        eprintln!("echo reduction: {reduction_db:.1} dB");
+        assert!(reduction_db > 30.0, "echo only reduced by {reduction_db:.1} dB");
     }
 
     #[test]

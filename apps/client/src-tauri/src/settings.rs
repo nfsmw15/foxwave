@@ -32,6 +32,8 @@ pub struct Settings {
     pub transmit_mode: TransmitMode,
     pub vad_threshold_db: f32,
     pub noise_suppression: bool,
+    pub echo_cancellation: bool,
+    pub auto_gain: bool,
     pub input_gain: f32,
     pub output_volume: f32,
     /// Accelerator string like "F8" or "Ctrl+KeyT".
@@ -54,6 +56,8 @@ impl Default for Settings {
             transmit_mode: TransmitMode::VoiceActivation,
             vad_threshold_db: audio.vad_threshold_db,
             noise_suppression: audio.noise_suppression,
+            echo_cancellation: audio.echo_cancellation,
+            auto_gain: audio.auto_gain,
             input_gain: audio.input_gain,
             output_volume: audio.output_volume,
             ptt_shortcut: "F8".into(),
@@ -76,6 +80,8 @@ impl Settings {
             },
             vad_threshold_db: self.vad_threshold_db,
             noise_suppression: self.noise_suppression,
+            echo_cancellation: self.echo_cancellation,
+            auto_gain: self.auto_gain,
             input_gain: self.input_gain,
             output_volume: self.output_volume,
         }
