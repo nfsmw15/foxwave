@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions};
+use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -69,6 +69,42 @@ pub struct StoredUser {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ban {
+    pub id: u32,
+    pub uid: Option<String>,
+    /// Canonical IP address string.
+    pub ip: Option<String>,
+    pub nickname: String,
+    pub reason: String,
+    pub banned_by: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+}
+
+impl Ban {
+    pub fn info(&self) -> BanInfo {
+        BanInfo {
+            id: self.id,
+            uid: self.uid.clone(),
+            ip: self.ip.clone(),
+            nickname: self.nickname.clone(),
+            reason: self.reason.clone(),
+            banned_by: self.banned_by.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+        }
+    }
+
+    pub fn expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
+    }
+}
+
+fn first_id() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivilegeKey {
     pub key: String,
     pub group: GroupId,
@@ -84,6 +120,10 @@ pub struct Persisted {
     pub default_channel: ChannelId,
     pub default_group: GroupId,
     pub next_channel_id: ChannelId,
+    #[serde(default)]
+    pub bans: Vec<Ban>,
+    #[serde(default = "first_id")]
+    pub next_ban_id: u32,
 }
 
 impl Persisted {
@@ -95,6 +135,7 @@ impl Persisted {
             .union(Permissions::DELETE_CHANNEL)
             .union(Permissions::MOVE_CLIENTS)
             .union(Permissions::KICK_CLIENTS)
+            .union(Permissions::BAN_CLIENTS)
             .union(Permissions::JOIN_WITHOUT_PASSWORD);
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL),
@@ -133,6 +174,8 @@ impl Persisted {
             default_channel: 1,
             default_group: GROUP_NORMAL,
             next_channel_id: 2,
+            bans: Vec::new(),
+            next_ban_id: 1,
         }
     }
 

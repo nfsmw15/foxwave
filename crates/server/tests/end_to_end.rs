@@ -564,3 +564,135 @@ async fn data_files_are_private() {
     let mode = std::fs::metadata(&server.dir.0).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
 }
+
+// ---- bans ----
+
+async fn join_admin(server: &TestServer, nick: &str, id: &Identity) -> Connected {
+    let mut c = connect(&server.addr, nick, id, Some(&server.fingerprint), None).await.unwrap();
+    c.session
+        .send(ClientMsg::UsePrivilegeKey {
+            key: server.admin_key.clone(),
+        })
+        .unwrap();
+    let me = c.welcome.your_id;
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == me && x.group == 1)).await;
+    c
+}
+
+fn ban(client: ClientId, duration_secs: Option<u64>, ban_ip: bool) -> ClientMsg {
+    ClientMsg::BanClient {
+        client,
+        reason: "Störenfried".into(),
+        duration_secs,
+        ban_ip,
+    }
+}
+
+fn assert_banned(result: Result<Connected, ConnectError>) {
+    match result {
+        Err(ConnectError::Rejected { code: ErrorCode::Banned, message }) => {
+            assert!(message.contains("gebannt"), "{message}")
+        }
+        Err(e) => panic!("expected ban, got {e}"),
+        Ok(_) => panic!("expected ban, but connected"),
+    }
+}
+
+#[tokio::test]
+async fn ban_removes_client_and_blocks_its_identity() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let victim_id = test_identity();
+    let mut victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    let vid = victim.welcome.your_id;
+
+    admin.session.send(ban(vid, None, false)).unwrap();
+    let kicked = expect_msg(&mut victim.events, |m| matches!(m, ServerMsg::Kicked { .. })).await;
+    assert!(matches!(kicked, ServerMsg::Kicked { reason } if reason.contains("dauerhaft gebannt: Störenfried")));
+    let left = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientLeft { .. })).await;
+    assert_eq!(
+        left,
+        ServerMsg::ClientLeft {
+            id: vid,
+            reason: LeaveReason::Banned
+        }
+    );
+
+    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None).await);
+    // Without an IP ban, a different identity from the same address may join.
+    join(&server, "someone-else").await;
+}
+
+#[tokio::test]
+async fn ip_ban_blocks_new_identities_but_not_moderators() {
+    let server = start_server().await;
+    let admin_id = test_identity();
+    let admin = join_admin(&server, "admin", &admin_id).await;
+    let victim = join(&server, "victim").await;
+    admin.session.send(ban(victim.welcome.your_id, None, true)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Everyone here shares 127.0.0.1, like a household behind one router.
+    assert_banned(connect(&server.addr, "neu", &test_identity(), Some(&server.fingerprint), None).await);
+    admin.session.close();
+    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+        .await
+        .expect("the admin is exempt from IP bans");
+}
+
+#[tokio::test]
+async fn temporary_ban_expires() {
+    let server = start_server().await;
+    let admin = join_admin(&server, "admin", &test_identity()).await;
+    let victim_id = test_identity();
+    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    admin.session.send(ban(victim.welcome.your_id, Some(1), false)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None).await);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+        .await
+        .expect("ban has expired");
+}
+
+#[tokio::test]
+async fn normal_user_cannot_ban() {
+    let server = start_server().await;
+    let mut a = join(&server, "a").await;
+    let b = join(&server, "b").await;
+    a.session.send(ban(b.welcome.your_id, None, false)).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn bans_can_be_listed_and_lifted() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let victim_id = test_identity();
+    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    admin.session.send(ban(victim.welcome.your_id, Some(3600), false)).unwrap();
+
+    admin.session.send(ClientMsg::ListBans).unwrap();
+    let ServerMsg::BanList(list) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::BanList(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].nickname, "victim");
+    assert_eq!(list[0].banned_by, "admin");
+    assert!(list[0].expires_at.is_some() && list[0].ip.is_none());
+
+    admin.session.send(ClientMsg::Unban { ban: list[0].id }).unwrap();
+    let ServerMsg::BanList(list) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::BanList(_))).await else {
+        unreachable!()
+    };
+    assert!(list.is_empty());
+    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+        .await
+        .expect("unbanned");
+}

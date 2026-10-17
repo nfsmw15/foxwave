@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -47,6 +47,7 @@ impl Permissions {
     pub const KICK_CLIENTS: Self = Self(1 << 6);
     pub const ASSIGN_GROUPS: Self = Self(1 << 7);
     pub const JOIN_WITHOUT_PASSWORD: Self = Self(1 << 8);
+    pub const BAN_CLIENTS: Self = Self(1 << 9);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -165,6 +166,33 @@ pub enum ClientMsg {
     SetEchoTest {
         on: bool,
     },
+    BanClient {
+        client: ClientId,
+        reason: String,
+        /// `None` bans permanently.
+        duration_secs: Option<u64>,
+        /// Also ban the client's IP address (affects everyone behind it).
+        ban_ip: bool,
+    },
+    ListBans,
+    Unban {
+        ban: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BanInfo {
+    pub id: u32,
+    pub uid: Option<String>,
+    pub ip: Option<String>,
+    /// Nickname at the time of the ban.
+    pub nickname: String,
+    pub reason: String,
+    pub banned_by: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds; `None` is permanent.
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,12 +222,14 @@ pub enum ErrorCode {
     /// The identity's proof of work is below the level the server requires.
     SecurityLevelTooLow(u8),
     LimitReached,
+    Banned,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeaveReason {
     Disconnected,
     Kicked,
+    Banned,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +265,8 @@ pub enum ServerMsg {
     Pong {
         nonce: u64,
     },
+    /// Reply to `ListBans`, and after `Unban`.
+    BanList(Vec<BanInfo>),
 }
 
 /// Security level of an identity: leading zero bits of

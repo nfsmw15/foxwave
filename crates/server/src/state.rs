@@ -3,13 +3,20 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
 use crate::limits::{Bucket, FailureLimiter, Limits};
-use crate::persist::{PasswordHash, Persisted, StoredChannel, StoredUser};
+use crate::persist::{Ban, PasswordHash, Persisted, StoredChannel, StoredUser};
+
+/// Longest temporary ban; anything longer should be permanent.
+const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 
 /// Messages queued for one client. A client that stops reading fills this
 /// and is disconnected instead of growing server memory.
@@ -79,6 +86,33 @@ fn clean_name(name: &str, max: usize) -> Option<String> {
 fn valid_topic(topic: &str) -> bool {
     topic.chars().count() <= MAX_TOPIC_LEN
         && !topic.chars().any(|c| (c.is_control() && c != '\n') || is_deceptive(c))
+}
+
+fn sanitize_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|&c| !c.is_control() && !is_deceptive(c))
+        .take(MAX_TOPIC_LEN)
+        .collect()
+}
+
+fn ban_message(ban: &Ban) -> String {
+    let until = match ban.expires_at {
+        None => "dauerhaft".to_string(),
+        Some(t) => {
+            let mins = t.saturating_sub(unix_now()).div_ceil(60);
+            match mins {
+                0..=89 => format!("für {mins} Minuten"),
+                90..=2879 => format!("für {} Stunden", mins.div_ceil(60)),
+                _ => format!("für {} Tage", mins.div_ceil(1440)),
+            }
+        }
+    };
+    if ban.reason.is_empty() {
+        format!("Du bist {until} gebannt")
+    } else {
+        format!("Du bist {until} gebannt: {}", ban.reason)
+    }
 }
 
 fn valid_password(p: &Option<String>) -> bool {
@@ -323,6 +357,18 @@ impl State {
                 self.move_client(client, channel)
             }
             ClientMsg::KickClient { client, reason } => self.kick(id, client, reason),
+            ClientMsg::BanClient {
+                client,
+                reason,
+                duration_secs,
+                ban_ip,
+            } => self.ban(id, client, reason, duration_secs, ban_ip),
+            ClientMsg::ListBans => {
+                self.require(id, Permissions::BAN_CLIENTS)?;
+                self.send_ban_list(id);
+                Ok(())
+            }
+            ClientMsg::Unban { ban } => self.unban(id, ban),
             ClientMsg::SetClientGroup { client, group } => self.set_group(id, client, group),
             ClientMsg::UsePrivilegeKey { key } => self.use_privilege_key(id, &key),
             ClientMsg::SetEchoTest { on } => {
@@ -571,10 +617,18 @@ impl State {
             return deny(ErrorCode::InvalidRequest, "Du kannst dich nicht selbst kicken");
         }
         self.require_rank(id, client)?;
-        let Some(session) = self.sessions.get(&client) else {
+        if !self.sessions.contains_key(&client) {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
+        }
+        self.remove_client(client, sanitize_reason(&reason), LeaveReason::Kicked);
+        Ok(())
+    }
+
+    /// Tells a client why it is removed, then closes its connection.
+    fn remove_client(&mut self, client: ClientId, reason: String, how: LeaveReason) {
+        let Some(session) = self.sessions.get(&client) else {
+            return;
         };
-        let reason: String = reason.chars().filter(|c| !c.is_control()).take(MAX_TOPIC_LEN).collect();
         deliver(session, ServerMsg::Kicked { reason });
         // Give the writer a moment to deliver the Kicked message before closing.
         let conn = session.conn.clone();
@@ -582,8 +636,100 @@ impl State {
             tokio::time::sleep(Duration::from_millis(500)).await;
             conn.close(1u32.into(), b"kicked");
         });
-        self.unregister(client, LeaveReason::Kicked);
+        self.unregister(client, how);
+    }
+
+    fn ban(&mut self, id: ClientId, client: ClientId, reason: String, duration: Option<u64>, ban_ip: bool) -> Reply {
+        self.require(id, Permissions::BAN_CLIENTS)?;
+        if client == id {
+            return deny(ErrorCode::InvalidRequest, "Du kannst dich nicht selbst bannen");
+        }
+        self.require_rank(id, client)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let Some(target) = self.sessions.get(&client) else {
+            return deny(ErrorCode::NotFound, "Client existiert nicht");
+        };
+        if duration.is_some_and(|d| d == 0 || d > MAX_BAN_SECS) {
+            return deny(ErrorCode::InvalidRequest, "Ungültige Bann-Dauer");
+        }
+        let now = unix_now();
+        let ban = Ban {
+            id: self.db.next_ban_id,
+            uid: Some(target.info.uid.clone()),
+            ip: ban_ip.then(|| target.ip.to_string()),
+            nickname: target.info.nickname.clone(),
+            reason: sanitize_reason(&reason),
+            banned_by: self.sessions[&id].info.nickname.clone(),
+            created_at: now,
+            expires_at: duration.map(|d| now + d),
+        };
+        self.db.next_ban_id += 1;
+        let (uid, ip) = (target.info.uid.clone(), target.ip);
+        let message = ban_message(&ban);
+        self.db.bans.push(ban);
+        self.save();
+
+        // Remove every session the ban matches, e.g. a second client of the same person.
+        let affected: Vec<ClientId> = self
+            .sessions
+            .values()
+            .filter(|s| s.info.uid == uid || (ban_ip && s.ip == ip))
+            .map(|s| s.info.id)
+            .filter(|&c| c != id)
+            .collect();
+        for c in affected {
+            self.remove_client(c, message.clone(), LeaveReason::Banned);
+        }
         Ok(())
+    }
+
+    fn unban(&mut self, id: ClientId, ban: u32) -> Reply {
+        self.require(id, Permissions::BAN_CLIENTS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let before = self.db.bans.len();
+        self.db.bans.retain(|b| b.id != ban);
+        if self.db.bans.len() == before {
+            return deny(ErrorCode::NotFound, "Bann existiert nicht");
+        }
+        self.save();
+        self.send_ban_list(id);
+        Ok(())
+    }
+
+    fn send_ban_list(&mut self, id: ClientId) {
+        self.prune_bans();
+        let list = self.db.bans.iter().map(Ban::info).collect();
+        self.send_to(id, ServerMsg::BanList(list));
+    }
+
+    fn prune_bans(&mut self) {
+        let now = unix_now();
+        let before = self.db.bans.len();
+        self.db.bans.retain(|b| !b.expired(now));
+        if self.db.bans.len() != before {
+            self.save();
+        }
+    }
+
+    /// Reason shown to a banned client, or `None` if it may join. IP bans do
+    /// not apply to users who may ban themselves, so a moderator sharing an
+    /// address with someone they banned (same household, NAT) isn't locked out.
+    pub fn ban_check(&mut self, uid: &str, ip: IpAddr) -> Option<String> {
+        self.prune_bans();
+        let ip = ip.to_string();
+        let exempt_from_ip_bans = self
+            .db
+            .users
+            .get(uid)
+            .is_some_and(|u| self.db.group_permissions(u.group).contains(Permissions::BAN_CLIENTS));
+        self.db
+            .bans
+            .iter()
+            .find(|b| {
+                b.uid.as_deref() == Some(uid)
+                    || (!exempt_from_ip_bans && b.ip.as_deref() == Some(ip.as_str()))
+            })
+            .map(ban_message)
     }
 
     fn set_group(&mut self, id: ClientId, client: ClientId, group: GroupId) -> Reply {

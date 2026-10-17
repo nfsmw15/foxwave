@@ -35,6 +35,7 @@ struct PermView {
     delete_channel: bool,
     move_clients: bool,
     kick_clients: bool,
+    ban_clients: bool,
     assign_groups: bool,
 }
 
@@ -48,6 +49,7 @@ impl From<Permissions> for PermView {
             delete_channel: p.contains(Permissions::DELETE_CHANNEL),
             move_clients: p.contains(Permissions::MOVE_CLIENTS),
             kick_clients: p.contains(Permissions::KICK_CLIENTS),
+            ban_clients: p.contains(Permissions::BAN_CLIENTS),
             assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
         }
     }
@@ -437,6 +439,7 @@ impl App {
                 if let Some(c) = a.clients.remove(&id) {
                     let how = match reason {
                         LeaveReason::Kicked => "wurde gekickt",
+                        LeaveReason::Banned => "wurde gebannt",
                         LeaveReason::Disconnected => "hat den Server verlassen",
                     };
                     self.system_chat(format!("{} {how}", c.nickname));
@@ -469,9 +472,15 @@ impl App {
                 changed = false;
                 self.notice("error", message);
             }
+            ServerMsg::BanList(list) => {
+                changed = false;
+                self.emit("banlist", list);
+            }
             ServerMsg::Kicked { reason } => {
                 changed = false;
-                let text = if reason.is_empty() {
+                let text = if reason.contains("gebannt") {
+                    reason
+                } else if reason.is_empty() {
                     "Du wurdest vom Server gekickt".to_string()
                 } else {
                     format!("Du wurdest vom Server gekickt: {reason}")

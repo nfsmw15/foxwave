@@ -3,6 +3,7 @@ import {
   api,
   errorText,
   subscribe,
+  type BanInfo,
   type ChannelInfo,
   type ChatEvent,
   type ClientInfo,
@@ -14,7 +15,7 @@ import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
-import { ChannelDialog, PromptDialog, VolumeDialog } from "./Dialogs";
+import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, VolumeDialog } from "./Dialogs";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
 const EMPTY: Snapshot = {
@@ -36,6 +37,7 @@ const EMPTY: Snapshot = {
     delete_channel: false,
     move_clients: false,
     kick_clients: false,
+    ban_clients: false,
     assign_groups: false,
   },
 };
@@ -46,6 +48,8 @@ type Dialog =
   | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
   | { kind: "prompt"; title: string; label: string; secret?: boolean; onOk: (v: string) => void }
   | { kind: "volume"; client: ClientInfo }
+  | { kind: "ban"; client: ClientInfo }
+  | { kind: "banlist" }
   | null;
 
 interface Toast extends Notice {
@@ -65,6 +69,7 @@ export default function App() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
+  const [bans, setBans] = useState<BanInfo[] | null>(null);
 
   const snapRef = useRef(snap);
   snapRef.current = snap;
@@ -92,6 +97,7 @@ export default function App() {
       speaking: (ids) => setSpeaking(new Set(ids)),
       level: setLevel,
       ptt: setPttDown,
+      banlist: setBans,
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()
@@ -173,6 +179,8 @@ export default function App() {
           disabled: c.group === g.id,
           action: () => run(api.send({ SetClientGroup: { client: c.id, group: g.id } })),
         });
+    if (!self && snap.perms.ban_clients)
+      items.push({ label: "Bannen …", danger: true, action: () => setDialog({ kind: "ban", client: c }) });
     if (!self && snap.perms.kick_clients)
       items.push({
         label: "Vom Server kicken …",
@@ -264,6 +272,17 @@ export default function App() {
             }
           >
             Schlüssel einlösen
+          </button>
+        )}
+        {snap.connected && snap.perms.ban_clients && (
+          <button
+            onClick={() => {
+              setBans(null);
+              setDialog({ kind: "banlist" });
+              run(api.send("ListBans"));
+            }}
+          >
+            Bannliste
           </button>
         )}
         <span className="grow" />
@@ -365,6 +384,16 @@ export default function App() {
           secret={dialog.secret}
           onClose={() => setDialog(null)}
           onOk={dialog.onOk}
+        />
+      )}
+      {dialog?.kind === "ban" && (
+        <BanDialog client={dialog.client} onSubmit={(msg) => run(api.send(msg))} onClose={() => setDialog(null)} />
+      )}
+      {dialog?.kind === "banlist" && (
+        <BanListDialog
+          bans={bans}
+          onUnban={(id) => run(api.send({ Unban: { ban: id } }))}
+          onClose={() => setDialog(null)}
         />
       )}
       {dialog?.kind === "volume" && settings && (

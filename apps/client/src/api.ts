@@ -31,6 +31,7 @@ export interface Perms {
   delete_channel: boolean;
   move_clients: boolean;
   kick_clients: boolean;
+  ban_clients: boolean;
   assign_groups: boolean;
 }
 
@@ -108,7 +109,21 @@ export type ClientMsg =
   | { MoveClient: { client: number; channel: number } }
   | { KickClient: { client: number; reason: string } }
   | { SetClientGroup: { client: number; group: number } }
-  | { UsePrivilegeKey: { key: string } };
+  | { UsePrivilegeKey: { key: string } }
+  | { BanClient: { client: number; reason: string; duration_secs: number | null; ban_ip: boolean } }
+  | "ListBans"
+  | { Unban: { ban: number } };
+
+export interface BanInfo {
+  id: number;
+  uid: string | null;
+  ip: string | null;
+  nickname: string;
+  reason: string;
+  banned_by: string;
+  created_at: number;
+  expires_at: number | null;
+}
 
 export const FINGERPRINT_MISMATCH = "FINGERPRINT_MISMATCH:";
 
@@ -138,6 +153,7 @@ export interface Handlers {
   speaking: (ids: number[]) => void;
   level: (db: number) => void;
   ptt: (pressed: boolean) => void;
+  banlist: (bans: BanInfo[]) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -148,6 +164,7 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<number[]>("speaking", (e) => h.speaking(e.payload)),
     listen<number>("level", (e) => h.level(e.payload)),
     listen<boolean>("ptt", (e) => h.ptt(e.payload)),
+    listen<BanInfo[]>("banlist", (e) => h.banlist(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

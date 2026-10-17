@@ -191,6 +191,7 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
     let conn = timeout(HANDSHAKE_TIMEOUT, incoming).await??;
     let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await??;
 
+
     let body = timeout(HANDSHAKE_TIMEOUT, read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN)).await??;
     match hello_version(&body) {
         Some(PROTOCOL_VERSION) => {}
@@ -251,6 +252,10 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
     }
 
     let uid = hex::encode(public_key);
+    let uid_ban = shared.state.lock().ban_check(&uid, ip);
+    if let Some(message) = uid_ban {
+        return reject(&mut send, ErrorCode::Banned, message).await;
+    }
     let (tx, mut rx) = mpsc::channel(OUTBOX_CAPACITY);
     let registered = shared.state.lock().register(uid, &nickname, ip, conn.clone(), tx);
     let (id, welcome) = match registered {

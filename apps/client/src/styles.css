@@ -528,3 +528,29 @@ input[type="range"] {
 .toast.error {
   border-left-color: var(--danger);
 }
+
+table.bans {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+table.bans th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+table.bans td {
+  padding: 6px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: var(--danger);
+  color: #fff;
+}
