@@ -313,6 +313,7 @@ export function BanListDialog(p: { bans: BanInfo[] | null; onUnban: (id: number)
 }
 
 export function ServerSettingsDialog(p: {
+  channels: ChannelInfo[];
   current: ServerSettings | null;
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
@@ -362,10 +363,20 @@ export function ServerSettingsDialog(p: {
           onChange={(e) => set("description", e.target.value)}
         />
       </label>
+      <label>
+        Standardkanal (hier landen neue Nutzer)
+        <select value={s.default_channel} onChange={(e) => set("default_channel", Number(e.target.value))}>
+          {p.channels.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </label>
       <div className="grid">
         <label>
           Maximale Nutzer
-          {num("max_clients", 1, 1024)}
+          {num("max_clients", 1, 512)}
         </label>
         <label>
           {s.has_password ? "Neues Server-Passwort (leer = unverändert)" : "Server-Passwort (leer = öffentlich)"}
@@ -399,7 +410,7 @@ export function ServerSettingsDialog(p: {
           </label>
           <label>
             Maximale Kanäle
-            {num("max_channels", 1, 1000)}
+            {num("max_channels", 1, 300)}
           </label>
           <label>
             Sicherheitsstufe für Identitäten (0–26)

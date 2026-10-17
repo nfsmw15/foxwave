@@ -1,6 +1,6 @@
 //! Client settings and trusted server fingerprints, stored as JSON in the app config dir.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -19,6 +19,12 @@ pub struct Bookmark {
     pub name: String,
     pub address: String,
     pub nickname: String,
+    /// Remembered server password (settings file is private to the user).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Channel path ("Gaming/CS") to join after connecting.
+    #[serde(default)]
+    pub default_channel: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +50,8 @@ pub struct Settings {
     pub sounds_volume: f32,
     /// Closing the window keeps the client running in the tray.
     pub close_to_tray: bool,
+    /// Users (by uid) we don't want to hear, independent of the server.
+    pub local_mutes: HashSet<String>,
 }
 
 impl Default for Settings {
@@ -67,11 +75,21 @@ impl Default for Settings {
             sounds_enabled: true,
             sounds_volume: 0.5,
             close_to_tray: true,
+            local_mutes: HashSet::new(),
         }
     }
 }
 
 impl Settings {
+    /// Playback volume for a user: 0 if locally muted, else their own volume.
+    pub fn volume_for(&self, uid: &str) -> Option<f32> {
+        if self.local_mutes.contains(uid) {
+            Some(0.0)
+        } else {
+            self.user_volumes.get(uid).copied()
+        }
+    }
+
     pub fn audio(&self) -> AudioSettings {
         AudioSettings {
             input_device: self.input_device.clone(),
@@ -106,7 +124,26 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    write_private(&tmp, &serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Readable by the current user only (settings may hold server passwords).
+#[cfg(unix)]
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)
 }

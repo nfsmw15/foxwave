@@ -13,6 +13,8 @@ interface Props {
   onServerMenu: (x: number, y: number) => void;
   onMove: (c: ClientInfo, ch: ChannelInfo) => void;
   groupName: (id: number) => string;
+  /** uids muted locally by us */
+  localMutes: string[];
 }
 
 const byOrder = (a: ChannelInfo, b: ChannelInfo) => a.order - b.order || a.name.localeCompare(b.name);
@@ -66,6 +68,7 @@ export function ChannelTree(p: Props) {
             <span className="badge" title="Passwortgeschützt">🔒</span>
           )}
           <span className="name">{ch.name}</span>
+          {ch.id === p.snap.default_channel && <span className="badge" title="Standardkanal für neue Nutzer">★</span>}
           {ch.topic && <span className="topic">{ch.topic}</span>}
         </div>
         {clients.length > 0 && (
@@ -84,7 +87,11 @@ export function ChannelTree(p: Props) {
                   }}
                 >
                   <span className={`voice${p.speaking.has(c.id) ? " talking" : ""}`} />
-                  <span className="name">{c.nickname}</span>
+                  <span className={c.away !== null ? "name away" : "name"} title={c.away ? `Abwesend: ${c.away}` : undefined}>
+                    {c.nickname}
+                  </span>
+                  {c.away !== null && <span className="badge" title={c.away || "Abwesend"}>🌙</span>}
+                  {p.localMutes.includes(c.uid) && <span className="badge" title="Von dir lokal stummgeschaltet">🔕</span>}
                   {c.muted && <span className="badge" title="Mikrofon aus">🎙̸</span>}
                   {c.deafened && <span className="badge" title="Ton aus">🔇</span>}
                   <span className="group">{p.groupName(c.group)}</span>

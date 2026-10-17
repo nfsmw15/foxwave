@@ -353,6 +353,7 @@ impl State {
             group,
             muted: false,
             deafened: false,
+            away: None,
         };
         self.broadcast(&ServerMsg::ClientJoined(info.clone()));
         self.sessions.insert(
@@ -481,7 +482,7 @@ impl State {
             ClientMsg::Unban { ban } => self.unban(id, ban),
             ClientMsg::GetServerSettings => {
                 self.require(id, Permissions::EDIT_SERVER)?;
-                let view = self.settings().admin_view();
+                let view = self.settings().admin_view(self.db.default_channel);
                 self.send_to(id, ServerMsg::ServerSettings(view));
                 Ok(())
             }
@@ -501,6 +502,23 @@ impl State {
                 Ok(())
             }
             ClientMsg::DeletePrivilegeKey { key } => self.delete_key(id, &key),
+            ClientMsg::SetAway { message } => {
+                self.rate(id, |s| &mut s.text)?;
+                let away = message.map(|m| sanitize_reason(&m).chars().take(MAX_AWAY_MESSAGE_LEN).collect());
+                self.update_client(id, |c| c.away = away);
+                Ok(())
+            }
+            ClientMsg::Poke { client, message } => {
+                self.require(id, Permissions::SEND_TEXT)?;
+                self.rate(id, |s| &mut s.text)?;
+                if client == id || !self.sessions.contains_key(&client) {
+                    return deny(ErrorCode::NotFound, "Client existiert nicht");
+                }
+                let message = sanitize_reason(&message).chars().take(MAX_POKE_LEN).collect();
+                let from_name = self.sessions[&id].info.nickname.clone();
+                self.send_to(client, ServerMsg::Poked { from: id, from_name, message });
+                Ok(())
+            }
             ClientMsg::GetIcon { id: icon } => {
                 self.rate(id, |s| &mut s.icon_fetches)?;
                 let data = is_icon_id(&icon).then(|| self.icons.get(&icon)).flatten();
@@ -964,6 +982,11 @@ impl State {
         if !self.valid_icon(&u.icon) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
         }
+        if !self.db.channels.contains_key(&u.default_channel) {
+            return deny(ErrorCode::NotFound, "Standardkanal existiert nicht");
+        }
+        let default_changed = u.default_channel != self.db.default_channel;
+        self.db.default_channel = u.default_channel;
         let password = match u.password {
             PasswordChange::Keep => self.settings().password.clone(),
             PasswordChange::Remove => None,
@@ -985,8 +1008,12 @@ impl State {
             icon: u.icon,
         });
         self.save();
-        let (info, view) = (self.settings().info(), self.settings().admin_view());
+        let (info, view) = (self.settings().info(), self.settings().admin_view(self.db.default_channel));
         self.broadcast(&ServerMsg::ServerUpdated(info));
+        if default_changed {
+            let channel = self.db.default_channel;
+            self.broadcast(&ServerMsg::DefaultChannelChanged { channel });
+        }
         self.send_to(id, ServerMsg::ServerSettings(view));
         Ok(())
     }

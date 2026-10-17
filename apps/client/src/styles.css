@@ -687,3 +687,15 @@ textarea {
   padding: 1px 8px;
   font-size: 12px;
 }
+
+.row .name.away {
+  opacity: 0.55;
+}
+.line a {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+.line.old {
+  opacity: 0.6;
+}

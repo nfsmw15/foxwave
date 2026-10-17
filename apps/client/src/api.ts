@@ -46,6 +46,8 @@ export interface ClientInfo {
   group: number;
   muted: boolean;
   deafened: boolean;
+  /** Away message while away (may be empty), null when present. */
+  away: string | null;
 }
 
 export interface Perms {
@@ -111,6 +113,7 @@ export interface ServerSettings {
   min_security_level: number;
   has_password: boolean;
   icon: Icon;
+  default_channel: number;
 }
 
 export type PasswordChange = "Keep" | "Remove" | { Set: string };
@@ -140,6 +143,9 @@ export interface Bookmark {
   name: string;
   address: string;
   nickname: string;
+  password?: string | null;
+  /** Channel path such as "Gaming/CS" to join after connecting. */
+  default_channel?: string | null;
 }
 
 export interface Settings {
@@ -160,6 +166,7 @@ export interface Settings {
   sounds_enabled: boolean;
   sounds_volume: number;
   close_to_tray: boolean;
+  local_mutes: string[];
 }
 
 export type ConnectionState =
@@ -227,7 +234,9 @@ export type ClientMsg =
   | { DeleteGroup: { group: number } }
   | { CreatePrivilegeKey: { group: number; description: string } }
   | "ListPrivilegeKeys"
-  | { DeletePrivilegeKey: { key: string } };
+  | { DeletePrivilegeKey: { key: string } }
+  | { SetAway: { message: string | null } }
+  | { Poke: { client: number; message: string } };
 
 export interface BanInfo {
   id: number;
@@ -258,6 +267,9 @@ export const api = {
     invoke<void>("set_user_volume", { client, uid, volume }),
   audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
   requestIcon: (id: string) => invoke<string | null>("request_icon", { id }),
+  setLocalMute: (client: number, uid: string, muted: boolean) =>
+    invoke<void>("set_local_mute", { client, uid, muted }),
+  openLink: (url: string) => invoke<void>("open_link", { url }),
   setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
   setEchoTest: (on: boolean) => invoke<void>("set_echo_test", { on }),
 };
@@ -277,6 +289,7 @@ export interface Handlers {
   keyCreated: (key: string) => void;
   connection: (state: ConnectionState) => void;
   ping: (ms: number) => void;
+  poke: (p: { from: number; from_name: string; message: string }) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -295,6 +308,7 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<string>("key-created", (e) => h.keyCreated(e.payload)),
     listen<ConnectionState>("connection", (e) => h.connection(e.payload)),
     listen<number>("ping", (e) => h.ping(e.payload)),
+    listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

@@ -886,6 +886,7 @@ fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
         min_security_level: TEST_LEVEL,
         password,
         icon: Icon::Default,
+        default_channel: 1,
     })
 }
 
@@ -994,6 +995,7 @@ fn base_update() -> ServerSettingsUpdate {
         min_security_level: TEST_LEVEL,
         password: PasswordChange::Keep,
         icon: Icon::Default,
+        default_channel: 1,
     }
 }
 
@@ -1462,4 +1464,77 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
     drop(server);
     let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(json["bans"][0]["ip"], "2001:db8:1:2::/64");
+}
+
+// ---- away, poke, default channel ----
+
+#[tokio::test]
+async fn away_status_is_broadcast() {
+    let server = start_server().await;
+    let mut a = join(&server, "a").await;
+    let mut b = join(&server, "b").await;
+    let aid = a.welcome.your_id;
+    a.session.send(ClientMsg::SetAway { message: Some("Bin essen\u{202E}".into()) }).unwrap();
+    expect_msg(&mut b.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == aid && c.away.as_deref() == Some("Bin essen"))
+    })
+    .await;
+    a.session.send(ClientMsg::SetAway { message: None }).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == aid && c.away.is_none())).await;
+}
+
+#[tokio::test]
+async fn poke_reaches_only_the_target() {
+    let server = start_server().await;
+    let a = join(&server, "anna").await;
+    let mut b = join(&server, "bert").await;
+    let mut c = join(&server, "carl").await;
+    a.session
+        .send(ClientMsg::Poke { client: b.welcome.your_id, message: "Hallo?".into() })
+        .unwrap();
+    let poke = expect_msg(&mut b.events, |m| matches!(m, ServerMsg::Poked { .. })).await;
+    assert!(matches!(poke, ServerMsg::Poked { from_name, message, .. } if from_name == "anna" && message == "Hallo?"));
+    let leaked = timeout(Duration::from_millis(300), async {
+        loop {
+            if let Event::Message(ServerMsg::Poked { .. }) = c.events.recv().await.unwrap() {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(leaked.is_err());
+}
+
+#[tokio::test]
+async fn admin_sets_default_channel_for_new_clients() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: None,
+            name: "Eingang".into(),
+            topic: String::new(),
+            password: None,
+            codec: Codec::DEFAULT,
+            icon: Icon::Default,
+        })
+        .unwrap();
+    let ServerMsg::ChannelCreated(ch) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await
+    else {
+        unreachable!()
+    };
+    admin
+        .session
+        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { default_channel: ch.id, ..base_update() }))
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::DefaultChannelChanged { channel } if *channel == ch.id)).await;
+    let newbie = join(&server, "neu").await;
+    let me = newbie.welcome.clients.iter().find(|c| c.id == newbie.welcome.your_id).unwrap();
+    assert_eq!(me.channel, ch.id);
+    assert_eq!(newbie.welcome.default_channel, ch.id);
+    // The default channel can't be deleted, and unknown channels are refused.
+    admin.session.send(ClientMsg::DeleteChannel { channel: ch.id }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { .. })).await;
 }

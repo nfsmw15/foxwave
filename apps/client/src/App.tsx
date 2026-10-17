@@ -4,6 +4,7 @@ import {
   errorText,
   subscribe,
   type BanInfo,
+  type Bookmark,
   type ConnectionState,
   type PrivilegeKeyInfo,
   type ChannelInfo,
@@ -23,6 +24,8 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { iconArrived, iconUploaded } from "./icons";
 import { GroupsDialog } from "./Groups";
 import { configureSounds, sounds } from "./sounds";
+import { channelPath, FavoritesDialog, findChannelByPath } from "./Favorites";
+import { appendHistory, loadHistory } from "./history";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -64,6 +67,7 @@ type Dialog =
   | { kind: "banlist" }
   | { kind: "server" }
   | { kind: "groups" }
+  | { kind: "favorites" }
   | null;
 
 interface Toast extends Notice {
@@ -90,6 +94,9 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
+  /** Favorite we connected through, and its channel to join once connected. */
+  const [activeBookmark, setActiveBookmark] = useState<Bookmark | null>(null);
+  const pendingChannel = useRef<string | null>(null);
   const connectionRef = useRef<ConnectionState>({ state: "disconnected" });
 
   const snapRef = useRef(snap);
@@ -108,14 +115,29 @@ export default function App() {
     if (key !== tabRef.current) setUnread((u) => ({ ...u, [key]: (u[key] ?? 0) + 1 }));
   }, []);
 
+  /** Stable history scope: channel by id, private chats by the peer's identity. */
+  const historyScope = (key: string, s: Snapshot): string | null => {
+    if (key === "server") return "server";
+    if (key === "channel") {
+      const ch = s.clients.find((c) => c.id === s.my_id)?.channel;
+      return ch === undefined ? null : `channel:${ch}`;
+    }
+    const peer = s.clients.find((c) => c.id === Number(key.slice(3)));
+    return peer ? `pm:${peer.uid}` : null;
+  };
+
   useEffect(() => {
     let off: (() => void) | undefined;
     let cancelled = false;
     subscribe({
       snapshot: setSnap,
       chat: (c: ChatEvent) => {
-        if (!c.system && c.from !== snapRef.current.my_id) sounds.message();
-        addChat(chatKey(c.target, c.from, snapRef.current.my_id), { ...c });
+        const s = snapRef.current;
+        if (!c.system && c.from !== s.my_id) sounds.message();
+        const key = chatKey(c.target, c.from, s.my_id);
+        const scope = historyScope(key, s);
+        if (scope && !c.system && s.address) appendHistory(s.address, scope, c);
+        addChat(key, { ...c });
       },
       notice: toast,
       speaking: (ids) => setSpeaking(new Set(ids)),
@@ -136,6 +158,13 @@ export default function App() {
         if (c.state !== "connected") setPing(null);
       },
       ping: setPing,
+      poke: (p) => {
+        sounds.poke();
+        setToasts((t) => [
+          ...t,
+          { id: Date.now() + Math.random(), level: "info", text: `${p.from_name} stupst dich an${p.message ? `: ${p.message}` : ""}` },
+        ]);
+      },
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()
@@ -171,6 +200,27 @@ export default function App() {
     else if ([...before].some((id) => !now.has(id))) sounds.leave();
   }, [snap]);
 
+  // Chat history: server tab on connect, channel tab whenever our channel changes.
+  const myChannelId = snap.clients.find((c) => c.id === snap.my_id)?.channel;
+  useEffect(() => {
+    if (!snap.connected) return;
+    setChats((c) => ({ ...c, server: [...loadHistory(snap.address, "server"), ...(c.server ?? []).filter((l) => l.system)] }));
+  }, [snap.connected, snap.address]);
+  useEffect(() => {
+    if (!snap.connected || myChannelId === undefined) return;
+    setChats((c) => ({ ...c, channel: loadHistory(snap.address, `channel:${myChannelId}`) }));
+  }, [snap.connected, snap.address, myChannelId]);
+
+  // After connecting through a favorite, go to its default channel.
+  useEffect(() => {
+    const path = pendingChannel.current;
+    if (!snap.connected || !path || !myChannelId) return;
+    pendingChannel.current = null;
+    const ch = findChannelByPath(snap.channels, path);
+    if (ch) joinChannel(ch);
+    else toast({ level: "info", text: `Standardkanal „${path}“ gibt es auf diesem Server nicht` });
+  }, [snap.connected, myChannelId]);
+
   // Nobody is speaking once the connection is gone.
   useEffect(() => {
     if (!snap.connected) {
@@ -205,6 +255,18 @@ export default function App() {
 
   const channelMenu = (ch: ChannelInfo, x: number, y: number) => {
     const items: MenuItem[] = [{ label: "Betreten", action: () => joinChannel(ch), disabled: me?.channel === ch.id }];
+    if (activeBookmark && settings)
+      items.push({
+        label: "Als meinen Standardkanal setzen",
+        action: () => {
+          const path = channelPath(snap.channels, ch.id);
+          const bookmarks = settings.bookmarks.map((b) =>
+            b.address === activeBookmark.address ? { ...b, default_channel: path } : b,
+          );
+          run(saveSettings({ ...settings, bookmarks }));
+          toast({ level: "info", text: `„${path}“ ist jetzt dein Standardkanal für ${activeBookmark.name}` });
+        },
+      });
     if (snap.perms.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => setDialog({ kind: "channel", parent: ch.id }) });
     if (snap.perms.edit_channel)
@@ -222,8 +284,31 @@ export default function App() {
     const self = c.id === snap.my_id;
     const items: MenuItem[] = [];
     if (!self) {
-      items.push({ label: "Private Nachricht", action: () => openTab(`pm:${c.id}`) });
+      items.push({ label: "Private Nachricht", action: () => openPrivate(c) });
+      if (snap.perms.send_text)
+        items.push({
+          label: "Anstupsen …",
+          action: () =>
+            setDialog({
+              kind: "prompt",
+              title: `${c.nickname} anstupsen`,
+              label: "Nachricht (optional)",
+              onOk: (message) => run(api.send({ Poke: { client: c.id, message } })),
+            }),
+        });
       items.push({ label: "Lautstärke …", action: () => setDialog({ kind: "volume", client: c }) });
+      const muted = settings?.local_mutes.includes(c.uid) ?? false;
+      items.push({
+        label: muted ? "Lokal wieder hören" : "Lokal stummschalten",
+        action: () => {
+          run(api.setLocalMute(c.id, c.uid, !muted));
+          if (settings)
+            setSettings({
+              ...settings,
+              local_mutes: muted ? settings.local_mutes.filter((u) => u !== c.uid) : [...settings.local_mutes, c.uid],
+            });
+        },
+      });
     }
     if (!self && snap.perms.move_clients && me && c.channel !== me.channel)
       items.push({
@@ -289,6 +374,54 @@ export default function App() {
     setUnread((u) => ({ ...u, [key]: 0 }));
   };
 
+  const openPrivate = (c: ClientInfo) => {
+    const key = `pm:${c.id}`;
+    setChats((all) => (all[key] ? all : { ...all, [key]: loadHistory(snap.address, `pm:${c.uid}`) }));
+    openTab(key);
+  };
+
+  const toggleAway = () => {
+    if (!me) return;
+    if (me.away !== null) {
+      run(api.send({ SetAway: { message: null } }));
+    } else {
+      setDialog({
+        kind: "prompt",
+        title: "Abwesend",
+        label: "Nachricht (optional), z. B. „Bin essen“",
+        onOk: (message) => run(api.send({ SetAway: { message } })),
+      });
+    }
+  };
+
+  const connectBookmark = async (b: Bookmark) => {
+    setDialog(null);
+    try {
+      await api.connect(b.address, b.nickname, b.password ?? null);
+      afterConnect(b);
+    } catch (e) {
+      toast({ level: "error", text: errorText(e) });
+      setDialog({ kind: "connect" });
+    }
+  };
+
+  const afterConnect = (b: Bookmark | null) => {
+    setChats({});
+    setUnread({});
+    openTab("server");
+    setActiveBookmark(b);
+    pendingChannel.current = b?.default_channel || null;
+  };
+
+  const favoritesMenu = (x: number, y: number) => {
+    const items: MenuItem[] = (settings?.bookmarks ?? []).map((b) => ({
+      label: b.name || b.address,
+      action: () => connectBookmark(b),
+    }));
+    items.push({ label: "Favoriten verwalten …", action: () => setDialog({ kind: "favorites" }) });
+    setMenu({ x, y, items });
+  };
+
   const toggleMute = () => {
     if (!me) return;
     (me.muted ? sounds.micOn : sounds.micOff)();
@@ -323,6 +456,15 @@ export default function App() {
             Verbinden
           </button>
         )}
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            const r = e.currentTarget.getBoundingClientRect();
+            favoritesMenu(r.left, r.bottom + 4);
+          }}
+        >
+          Favoriten ▾
+        </button>
         <span className="sep" />
         <button
           className={me?.muted ? "toggle on" : "toggle"}
@@ -339,6 +481,14 @@ export default function App() {
           title="Lautsprecher stummschalten"
         >
           {me?.deafened ? "Ton aus" : "Ton an"}
+        </button>
+        <button
+          className={me?.away != null ? "toggle on" : "toggle"}
+          disabled={!me}
+          onClick={toggleAway}
+          title={me?.away ? `Abwesend: ${me.away}` : "Als abwesend markieren"}
+        >
+          {me?.away != null ? "Abwesend" : "Anwesend"}
         </button>
         {settings?.transmit_mode === "push_to_talk" && (
           <button
@@ -389,6 +539,7 @@ export default function App() {
               onServerMenu={serverMenu}
               onMove={moveClient}
               groupName={groupName}
+              localMutes={settings?.local_mutes ?? []}
             />
           ) : (
             <div className="empty">Nicht verbunden</div>
@@ -458,10 +609,8 @@ export default function App() {
           settings={settings}
           onSettings={saveSettings}
           onClose={() => setDialog(null)}
-          onConnected={() => {
-            setChats({});
-            setUnread({});
-            openTab("server");
+          onConnected={(b) => {
+            afterConnect(b);
             setDialog(null);
           }}
         />
@@ -493,8 +642,17 @@ export default function App() {
           onOk={dialog.onOk}
         />
       )}
+      {dialog?.kind === "favorites" && settings && (
+        <FavoritesDialog
+          settings={settings}
+          onSave={saveSettings}
+          onConnect={connectBookmark}
+          onClose={() => setDialog(null)}
+        />
+      )}
       {dialog?.kind === "server" && (
         <ServerSettingsDialog
+          channels={snap.channels}
           current={serverSettings}
           onSubmit={(msg) => run(api.send(msg))}
           onClose={() => setDialog(null)}

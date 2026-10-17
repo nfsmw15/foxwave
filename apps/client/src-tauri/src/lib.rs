@@ -119,6 +119,13 @@ struct Notice {
 }
 
 #[derive(Clone, Serialize)]
+struct PokeEvent {
+    from: ClientId,
+    from_name: String,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
 struct IconEvent {
     id: String,
     url: String,
@@ -374,7 +381,7 @@ impl App {
                     let volumes: Vec<(ClientId, f32)> = a
                         .clients
                         .values()
-                        .filter_map(|c| settings.user_volumes.get(&c.uid).map(|v| (c.id, *v)))
+                        .filter_map(|c| settings.volume_for(&c.uid).map(|v| (c.id, v)))
                         .collect();
                     (Some(a.session.clone()), a.clients.get(&a.my_id).cloned(), volumes, a.my_codec())
                 }
@@ -662,7 +669,7 @@ impl App {
                 a.channels.remove(&id);
             }
             ServerMsg::ClientJoined(c) => {
-                let volume = self.settings.lock().unwrap().user_volumes.get(&c.uid).copied();
+                let volume = self.settings.lock().unwrap().volume_for(&c.uid);
                 if let (Some(v), Some(audio)) = (volume, self.audio.lock().unwrap().as_ref()) {
                     audio.set_user_volume(c.id, v);
                 }
@@ -734,6 +741,17 @@ impl App {
                     self.system_chat(format!("Der Server heißt jetzt „{}“", info.name));
                 }
                 a.server = info;
+            }
+            ServerMsg::Poked {
+                from,
+                from_name,
+                message,
+            } => {
+                changed = false;
+                self.emit("poke", PokeEvent { from, from_name, message });
+            }
+            ServerMsg::DefaultChannelChanged { channel } => {
+                a.default_channel = channel;
             }
             ServerMsg::GroupCreated(g) | ServerMsg::GroupUpdated(g) => {
                 a.groups.insert(g.id, g);
@@ -1010,11 +1028,44 @@ fn set_ptt(app: AppState, pressed: bool) {
 
 #[tauri::command]
 fn set_user_volume(app: AppState, client: ClientId, uid: String, volume: f32) {
+    let effective = {
+        let mut s = app.settings.lock().unwrap();
+        s.user_volumes.insert(uid.clone(), volume);
+        s.volume_for(&uid).unwrap_or(volume)
+    };
+    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+        audio.set_user_volume(client, effective);
+    }
+    app.save_settings_file();
+}
+
+/// Mutes a user for us only; the server and others don't know.
+#[tauri::command]
+fn set_local_mute(app: AppState, client: ClientId, uid: String, muted: bool) {
+    let volume = {
+        let mut s = app.settings.lock().unwrap();
+        if muted {
+            s.local_mutes.insert(uid.clone());
+        } else {
+            s.local_mutes.remove(&uid);
+        }
+        s.volume_for(&uid).unwrap_or(1.0)
+    };
     if let Some(audio) = app.audio.lock().unwrap().as_ref() {
         audio.set_user_volume(client, volume);
     }
-    app.settings.lock().unwrap().user_volumes.insert(uid, volume);
     app.save_settings_file();
+}
+
+/// Opens a chat link in the default browser. Only web links: a link must not
+/// be able to start programs or open local files.
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.chars().any(char::is_control) {
+        return Err("Nur Web-Links (http/https) können geöffnet werden".into());
+    }
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1154,6 +1205,7 @@ pub fn run() {
         );
     }
     builder
+        .plugin(tauri_plugin_opener::init())
         .setup(|tauri_app| {
             let app = Arc::new(App::new(tauri_app.handle().clone())?);
             tauri_app.manage(app.clone());
@@ -1194,6 +1246,8 @@ pub fn run() {
             set_loopback,
             set_echo_test,
             request_icon,
+            set_local_mute,
+            open_link,
             audio_preview
         ])
         .run(tauri::generate_context!())

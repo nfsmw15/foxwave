@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { api, errorText, FINGERPRINT_MISMATCH, type Settings } from "./api";
+import { api, errorText, FINGERPRINT_MISMATCH, type Bookmark, type Settings } from "./api";
 import { Modal } from "./Dialogs";
 
 export function ConnectDialog(p: {
   settings: Settings;
   onSettings: (s: Settings) => Promise<void>;
-  onConnected: () => void;
+  /** The favorite used to connect, if the address matches one. */
+  onConnected: (bookmark: Bookmark | null) => void;
   onClose: () => void;
 }) {
   const [address, setAddress] = useState(p.settings.last_address || "localhost");
@@ -21,7 +22,7 @@ export function ConnectDialog(p: {
     setMismatch(null);
     try {
       await api.connect(address, nickname, password || null);
-      p.onConnected();
+      p.onConnected(p.settings.bookmarks.find((b) => b.address === address) ?? null);
     } catch (e) {
       const text = errorText(e);
       if (text.startsWith(FINGERPRINT_MISMATCH)) setMismatch(text.slice(FINGERPRINT_MISMATCH.length));
@@ -42,7 +43,7 @@ export function ConnectDialog(p: {
       ...p.settings,
       bookmarks: [
         ...p.settings.bookmarks.filter((b) => b.address !== address),
-        { name: address, address, nickname },
+        { name: address, address, nickname, password: null, default_channel: null },
       ],
     });
 
@@ -62,6 +63,7 @@ export function ConnectDialog(p: {
                 onClick={() => {
                   setAddress(b.address);
                   setNickname(b.nickname || nickname);
+                  setPassword(b.password ?? "");
                 }}
               >
                 {b.name}

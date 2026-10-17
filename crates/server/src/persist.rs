@@ -182,7 +182,7 @@ impl StoredSettings {
         }
     }
 
-    pub fn admin_view(&self) -> ServerSettings {
+    pub fn admin_view(&self, default_channel: ChannelId) -> ServerSettings {
         ServerSettings {
             name: self.name.clone(),
             description: self.description.clone(),
@@ -192,6 +192,7 @@ impl StoredSettings {
             min_security_level: self.min_security_level,
             has_password: self.password.is_some(),
             icon: self.icon.clone(),
+            default_channel,
         }
     }
 }

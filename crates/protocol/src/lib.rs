@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -27,6 +27,8 @@ pub const MAX_GROUP_NAME_LEN: usize = 32;
 pub const MAX_GROUPS: usize = 32;
 pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
 pub const MAX_PRIVILEGE_KEYS: usize = 100;
+pub const MAX_AWAY_MESSAGE_LEN: usize = 80;
+pub const MAX_POKE_LEN: usize = 100;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
 /// Upper bounds for admin-configurable limits.
@@ -197,6 +199,8 @@ pub struct ClientInfo {
     pub group: GroupId,
     pub muted: bool,
     pub deafened: bool,
+    /// `Some(message)` while away; the message may be empty.
+    pub away: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +334,15 @@ pub enum ClientMsg {
     DeletePrivilegeKey {
         key: String,
     },
+    /// `None` returns from away.
+    SetAway {
+        message: Option<String>,
+    },
+    /// Requires SEND_TEXT; rate limited like text messages.
+    Poke {
+        client: ClientId,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +376,8 @@ pub struct ServerSettings {
     pub min_security_level: u8,
     pub has_password: bool,
     pub icon: Icon,
+    /// Where new clients start.
+    pub default_channel: ChannelId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +397,7 @@ pub struct ServerSettingsUpdate {
     pub min_security_level: u8,
     pub password: PasswordChange,
     pub icon: Icon,
+    pub default_channel: ChannelId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +509,15 @@ pub enum ServerMsg {
     /// Reply to `ListPrivilegeKeys` and after creating/deleting a key: the
     /// keys the requester may hand out.
     PrivilegeKeys(Vec<PrivilegeKeyInfo>),
+    Poked {
+        from: ClientId,
+        from_name: String,
+        message: String,
+    },
+    /// The default channel changed (new clients start there).
+    DefaultChannelChanged {
+        channel: ChannelId,
+    },
 }
 
 /// Security level of an identity: leading zero bits of
@@ -772,6 +797,7 @@ mod tests {
             group: u32::MAX,
             muted: true,
             deafened: true,
+            away: Some(wide(MAX_AWAY_MESSAGE_LEN)),
         };
         let welcome = ServerMsg::Welcome(Welcome {
             your_id: 1,

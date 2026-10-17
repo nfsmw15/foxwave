@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, errorText, type ChatEvent, type ClientInfo, type Snapshot, type TextTarget } from "./api";
 
 export type ChatLine = ChatEvent;
@@ -28,6 +28,28 @@ interface Props {
 }
 
 const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+
+/** Plain text with web links made clickable; they open in the system browser. */
+function linkify(text: string) {
+  const parts: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(URL_PATTERN)) {
+    // Trailing punctuation usually ends the sentence, not the link.
+    const url = m[0].replace(/[.,;:!?)\]]+$/, "");
+    const start = m.index ?? 0;
+    parts.push(text.slice(last, start));
+    parts.push(
+      <a key={start} title={url} onClick={() => api.openLink(url).catch(() => {})}>
+        {url}
+      </a>,
+    );
+    last = start + url.length;
+  }
+  parts.push(text.slice(last));
+  return parts;
+}
 
 export function Chat(p: Props) {
   const [draft, setDraft] = useState("");
@@ -85,10 +107,10 @@ export function Chat(p: Props) {
       </div>
       <div className="lines" ref={listRef}>
         {lines.map((l, i) => (
-          <div key={i} className={l.system ? "line system" : "line"}>
+          <div key={i} className={`line${l.system ? " system" : ""}${(l as { old?: boolean }).old ? " old" : ""}`}>
             <span className="time">{time(l.time_ms)}</span>
             {!l.system && <span className={l.from === p.snap.my_id ? "author me" : "author"}>{l.from_name}:</span>}
-            <span className="text">{l.text}</span>
+            <span className="text">{l.system ? l.text : linkify(l.text)}</span>
           </div>
         ))}
       </div>
