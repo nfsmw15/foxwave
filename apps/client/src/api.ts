@@ -60,6 +60,45 @@ export interface Perms {
   assign_groups: boolean;
   join_without_password: boolean;
   edit_server: boolean;
+  manage_groups: boolean;
+}
+
+export interface GroupView {
+  id: number;
+  name: string;
+  permissions: string[];
+  /** Strictly below our own rights: may be renamed, changed or deleted. */
+  editable: boolean;
+  /** Within our own rights: may be assigned or get keys. */
+  assignable: boolean;
+}
+
+/** Same bits as `Permissions` in the protocol crate. */
+export const PERMISSIONS: { name: string; bit: number; label: string; description: string }[] = [
+  { name: "talk", bit: 1 << 0, label: "Sprechen", description: "Darf im Kanal sprechen" },
+  { name: "send_text", bit: 1 << 1, label: "Schreiben", description: "Darf Chat-Nachrichten senden" },
+  { name: "create_channel", bit: 1 << 2, label: "Kanäle erstellen", description: "" },
+  { name: "edit_channel", bit: 1 << 3, label: "Kanäle bearbeiten", description: "Name, Thema, Passwort, Codec, Icon" },
+  { name: "delete_channel", bit: 1 << 4, label: "Kanäle löschen", description: "" },
+  { name: "move_clients", bit: 1 << 5, label: "Nutzer verschieben", description: "Nur Nutzer mit niedrigerem Rang" },
+  { name: "kick_clients", bit: 1 << 6, label: "Nutzer kicken", description: "Nur Nutzer mit niedrigerem Rang" },
+  { name: "ban_clients", bit: 1 << 9, label: "Nutzer bannen", description: "Nur Nutzer mit niedrigerem Rang" },
+  { name: "join_without_password", bit: 1 << 8, label: "Kanäle ohne Passwort betreten", description: "" },
+  { name: "assign_groups", bit: 1 << 7, label: "Gruppen zuweisen", description: "Auch Berechtigungsschlüssel erzeugen" },
+  { name: "manage_groups", bit: 1 << 11, label: "Gruppen verwalten", description: "Gruppen anlegen, ändern, löschen" },
+  { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
+];
+
+export function permissionBits(names: string[]): number {
+  return PERMISSIONS.filter((p) => names.includes(p.name)).reduce((bits, p) => bits | p.bit, 0);
+}
+
+export interface PrivilegeKeyInfo {
+  key: string;
+  group: number;
+  description: string;
+  created_by: string;
+  created_at: number;
 }
 
 /** Everything an admin can configure; the password itself is never sent back. */
@@ -91,7 +130,7 @@ export interface Snapshot {
   default_channel: number;
   channels: ChannelInfo[];
   clients: ClientInfo[];
-  groups: { id: number; name: string }[];
+  groups: GroupView[];
   perms: Perms;
 }
 
@@ -172,7 +211,13 @@ export type ClientMsg =
   | { Unban: { ban: number } }
   | "GetServerSettings"
   | { SetServerSettings: ServerSettingsUpdate }
-  | { UploadIcon: { data: number[] } };
+  | { UploadIcon: { data: number[] } }
+  | { CreateGroup: { name: string; permissions: number } }
+  | { EditGroup: { group: number; name: string | null; permissions: number | null } }
+  | { DeleteGroup: { group: number } }
+  | { CreatePrivilegeKey: { group: number; description: string } }
+  | "ListPrivilegeKeys"
+  | { DeletePrivilegeKey: { key: string } };
 
 export interface BanInfo {
   id: number;
@@ -218,6 +263,8 @@ export interface Handlers {
   serverSettings: (s: ServerSettings) => void;
   icon: (id: string, url: string) => void;
   iconUploaded: (id: string) => void;
+  keys: (keys: PrivilegeKeyInfo[]) => void;
+  keyCreated: (key: string) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -232,6 +279,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<ServerSettings>("server-settings", (e) => h.serverSettings(e.payload)),
     listen<{ id: string; url: string }>("icon", (e) => h.icon(e.payload.id, e.payload.url)),
     listen<string>("icon-uploaded", (e) => h.iconUploaded(e.payload)),
+    listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys(e.payload)),
+    listen<string>("key-created", (e) => h.keyCreated(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

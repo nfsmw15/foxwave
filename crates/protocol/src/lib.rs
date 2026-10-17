@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -23,6 +23,10 @@ pub const MAX_CLIENT_FRAME_LEN: usize = 24 * 1024;
 /// Largest Opus frame (RFC 6716).
 pub const MAX_OPUS_LEN: usize = 1275;
 pub const MAX_PASSWORD_LEN: usize = 128;
+pub const MAX_GROUP_NAME_LEN: usize = 32;
+pub const MAX_GROUPS: usize = 32;
+pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
+pub const MAX_PRIVILEGE_KEYS: usize = 100;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
 /// Upper bounds for admin-configurable limits.
@@ -59,6 +63,9 @@ impl Permissions {
     pub const JOIN_WITHOUT_PASSWORD: Self = Self(1 << 8);
     pub const BAN_CLIENTS: Self = Self(1 << 9);
     pub const EDIT_SERVER: Self = Self(1 << 10);
+    pub const MANAGE_GROUPS: Self = Self(1 << 11);
+    /// Every permission that exists today; groups only store these bits.
+    pub const KNOWN: Self = Self((1 << 12) - 1);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -299,6 +306,40 @@ pub enum ClientMsg {
     GetIcon {
         id: String,
     },
+    /// Group management requires MANAGE_GROUPS; nobody can create or edit a
+    /// group with permissions beyond their own.
+    CreateGroup {
+        name: String,
+        permissions: Permissions,
+    },
+    EditGroup {
+        group: GroupId,
+        name: Option<String>,
+        permissions: Option<Permissions>,
+    },
+    /// Members fall back to the default group.
+    DeleteGroup {
+        group: GroupId,
+    },
+    /// Requires ASSIGN_GROUPS and a group within the actor's own permissions.
+    CreatePrivilegeKey {
+        group: GroupId,
+        description: String,
+    },
+    ListPrivilegeKeys,
+    DeletePrivilegeKey {
+        key: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivilegeKeyInfo {
+    pub key: String,
+    pub group: GroupId,
+    pub description: String,
+    pub created_by: String,
+    /// Unix seconds.
+    pub created_at: u64,
 }
 
 /// Public server information, sent to everyone.
@@ -440,6 +481,18 @@ pub enum ServerMsg {
         id: String,
         data: Vec<u8>,
     },
+    GroupCreated(GroupInfo),
+    GroupUpdated(GroupInfo),
+    GroupDeleted {
+        id: GroupId,
+    },
+    /// Reply to `CreatePrivilegeKey`.
+    PrivilegeKeyCreated {
+        key: String,
+    },
+    /// Reply to `ListPrivilegeKeys` and after creating/deleting a key: the
+    /// keys the requester may hand out.
+    PrivilegeKeys(Vec<PrivilegeKeyInfo>),
 }
 
 /// Security level of an identity: leading zero bits of

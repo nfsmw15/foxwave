@@ -4,6 +4,7 @@ import {
   errorText,
   subscribe,
   type BanInfo,
+  type PrivilegeKeyInfo,
   type ChannelInfo,
   type ChatEvent,
   type ClientInfo,
@@ -19,6 +20,7 @@ import { SettingsDialog } from "./SettingsDialog";
 import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, ServerSettingsDialog, VolumeDialog } from "./Dialogs";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { iconArrived, iconUploaded } from "./icons";
+import { GroupsDialog } from "./Groups";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -46,6 +48,7 @@ const EMPTY: Snapshot = {
     assign_groups: false,
     join_without_password: false,
     edit_server: false,
+    manage_groups: false,
   },
 };
 
@@ -58,6 +61,7 @@ type Dialog =
   | { kind: "ban"; client: ClientInfo }
   | { kind: "banlist" }
   | { kind: "server" }
+  | { kind: "groups" }
   | null;
 
 interface Toast extends Notice {
@@ -79,6 +83,8 @@ export default function App() {
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
   const [bans, setBans] = useState<BanInfo[] | null>(null);
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
+  const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
+  const [createdKey, setCreatedKey] = useState<string | null>(null);
 
   const snapRef = useRef(snap);
   snapRef.current = snap;
@@ -110,6 +116,8 @@ export default function App() {
       serverSettings: setServerSettings,
       icon: iconArrived,
       iconUploaded,
+      keys: setKeys,
+      keyCreated: setCreatedKey,
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()
@@ -185,7 +193,7 @@ export default function App() {
         action: () => run(api.send({ MoveClient: { client: c.id, channel: me.channel } })),
       });
     if (!self && snap.perms.assign_groups)
-      for (const g of snap.groups)
+      for (const g of snap.groups.filter((g) => g.assignable))
         items.push({
           label: `Gruppe: ${g.name}`,
           disabled: c.group === g.id,
@@ -220,11 +228,20 @@ export default function App() {
     run(api.send("ListBans"));
   };
 
+  const openGroups = () => {
+    setKeys(null);
+    setCreatedKey(null);
+    setDialog({ kind: "groups" });
+    if (snap.perms.assign_groups) run(api.send("ListPrivilegeKeys"));
+  };
+
   const serverMenu = (x: number, y: number) => {
     const items: MenuItem[] = [];
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
     if (snap.perms.create_channel)
       items.push({ label: "Kanal erstellen …", action: () => setDialog({ kind: "channel", parent: null }) });
+    if (snap.perms.manage_groups || snap.perms.assign_groups)
+      items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste", action: openBanList });
     if (items.length) setMenu({ x, y, items });
   };
@@ -418,6 +435,15 @@ export default function App() {
         <ServerSettingsDialog
           current={serverSettings}
           onSubmit={(msg) => run(api.send(msg))}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "groups" && (
+        <GroupsDialog
+          snap={snap}
+          keys={keys}
+          createdKey={createdKey}
+          onSend={(msg) => run(api.send(msg))}
           onClose={() => setDialog(null)}
         />
       )}

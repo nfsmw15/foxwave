@@ -24,7 +24,29 @@ const SPEAKING_TIMEOUT: Duration = Duration::from_millis(300);
 struct GroupView {
     id: GroupId,
     name: String,
+    /// Names from [`PERMISSION_NAMES`]; the raw u64 doesn't fit a JS number.
+    permissions: Vec<&'static str>,
+    /// Strictly below our own rights: we may rename, change or delete it.
+    editable: bool,
+    /// Within our own rights: we may assign it or create keys for it.
+    assignable: bool,
 }
+
+/// Permission bits by the names the UI uses.
+const PERMISSION_NAMES: [(Permissions, &str); 12] = [
+    (Permissions::TALK, "talk"),
+    (Permissions::SEND_TEXT, "send_text"),
+    (Permissions::CREATE_CHANNEL, "create_channel"),
+    (Permissions::EDIT_CHANNEL, "edit_channel"),
+    (Permissions::DELETE_CHANNEL, "delete_channel"),
+    (Permissions::MOVE_CLIENTS, "move_clients"),
+    (Permissions::KICK_CLIENTS, "kick_clients"),
+    (Permissions::BAN_CLIENTS, "ban_clients"),
+    (Permissions::JOIN_WITHOUT_PASSWORD, "join_without_password"),
+    (Permissions::ASSIGN_GROUPS, "assign_groups"),
+    (Permissions::MANAGE_GROUPS, "manage_groups"),
+    (Permissions::EDIT_SERVER, "edit_server"),
+];
 
 #[derive(Clone, Default, Serialize)]
 struct PermView {
@@ -39,6 +61,7 @@ struct PermView {
     assign_groups: bool,
     join_without_password: bool,
     edit_server: bool,
+    manage_groups: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -55,6 +78,7 @@ impl From<Permissions> for PermView {
             join_without_password: p.contains(Permissions::JOIN_WITHOUT_PASSWORD),
             assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
             edit_server: p.contains(Permissions::EDIT_SERVER),
+            manage_groups: p.contains(Permissions::MANAGE_GROUPS),
         }
     }
 }
@@ -166,6 +190,13 @@ impl Active {
                 .map(|g| GroupView {
                     id: g.id,
                     name: g.name.clone(),
+                    permissions: PERMISSION_NAMES
+                        .iter()
+                        .filter(|(p, _)| g.permissions.contains(*p))
+                        .map(|(_, n)| *n)
+                        .collect(),
+                    editable: g.permissions.is_subset_of(perms) && g.permissions != perms,
+                    assignable: g.permissions.is_subset_of(perms),
                 })
                 .collect(),
             perms: perms.into(),
@@ -510,6 +541,20 @@ impl App {
                     self.system_chat(format!("Der Server heißt jetzt „{}“", info.name));
                 }
                 a.server = info;
+            }
+            ServerMsg::GroupCreated(g) | ServerMsg::GroupUpdated(g) => {
+                a.groups.insert(g.id, g);
+            }
+            ServerMsg::GroupDeleted { id } => {
+                a.groups.remove(&id);
+            }
+            ServerMsg::PrivilegeKeyCreated { key } => {
+                changed = false;
+                self.emit("key-created", key);
+            }
+            ServerMsg::PrivilegeKeys(keys) => {
+                changed = false;
+                self.emit("keys", keys);
             }
             ServerMsg::IconUploaded { id } => {
                 changed = false;

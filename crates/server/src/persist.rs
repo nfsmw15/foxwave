@@ -200,6 +200,12 @@ impl StoredSettings {
 pub struct PrivilegeKey {
     pub key: String,
     pub group: GroupId,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,6 +330,9 @@ impl Persisted {
         self.privilege_keys.push(PrivilegeKey {
             key: key.clone(),
             group: GROUP_ADMIN,
+            description: "Erster Admin".into(),
+            created_by: "Server".into(),
+            created_at: 0,
         });
         Some(key)
     }

@@ -12,7 +12,8 @@ use voicechat_protocol::*;
 
 use crate::limits::{ban_key, Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
 use crate::persist::{
-    Ban, PasswordHash, Persisted, Persister, ServerPassword, StoredChannel, StoredSettings, StoredUser,
+    Ban, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
+    StoredUser, GROUP_ADMIN,
 };
 
 /// Uploaded icons kept at most (each up to MAX_ICON_BYTES).
@@ -463,6 +464,20 @@ impl State {
             }
             ClientMsg::SetServerSettings(update) => self.set_server_settings(id, update),
             ClientMsg::UploadIcon { data } => self.upload_icon(id, data),
+            ClientMsg::CreateGroup { name, permissions } => self.create_group(id, name, permissions),
+            ClientMsg::EditGroup {
+                group,
+                name,
+                permissions,
+            } => self.edit_group(id, group, name, permissions),
+            ClientMsg::DeleteGroup { group } => self.delete_group(id, group),
+            ClientMsg::CreatePrivilegeKey { group, description } => self.create_key(id, group, description),
+            ClientMsg::ListPrivilegeKeys => {
+                self.require(id, Permissions::ASSIGN_GROUPS)?;
+                self.send_keys(id);
+                Ok(())
+            }
+            ClientMsg::DeletePrivilegeKey { key } => self.delete_key(id, &key),
             ClientMsg::GetIcon { id: icon } => {
                 self.rate(id, |s| &mut s.icon_fetches)?;
                 let data = is_icon_id(&icon).then(|| self.icons.get(&icon)).flatten();
@@ -950,6 +965,186 @@ impl State {
         let (info, view) = (self.settings().info(), self.settings().admin_view());
         self.broadcast(&ServerMsg::ServerUpdated(info));
         self.send_to(id, ServerMsg::ServerSettings(view));
+        Ok(())
+    }
+
+    fn group_name_taken(&self, name: &str, except: Option<GroupId>) -> bool {
+        self.db
+            .groups
+            .values()
+            .any(|g| Some(g.id) != except && g.name.eq_ignore_ascii_case(name))
+    }
+
+    fn create_group(&mut self, id: ClientId, name: String, permissions: Permissions) -> Reply {
+        self.require(id, Permissions::MANAGE_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let Some(name) = clean_name(&name, MAX_GROUP_NAME_LEN) else {
+            return deny(ErrorCode::InvalidRequest, "Ungültiger Gruppenname");
+        };
+        if self.group_name_taken(&name, None) {
+            return deny(ErrorCode::NameInUse, "Gruppenname existiert bereits");
+        }
+        if self.db.groups.len() >= MAX_GROUPS {
+            return deny(ErrorCode::LimitReached, "Maximale Anzahl an Gruppen erreicht");
+        }
+        let permissions = Permissions(permissions.0 & Permissions::KNOWN.0);
+        if !permissions.is_subset_of(self.permissions(id)) {
+            return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte mehr Rechte als du selbst");
+        }
+        let group = GroupInfo {
+            id: self.db.groups.keys().max().copied().unwrap_or(0) + 1,
+            name,
+            permissions,
+        };
+        self.db.groups.insert(group.id, group.clone());
+        self.save();
+        self.broadcast(&ServerMsg::GroupCreated(group));
+        Ok(())
+    }
+
+    /// Groups the actor may change: strictly below their own permissions.
+    fn require_group_rank(&self, id: ClientId, group: GroupId) -> Reply {
+        let Some(g) = self.db.groups.get(&group) else {
+            return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
+        };
+        let mine = self.permissions(id);
+        if g.permissions.is_subset_of(mine) && g.permissions != mine {
+            Ok(())
+        } else {
+            deny(ErrorCode::PermissionDenied, "Diese Gruppe steht nicht unter deinem Rang")
+        }
+    }
+
+    fn edit_group(
+        &mut self,
+        id: ClientId,
+        group: GroupId,
+        name: Option<String>,
+        permissions: Option<Permissions>,
+    ) -> Reply {
+        self.require(id, Permissions::MANAGE_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        self.require_group_rank(id, group)?;
+        let name = match name {
+            Some(n) => {
+                let Some(n) = clean_name(&n, MAX_GROUP_NAME_LEN) else {
+                    return deny(ErrorCode::InvalidRequest, "Ungültiger Gruppenname");
+                };
+                if self.group_name_taken(&n, Some(group)) {
+                    return deny(ErrorCode::NameInUse, "Gruppenname existiert bereits");
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        let permissions = permissions.map(|p| Permissions(p.0 & Permissions::KNOWN.0));
+        if let Some(p) = permissions {
+            let mine = self.permissions(id);
+            // Strictly below: you can't lift a group to your own level either.
+            if !p.is_subset_of(mine) || p == mine {
+                return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte so viele Rechte wie du oder mehr");
+            }
+        }
+        let g = self.db.groups.get_mut(&group).expect("checked by require_group_rank");
+        if let Some(n) = name {
+            g.name = n;
+        }
+        if let Some(p) = permissions {
+            g.permissions = p;
+        }
+        let info = g.clone();
+        self.save();
+        self.broadcast(&ServerMsg::GroupUpdated(info));
+        Ok(())
+    }
+
+    fn delete_group(&mut self, id: ClientId, group: GroupId) -> Reply {
+        self.require(id, Permissions::MANAGE_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        self.require_group_rank(id, group)?;
+        let default = self.db.default_group;
+        if group == default || group == GROUP_ADMIN {
+            return deny(ErrorCode::InvalidRequest, "Diese Gruppe kann nicht gelöscht werden");
+        }
+        self.db.groups.remove(&group);
+        // Members fall back to the default group, which is never stored.
+        self.db.users.retain(|_, u| u.group != group);
+        self.db.privilege_keys.retain(|k| k.group != group);
+        self.save();
+        let members: Vec<ClientId> =
+            self.sessions.values().filter(|s| s.info.group == group).map(|s| s.info.id).collect();
+        self.broadcast(&ServerMsg::GroupDeleted { id: group });
+        for c in members {
+            self.update_client(c, |info| info.group = default);
+        }
+        Ok(())
+    }
+
+    /// Keys for groups within the actor's own permissions.
+    fn visible_keys(&self, id: ClientId) -> Vec<PrivilegeKeyInfo> {
+        let mine = self.permissions(id);
+        self.db
+            .privilege_keys
+            .iter()
+            .filter(|k| self.db.group_permissions(k.group).is_subset_of(mine))
+            .map(|k| PrivilegeKeyInfo {
+                key: k.key.clone(),
+                group: k.group,
+                description: k.description.clone(),
+                created_by: k.created_by.clone(),
+                created_at: k.created_at,
+            })
+            .collect()
+    }
+
+    fn send_keys(&mut self, id: ClientId) {
+        let keys = self.visible_keys(id);
+        self.send_to(id, ServerMsg::PrivilegeKeys(keys));
+    }
+
+    fn create_key(&mut self, id: ClientId, group: GroupId, description: String) -> Reply {
+        self.require(id, Permissions::ASSIGN_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let Some(perms) = self.db.groups.get(&group).map(|g| g.permissions) else {
+            return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
+        };
+        if !perms.is_subset_of(self.permissions(id)) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe ist höher als deine eigene");
+        }
+        if group == self.db.default_group {
+            return deny(ErrorCode::InvalidRequest, "Für die Standardgruppe braucht es keinen Schlüssel");
+        }
+        let description = sanitize_reason(&description).chars().take(MAX_KEY_DESCRIPTION_LEN).collect();
+        if self.db.privilege_keys.len() >= MAX_PRIVILEGE_KEYS {
+            return deny(ErrorCode::LimitReached, "Maximale Anzahl an Schlüsseln erreicht");
+        }
+        let key = hex::encode(rand::random::<[u8; 20]>());
+        self.db.privilege_keys.push(PrivilegeKey {
+            key: key.clone(),
+            group,
+            description,
+            created_by: self.sessions[&id].info.nickname.clone(),
+            created_at: unix_now(),
+        });
+        self.save();
+        self.send_to(id, ServerMsg::PrivilegeKeyCreated { key });
+        self.send_keys(id);
+        Ok(())
+    }
+
+    fn delete_key(&mut self, id: ClientId, key: &str) -> Reply {
+        self.require(id, Permissions::ASSIGN_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let mine = self.permissions(id);
+        let Some(pos) = self.db.privilege_keys.iter().position(|k| k.key == key) else {
+            return deny(ErrorCode::NotFound, "Schlüssel existiert nicht");
+        };
+        if !self.db.group_permissions(self.db.privilege_keys[pos].group).is_subset_of(mine) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe ist höher als deine eigene");
+        }
+        self.db.privilege_keys.remove(pos);
+        self.save();
+        self.send_keys(id);
         Ok(())
     }
 

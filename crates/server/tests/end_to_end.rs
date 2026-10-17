@@ -1238,3 +1238,151 @@ async fn admins_can_join_a_full_server() {
         .await
         .expect("admins bypass the client limit");
 }
+
+// ---- groups and privilege keys ----
+
+async fn new_group(admin: &mut Connected, name: &str, permissions: Permissions) -> GroupInfo {
+    admin
+        .session
+        .send(ClientMsg::CreateGroup {
+            name: name.into(),
+            permissions,
+        })
+        .unwrap();
+    let ServerMsg::GroupCreated(g) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::GroupCreated(_))).await
+    else {
+        unreachable!()
+    };
+    g
+}
+
+#[tokio::test]
+async fn admin_manages_groups() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+    let uid = user.welcome.your_id;
+
+    let g = new_group(&mut admin, "Streamer", Permissions::TALK.union(Permissions::SEND_TEXT)).await;
+    admin.session.send(ClientMsg::SetClientGroup { client: uid, group: g.id }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == uid && c.group == g.id)).await;
+
+    let more = Permissions::TALK.union(Permissions::SEND_TEXT).union(Permissions::CREATE_CHANNEL);
+    admin
+        .session
+        .send(ClientMsg::EditGroup {
+            group: g.id,
+            name: Some("VIP".into()),
+            permissions: Some(more),
+        })
+        .unwrap();
+    let ServerMsg::GroupUpdated(updated) =
+        expect_msg(&mut user.events, |m| matches!(m, ServerMsg::GroupUpdated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((updated.name.as_str(), updated.permissions), ("VIP", more));
+
+    // Deleting moves members back to the default group.
+    admin.session.send(ClientMsg::DeleteGroup { group: g.id }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::GroupDeleted { id } if *id == g.id)).await;
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == uid && c.group == 3)).await;
+}
+
+#[tokio::test]
+async fn group_management_cannot_escalate() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    // A "manager" group that may manage groups but not ban or edit the server.
+    let manager_perms = Permissions::TALK
+        .union(Permissions::SEND_TEXT)
+        .union(Permissions::MANAGE_GROUPS)
+        .union(Permissions::ASSIGN_GROUPS);
+    let managers = new_group(&mut admin, "Manager", manager_perms).await;
+    let manager_id = test_identity();
+    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    let mid = m.welcome.your_id;
+    admin.session.send(ClientMsg::SetClientGroup { client: mid, group: managers.id }).unwrap();
+    expect_msg(&mut m.events, |x| matches!(x, ServerMsg::ClientUpdated(c) if c.id == mid && c.group == managers.id)).await;
+
+    let denied = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
+    // Create a group with rights the manager doesn't have.
+    m.session
+        .send(ClientMsg::CreateGroup { name: "Bann".into(), permissions: Permissions::BAN_CLIENTS })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+    // Edit their own group, the admin group, or lift a group to their own level.
+    for group in [managers.id, 1] {
+        m.session
+            .send(ClientMsg::EditGroup { group, name: Some("x".into()), permissions: None })
+            .unwrap();
+        expect_msg(&mut m.events, denied).await;
+    }
+    m.session
+        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(manager_perms) })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+    // Group changes are rate limited (burst 5); continue in a fresh session.
+    m.session.close();
+    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    // Hand out keys for the admin group.
+    m.session
+        .send(ClientMsg::CreatePrivilegeKey { group: 1, description: String::new() })
+        .unwrap();
+    expect_msg(&mut m.events, denied).await;
+    // But lower groups are fine.
+    m.session
+        .send(ClientMsg::EditGroup { group: 3, name: Some("Mitglied".into()), permissions: None })
+        .unwrap();
+    expect_msg(&mut m.events, |x| matches!(x, ServerMsg::GroupUpdated(g) if g.name == "Mitglied")).await;
+}
+
+#[tokio::test]
+async fn privilege_keys_can_be_created_used_and_revoked() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::CreatePrivilegeKey { group: 2, description: "für Max".into() })
+        .unwrap();
+    let ServerMsg::PrivilegeKeyCreated { key } =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::PrivilegeKeyCreated { .. })).await
+    else {
+        unreachable!()
+    };
+    let ServerMsg::PrivilegeKeys(keys) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::PrivilegeKeys(_))).await
+    else {
+        unreachable!()
+    };
+    let entry = keys.iter().find(|k| k.key == key).expect("listed");
+    assert_eq!((entry.group, entry.description.as_str(), entry.created_by.as_str()), (2, "für Max", "admin"));
+
+    let mut max = join(&server, "max").await;
+    let id = max.welcome.your_id;
+    max.session.send(ClientMsg::UsePrivilegeKey { key: key.clone() }).unwrap();
+    expect_msg(&mut max.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == id && c.group == 2)).await;
+
+    // Used keys are gone; a revoked key can't be used either.
+    admin
+        .session
+        .send(ClientMsg::CreatePrivilegeKey { group: 2, description: String::new() })
+        .unwrap();
+    let ServerMsg::PrivilegeKeyCreated { key: second } =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::PrivilegeKeyCreated { .. })).await
+    else {
+        unreachable!()
+    };
+    admin.session.send(ClientMsg::DeletePrivilegeKey { key: second.clone() }).unwrap();
+    expect_msg(&mut admin.events, |m| {
+        matches!(m, ServerMsg::PrivilegeKeys(k) if !k.iter().any(|x| x.key == second))
+    })
+    .await;
+    let mut late = join(&server, "late").await;
+    late.session.send(ClientMsg::UsePrivilegeKey { key: second }).unwrap();
+    expect_msg(&mut late.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+}

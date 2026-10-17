@@ -599,3 +599,71 @@ textarea {
   gap: 10px;
   flex-wrap: wrap;
 }
+
+.tabs.inline {
+  padding: 0;
+  margin-bottom: 4px;
+}
+.groups {
+  display: grid;
+  grid-template-columns: 170px 1fr;
+  gap: 14px;
+  min-height: 260px;
+}
+@media (max-width: 560px) {
+  .groups {
+    grid-template-columns: 1fr;
+  }
+}
+.group-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-right: 1px solid var(--border);
+  padding-right: 10px;
+}
+.group-list button {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 6px 8px;
+}
+.group-list button.selected {
+  background: #263453;
+}
+.group-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.perm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 6px 14px;
+}
+.keys {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.key-create {
+  display: flex;
+  gap: 8px;
+}
+.key-create select {
+  width: auto;
+}
+.created-key {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--ok);
+  border-radius: 6px;
+}
+.created-key .mono {
+  flex: 1;
+  font-size: 13px;
+  user-select: all;
+}
