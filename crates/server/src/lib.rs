@@ -76,12 +76,22 @@ impl Drop for Slot {
 impl Server {
     /// Must be called inside a tokio runtime.
     pub fn bind(config: Config) -> anyhow::Result<Self> {
+        let existed = config.data_dir.exists();
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating {}", config.data_dir.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
+            // Only tighten a directory we created ourselves: a misconfigured
+            // path must never make us chmod an existing system directory.
+            if !existed {
+                std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
+            } else if std::fs::metadata(&config.data_dir)?.permissions().mode() & 0o077 != 0 {
+                tracing::warn!(
+                    "data directory {} is accessible by other users; consider chmod 700",
+                    config.data_dir.display()
+                );
+            }
         }
         let identity = ServerIdentity::load_or_create(&config.data_dir)?;
         let db_path = config.data_dir.join("server.json");

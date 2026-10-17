@@ -52,12 +52,33 @@ fn deny(code: ErrorCode, message: impl Into<String>) -> Reply {
     Err((code, message.into()))
 }
 
+/// Invisible or direction-changing characters that let a name look like
+/// another one (e.g. right-to-left override, zero-width space).
+fn is_deceptive(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}')
+}
+
 fn clean_name(name: &str, max: usize) -> Option<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > max || name.chars().any(char::is_control) {
+    if name.is_empty()
+        || name.chars().count() > max
+        || name.chars().any(|c| c.is_control() || is_deceptive(c))
+    {
         return None;
     }
     Some(name.to_string())
+}
+
+fn valid_topic(topic: &str) -> bool {
+    topic.chars().count() <= MAX_TOPIC_LEN
+        && !topic.chars().any(|c| (c.is_control() && c != '\n') || is_deceptive(c))
 }
 
 fn valid_password(p: &Option<String>) -> bool {
@@ -444,7 +465,7 @@ impl State {
         let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_LEN) else {
             return deny(ErrorCode::InvalidRequest, "Ungültiger Kanalname");
         };
-        if topic.chars().count() > MAX_TOPIC_LEN || topic.chars().any(|c| c.is_control() && c != '\n') {
+        if !valid_topic(&topic) {
             return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
         }
         if !valid_password(&password) {
@@ -502,10 +523,7 @@ impl State {
             }
             None => None,
         };
-        if topic
-            .as_ref()
-            .is_some_and(|t| t.chars().count() > MAX_TOPIC_LEN || t.chars().any(|c| c.is_control() && c != '\n'))
-        {
+        if topic.as_deref().is_some_and(|t| !valid_topic(t)) {
             return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
         }
         if password.as_ref().is_some_and(|p| !valid_password(p)) {
@@ -637,5 +655,27 @@ impl State {
                 .map(|s| s.conn.clone())
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_reject_spoofing_characters() {
+        assert_eq!(clean_name("  Anna ", 32).as_deref(), Some("Anna"));
+        assert_eq!(clean_name("Jürgen 🎧", 32).as_deref(), Some("Jürgen 🎧"));
+        for bad in ["nimdA\u{202E}", "Ad\u{200B}min", "a\u{0007}b", "\u{3164}", "", "   "] {
+            assert!(clean_name(bad, 32).is_none(), "{bad:?}");
+        }
+        assert!(clean_name(&"x".repeat(33), 32).is_none());
+    }
+
+    #[test]
+    fn topics_allow_newlines_only() {
+        assert!(valid_topic("Zeile 1\nZeile 2"));
+        assert!(!valid_topic("tab\there"));
+        assert!(!valid_topic("rtl\u{202E}"));
     }
 }
