@@ -57,7 +57,7 @@ Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicke
 | --- | --- |
 | Transport | QUIC mit TLS 1.3; Adressprüfung (Retry), bevor eine Verbindung zählt |
 | Identität | ed25519-Signatur; Sicherheitsstufe (Proof of Work, Standard 18) gegen massenhaft erzeugte Identitäten |
-| Zugang | optionales Server-Passwort (Vergleich in konstanter Zeit), max. Clients, max. Verbindungen pro IP |
+| Zugang | öffentlich oder mit Server-Passwort (Vergleich in konstanter Zeit); max. Clients, max. Verbindungen pro IP |
 | Missbrauch | Ratenbegrenzung für Steuernachrichten, Chat, Kanal-Aktionen und Sprachpakete; Dauer-Flooder werden getrennt |
 | Raten | Fehlversuche bei Server-/Kanal-Passwort und Berechtigungsschlüssel: 5, dann 1 alle 20 s pro IP |
 | Speicher | begrenzte Nachrichtengröße und Warteschlangen; wer nicht mitliest, wird getrennt; Kanäle begrenzt |

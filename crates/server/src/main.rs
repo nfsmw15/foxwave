@@ -22,10 +22,6 @@ struct Args {
     /// argument would be visible to every user in the process list.
     #[arg(long, env = "VOICECHAT_SERVER_PASSWORD", hide_env_values = true)]
     password: Option<String>,
-    /// Run without a server password on a non-local address (anyone who
-    /// finds the server can join). Refused otherwise, to avoid doing it by accident.
-    #[arg(long, env = "VOICECHAT_ALLOW_OPEN")]
-    allow_open: bool,
     #[arg(long, env = "VOICECHAT_MAX_CLIENTS", default_value_t = Limits::default().max_clients)]
     max_clients: usize,
     #[arg(long, env = "VOICECHAT_MAX_CONNECTIONS_PER_IP", default_value_t = Limits::default().max_connections_per_ip)]
@@ -43,13 +39,6 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     let args = Args::parse();
-    let has_password = args.password.as_deref().is_some_and(|p| !p.is_empty());
-    if !has_password && !args.allow_open && !args.bind.ip().is_loopback() {
-        anyhow::bail!(
-            "Kein Server-Passwort gesetzt. Setze VOICECHAT_SERVER_PASSWORD, oder erlaube einen offenen \
-             Server ausdrücklich mit VOICECHAT_ALLOW_OPEN=true (bzw. --allow-open)."
-        );
-    }
     let limits = Limits {
         max_clients: args.max_clients,
         max_connections_per_ip: args.max_connections_per_ip,
@@ -67,10 +56,11 @@ async fn main() -> anyhow::Result<()> {
     })?;
     tracing::info!("listening on {}", server.local_addr()?);
     tracing::info!("certificate fingerprint: {}", server.fingerprint);
-    tracing::info!(
-        "server password: {}",
-        if server.has_password() { "set" } else { "none (anyone can join)" }
-    );
+    if server.has_password() {
+        tracing::info!("server password: set (private server)");
+    } else {
+        tracing::warn!("no server password: public server, anyone who knows the address can join");
+    }
     if let Some(key) = &server.admin_key {
         tracing::warn!("no admin yet, claim admin rights with privilege key: {key}");
     }
