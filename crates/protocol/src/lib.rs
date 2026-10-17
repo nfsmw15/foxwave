@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -121,6 +121,51 @@ impl Default for Codec {
     }
 }
 
+/// Built-in icons every client ships with, by name.
+pub const BUILTIN_ICONS: &[&str] = &[
+    "chat", "game", "music", "headset", "mic", "afk", "coffee", "star", "heart", "crown", "shield", "trophy",
+    "rocket", "fire", "bolt", "code", "book", "film", "globe", "home", "team", "flag", "bell", "lock",
+];
+
+/// Largest uploaded icon. Clients scale images down before uploading.
+pub const MAX_ICON_BYTES: usize = 16 * 1024;
+pub const MAX_ICON_SIZE_PX: u32 = 128;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Icon {
+    /// The client's standard icon for this kind of entry.
+    #[default]
+    Default,
+    /// One of [`BUILTIN_ICONS`].
+    Builtin(String),
+    /// Uploaded image, identified by the hex SHA-256 of its bytes.
+    Custom(String),
+}
+
+/// True for a 64-character lowercase hex string (a custom icon id).
+pub fn is_icon_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Accepts only small PNG images: correct signature, an IHDR chunk first and
+/// dimensions within [`MAX_ICON_SIZE_PX`]. Everything else is rejected, in
+/// particular SVG (which can carry scripts).
+pub fn validate_icon_png(data: &[u8]) -> Result<(u32, u32), &'static str> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if data.len() > MAX_ICON_BYTES {
+        return Err("Bild ist zu groß");
+    }
+    if data.len() < 33 || &data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
+        return Err("Kein gültiges PNG-Bild");
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if width == 0 || height == 0 || width > MAX_ICON_SIZE_PX || height > MAX_ICON_SIZE_PX {
+        return Err("Bild ist zu groß (höchstens 128×128 Pixel)");
+    }
+    Ok((width, height))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelInfo {
     pub id: ChannelId,
@@ -130,6 +175,7 @@ pub struct ChannelInfo {
     pub has_password: bool,
     pub order: i32,
     pub codec: Codec,
+    pub icon: Icon,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +233,7 @@ pub enum ClientMsg {
         topic: String,
         password: Option<String>,
         codec: Codec,
+        icon: Icon,
     },
     EditChannel {
         channel: ChannelId,
@@ -195,6 +242,7 @@ pub enum ClientMsg {
         /// `Some(None)` removes the password.
         password: Option<Option<String>>,
         codec: Option<Codec>,
+        icon: Option<Icon>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -240,6 +288,15 @@ pub enum ClientMsg {
     /// Requires EDIT_SERVER; answered with `ServerMsg::ServerSettings`.
     GetServerSettings,
     SetServerSettings(ServerSettingsUpdate),
+    /// PNG for use as an icon; requires EDIT_CHANNEL or EDIT_SERVER.
+    /// Answered with `IconUploaded`.
+    UploadIcon {
+        data: Vec<u8>,
+    },
+    /// Answered with `IconData` (or `Error` if unknown).
+    GetIcon {
+        id: String,
+    },
 }
 
 /// Public server information, sent to everyone.
@@ -249,6 +306,7 @@ pub struct ServerInfo {
     pub description: String,
     pub max_clients: usize,
     pub has_password: bool,
+    pub icon: Icon,
 }
 
 /// Everything an admin can configure (the password itself is never sent back).
@@ -261,6 +319,7 @@ pub struct ServerSettings {
     pub max_channels: usize,
     pub min_security_level: u8,
     pub has_password: bool,
+    pub icon: Icon,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +338,7 @@ pub struct ServerSettingsUpdate {
     pub max_channels: usize,
     pub min_security_level: u8,
     pub password: PasswordChange,
+    pub icon: Icon,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +431,13 @@ pub enum ServerMsg {
     ServerUpdated(ServerInfo),
     /// Reply to `GetServerSettings` and `SetServerSettings`.
     ServerSettings(ServerSettings),
+    IconUploaded {
+        id: String,
+    },
+    IconData {
+        id: String,
+        data: Vec<u8>,
+    },
 }
 
 /// Security level of an identity: leading zero bits of
@@ -601,6 +668,32 @@ mod tests {
         }
         assert_eq!(Codec::DEFAULT.bitrate(), 32_000);
         assert!(!Codec { kind: CodecKind::Voice, quality: 11 }.is_valid());
+    }
+
+    #[test]
+    fn icon_validation_accepts_small_png_only() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(validate_icon_png(&png), Ok((64, 64)));
+
+        let mut huge = png.clone();
+        huge[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        assert!(validate_icon_png(&huge).is_err());
+        assert!(validate_icon_png(b"<svg onload=alert(1)>").is_err());
+        assert!(validate_icon_png(&[0xFF, 0xD8, 0xFF, 0xE0]).is_err(), "JPEG must be converted by the client");
+        let mut big = png.clone();
+        big.resize(MAX_ICON_BYTES + 1, 0);
+        assert!(validate_icon_png(&big).is_err());
+    }
+
+    #[test]
+    fn icon_ids_are_strict_hex() {
+        assert!(is_icon_id(&"a1".repeat(32)));
+        assert!(!is_icon_id(&"A1".repeat(32)));
+        assert!(!is_icon_id("../../etc/passwd"));
+        assert!(!is_icon_id(&"a".repeat(63)));
     }
 
     #[test]

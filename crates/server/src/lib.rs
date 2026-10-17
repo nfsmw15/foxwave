@@ -20,7 +20,7 @@ use voicechat_protocol::*;
 
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
-use persist::{PasswordHash, Persisted, Persister, StoredSettings};
+use persist::{load_icons, PasswordHash, Persisted, Persister, StoredSettings};
 use state::{Deferred, State, OUTBOX_CAPACITY};
 use tls::ServerIdentity;
 
@@ -111,6 +111,7 @@ impl Server {
                     .server_password
                     .filter(|p| !p.is_empty())
                     .map(|p| PasswordHash::new(&p)),
+                icon: Icon::Default,
             });
         }
         db.save(&db_path)?;
@@ -118,7 +119,9 @@ impl Server {
 
         let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
             .with_context(|| format!("binding {}", config.bind))?;
-        let state = State::new(db, persister.clone());
+        let icons_dir = config.data_dir.join("icons");
+        let icons = load_icons(&icons_dir)?;
+        let state = State::new(db, persister.clone(), icons_dir, icons);
         Ok(Self {
             endpoint,
             shared: Arc::new(Shared {

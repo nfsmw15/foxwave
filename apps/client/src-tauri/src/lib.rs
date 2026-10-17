@@ -69,6 +69,7 @@ struct Snapshot {
     description: String,
     max_clients: usize,
     has_password: bool,
+    server_icon: Icon,
     my_id: ClientId,
     default_channel: ChannelId,
     channels: Vec<ChannelInfo>,
@@ -91,6 +92,12 @@ struct ChatEvent {
 struct Notice {
     level: &'static str,
     text: String,
+}
+
+#[derive(Clone, Serialize)]
+struct IconEvent {
+    id: String,
+    url: String,
 }
 
 #[derive(Serialize)]
@@ -148,6 +155,7 @@ impl Active {
             description: self.server.description.clone(),
             max_clients: self.server.max_clients,
             has_password: self.server.has_password,
+            server_icon: self.server.icon.clone(),
             my_id: self.my_id,
             default_channel: self.default_channel,
             channels: self.channels.values().cloned().collect(),
@@ -180,6 +188,8 @@ pub struct App {
     /// Server echo test active for the current connection.
     echo_test: AtomicBool,
     speaking: Mutex<HashMap<ClientId, Instant>>,
+    /// Custom icons as data URLs, keyed by content hash (valid across servers).
+    icons: Mutex<HashMap<String, String>>,
 }
 
 fn now_ms() -> u64 {
@@ -212,6 +222,7 @@ impl App {
             loopback: AtomicBool::new(false),
             echo_test: AtomicBool::new(false),
             speaking: Mutex::new(HashMap::new()),
+            icons: Mutex::new(HashMap::new()),
         })
     }
 
@@ -494,6 +505,26 @@ impl App {
                 }
                 a.server = info;
             }
+            ServerMsg::IconUploaded { id } => {
+                changed = false;
+                self.emit("icon-uploaded", id);
+            }
+            ServerMsg::IconData { id, data } => {
+                changed = false;
+                // Never trust the server: same checks as on upload, and the
+                // content must match the id it claims to be.
+                use sha2::Digest;
+                let matches = hex::encode(sha2::Sha256::digest(&data)) == id;
+                if matches && validate_icon_png(&data).is_ok() {
+                    use base64::Engine;
+                    let url = format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&data)
+                    );
+                    self.icons.lock().unwrap().insert(id.clone(), url.clone());
+                    self.emit("icon", IconEvent { id, url });
+                }
+            }
             ServerMsg::ServerSettings(settings) => {
                 changed = false;
                 self.emit("server-settings", settings);
@@ -718,6 +749,18 @@ fn set_echo_test(app: AppState, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns a cached custom icon, or asks the server for it (arrives as an "icon" event).
+#[tauri::command]
+fn request_icon(app: AppState, id: String) -> Option<String> {
+    if let Some(url) = app.icons.lock().unwrap().get(&id) {
+        return Some(url.clone());
+    }
+    if is_icon_id(&id) {
+        let _ = app.send(ClientMsg::GetIcon { id });
+    }
+    None
+}
+
 /// Opens the audio devices without a connection so the settings dialog can show the input level.
 #[tauri::command]
 fn audio_preview(app: AppState, on: bool) {
@@ -777,6 +820,7 @@ pub fn run() {
             set_user_volume,
             set_loopback,
             set_echo_test,
+            request_icon,
             audio_preview
         ])
         .run(tauri::generate_context!())

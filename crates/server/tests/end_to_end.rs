@@ -186,6 +186,7 @@ async fn normal_user_cannot_create_channel_but_admin_can() {
         topic: String::new(),
         password: Some("geheim".into()),
         codec: Codec::DEFAULT,
+        icon: Icon::Default,
     };
     c.session.send(create()).unwrap();
     let err = expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { .. })).await;
@@ -225,6 +226,7 @@ async fn channel_password_is_enforced() {
             topic: String::new(),
             password: Some("pw".into()),
             codec: Codec::DEFAULT,
+            icon: Icon::Default,
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -538,6 +540,7 @@ async fn channel_count_is_capped() {
         topic: String::new(),
         password: None,
         codec: Codec::DEFAULT,
+        icon: Icon::Default,
     };
     admin.session.send(create("eins")).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
@@ -851,6 +854,7 @@ async fn correct_password_spam_is_rate_limited() {
             topic: String::new(),
             password: Some("pw".into()),
             codec: Codec::DEFAULT,
+            icon: Icon::Default,
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -880,6 +884,7 @@ fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
         max_channels: 50,
         min_security_level: TEST_LEVEL,
         password,
+        icon: Icon::Default,
     })
 }
 
@@ -987,6 +992,7 @@ fn base_update() -> ServerSettingsUpdate {
         max_channels: 10,
         min_security_level: TEST_LEVEL,
         password: PasswordChange::Keep,
+        icon: Icon::Default,
     }
 }
 
@@ -1056,6 +1062,7 @@ async fn channel_codec_can_be_set_and_is_validated() {
             topic: String::new(),
             password: None,
             codec: music,
+            icon: Icon::Default,
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1072,6 +1079,7 @@ async fn channel_codec_can_be_set_and_is_validated() {
         topic: None,
         password: None,
         codec: Some(codec),
+        icon: None,
     };
     admin.session.send(edit(voice)).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.codec == voice)).await;
@@ -1082,4 +1090,128 @@ async fn channel_codec_can_be_set_and_is_validated() {
     let mut user = join(&server, "user").await;
     user.session.send(edit(music)).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+// ---- icons ----
+
+/// Smallest byte string the server accepts as a 64x64 PNG icon.
+fn test_png(seed: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, seed, 0, 0, 0]);
+    png
+}
+
+async fn upload(c: &mut Connected, data: Vec<u8>) -> String {
+    c.session.send(ClientMsg::UploadIcon { data }).unwrap();
+    let ServerMsg::IconUploaded { id } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::IconUploaded { .. })).await
+    else {
+        unreachable!()
+    };
+    id
+}
+
+fn edit_icon(channel: ChannelId, icon: Icon) -> ClientMsg {
+    ClientMsg::EditChannel {
+        channel,
+        name: None,
+        topic: None,
+        password: None,
+        codec: None,
+        icon: Some(icon),
+    }
+}
+
+#[tokio::test]
+async fn builtin_icons_are_validated() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let lobby = admin.welcome.default_channel;
+    admin.session.send(edit_icon(lobby, Icon::Builtin("game".into()))).unwrap();
+    expect_msg(&mut admin.events, |m| {
+        matches!(m, ServerMsg::ChannelUpdated(c) if c.icon == Icon::Builtin("game".into()))
+    })
+    .await;
+    admin.session.send(edit_icon(lobby, Icon::Builtin("gibtsnicht".into()))).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+    admin.session.send(edit_icon(lobby, Icon::Custom("ab".repeat(32)))).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+}
+
+#[tokio::test]
+async fn uploaded_icon_can_be_used_and_fetched_by_others() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+    let png = test_png(1);
+    let id = upload(&mut admin, png.clone()).await;
+    assert!(is_icon_id(&id));
+
+    admin.session.send(edit_icon(admin.welcome.default_channel, Icon::Custom(id.clone()))).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.icon == Icon::Custom(id.clone())))
+        .await;
+    user.session.send(ClientMsg::GetIcon { id: id.clone() }).unwrap();
+    let ServerMsg::IconData { data, .. } =
+        expect_msg(&mut user.events, |m| matches!(m, ServerMsg::IconData { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(data, png);
+    // Uploading the same image again yields the same id.
+    assert_eq!(upload(&mut admin, png).await, id);
+}
+
+#[tokio::test]
+async fn icon_uploads_are_restricted_and_validated() {
+    let server = start_server().await;
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::UploadIcon { data: test_png(1) }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    for bad in [b"<svg onload=alert(1)></svg>".to_vec(), vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0]] {
+        admin.session.send(ClientMsg::UploadIcon { data: bad }).unwrap();
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+    }
+    // Path tricks in icon ids are not even looked up.
+    user.session.send(ClientMsg::GetIcon { id: "../server.json".into() }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+}
+
+#[tokio::test]
+async fn uploaded_icons_survive_restart() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    let config = || Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "x".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+    };
+    let server = Server::bind(config()).unwrap();
+    let ts = TestServer {
+        addr: server.local_addr().unwrap().to_string(),
+        fingerprint: server.fingerprint.clone(),
+        admin_key: server.admin_key.clone().unwrap(),
+        dir: TempDir(std::path::PathBuf::from("/nonexistent")),
+    };
+    let persister = server.persister();
+    let task = tokio::spawn(server.run());
+    let mut admin = join_admin(&ts, "admin", &test_identity()).await;
+    let id = upload(&mut admin, test_png(7)).await;
+    persister.flush();
+    task.abort();
+    drop(admin);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let again = Server::bind(config()).unwrap();
+    let addr = again.local_addr().unwrap().to_string();
+    tokio::spawn(again.run());
+    let mut c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
+    c.session.send(ClientMsg::GetIcon { id: id.clone() }).unwrap();
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::IconData { id: got, .. } if *got == id)).await;
 }

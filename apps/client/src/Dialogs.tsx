@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { codecKbps, DEFAULT_CODEC } from "./api";
-import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, Codec, PasswordChange, ServerSettings } from "./api";
+import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, Codec, Icon, PasswordChange, ServerSettings } from "./api";
+import { IconPicker } from "./icons";
 
 export function Modal(p: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   return (
@@ -59,6 +60,7 @@ export function ChannelDialog(p: {
   const [password, setPassword] = useState("");
   const [removePassword, setRemovePassword] = useState(false);
   const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
+  const [icon, setIcon] = useState<Icon>(p.edit?.icon ?? "Default");
 
   const submit = () => {
     if (!name.trim()) return;
@@ -70,10 +72,11 @@ export function ChannelDialog(p: {
           topic: topic !== p.edit.topic ? topic : null,
           password: removePassword ? "" : password ? password : null,
           codec: p.edit.codec.kind !== codec.kind || p.edit.codec.quality !== codec.quality ? codec : null,
+          icon: JSON.stringify(icon) !== JSON.stringify(p.edit.icon) ? icon : null,
         },
       });
     } else {
-      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic, password: password || null, codec } });
+      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic, password: password || null, codec, icon } });
     }
     p.onClose();
   };
@@ -146,6 +149,10 @@ export function ChannelDialog(p: {
             ? "Für Musik und Streams. Die Rauschunterdrückung ist in diesem Kanal aus."
             : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
         </p>
+      </fieldset>
+      <fieldset>
+        <legend>Icon</legend>
+        <IconPicker value={icon} fallback="channel" onChange={setIcon} />
       </fieldset>
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
@@ -377,6 +384,10 @@ export function ServerSettingsDialog(p: {
           Passwort entfernen (Server wird öffentlich)
         </label>
       )}
+      <fieldset>
+        <legend>Server-Icon</legend>
+        <IconPicker value={s.icon} fallback="server" onChange={(icon) => set("icon", icon)} />
+      </fieldset>
       <button className="link" onClick={() => setAdvanced(!advanced)}>
         {advanced ? "▾" : "▸"} Erweitert
       </button>

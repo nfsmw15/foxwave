@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, Icon, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -49,6 +49,8 @@ pub struct StoredChannel {
     pub order: i32,
     #[serde(default)]
     pub codec: Codec,
+    #[serde(default)]
+    pub icon: Icon,
 }
 
 impl StoredChannel {
@@ -61,6 +63,7 @@ impl StoredChannel {
             has_password: self.password.is_some(),
             order: self.order,
             codec: self.codec,
+            icon: self.icon.clone(),
         }
     }
 }
@@ -122,6 +125,8 @@ pub struct StoredSettings {
     pub max_channels: usize,
     pub min_security_level: u8,
     pub password: Option<PasswordHash>,
+    #[serde(default)]
+    pub icon: Icon,
 }
 
 impl StoredSettings {
@@ -131,6 +136,7 @@ impl StoredSettings {
             description: self.description.clone(),
             max_clients: self.max_clients,
             has_password: self.password.is_some(),
+            icon: self.icon.clone(),
         }
     }
 
@@ -143,6 +149,7 @@ impl StoredSettings {
             max_channels: self.max_channels,
             min_security_level: self.min_security_level,
             has_password: self.password.is_some(),
+            icon: self.icon.clone(),
         }
     }
 }
@@ -213,6 +220,7 @@ impl Persisted {
             password: None,
             order: 0,
             codec: Codec::DEFAULT,
+            icon: Icon::Default,
         };
         Self {
             channels: BTreeMap::from([(1, lobby)]),
@@ -281,6 +289,7 @@ impl Persisted {
 
 enum PersistCmd {
     Save(Box<Persisted>),
+    WriteFile(PathBuf, std::sync::Arc<Vec<u8>>),
     Flush(mpsc::Sender<()>),
 }
 
@@ -302,6 +311,11 @@ impl Persister {
                 for cmd in std::iter::once(first).chain(rx.try_iter()) {
                     match cmd {
                         PersistCmd::Save(db) => latest = Some(db),
+                        PersistCmd::WriteFile(path, data) => {
+                            if let Err(e) = crate::tls::write_private(&path, &data) {
+                                tracing::error!("writing {} failed: {e}", path.display());
+                            }
+                        }
                         PersistCmd::Flush(ack) => acks.push(ack),
                     }
                 }
@@ -322,6 +336,11 @@ impl Persister {
         let _ = self.tx.send(PersistCmd::Save(Box::new(db.clone())));
     }
 
+    /// Writes a file (e.g. an uploaded icon) on the background thread.
+    pub fn write_file(&self, path: PathBuf, data: std::sync::Arc<Vec<u8>>) {
+        let _ = self.tx.send(PersistCmd::WriteFile(path, data));
+    }
+
     /// Blocks until everything queued so far is on disk.
     pub fn flush(&self) {
         let (ack, done) = mpsc::channel();
@@ -329,4 +348,24 @@ impl Persister {
             let _ = done.recv_timeout(Duration::from_secs(5));
         }
     }
+}
+
+/// Loads stored icons, skipping anything whose name or content is not valid.
+pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<Vec<u8>>>> {
+    std::fs::create_dir_all(dir)?;
+    let mut icons = HashMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !voicechat_protocol::is_icon_id(&name) {
+            continue;
+        }
+        let data = std::fs::read(entry.path())?;
+        if voicechat_protocol::validate_icon_png(&data).is_ok() {
+            icons.insert(name, std::sync::Arc::new(data));
+        }
+    }
+    Ok(icons)
 }

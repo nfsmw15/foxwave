@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -9,6 +11,11 @@ use voicechat_protocol::*;
 
 use crate::limits::{Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
 use crate::persist::{Ban, PasswordHash, Persisted, Persister, StoredChannel, StoredSettings, StoredUser};
+
+/// Uploaded icons kept at most (each up to MAX_ICON_BYTES).
+const MAX_STORED_ICONS: usize = 256;
+/// Icon downloads per client: sustained rate and burst.
+const ICON_FETCH_RATE: (f64, f64) = (5.0, 40.0);
 
 /// Longest temporary ban; anything longer should be permanent.
 const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -40,6 +47,7 @@ pub struct Session {
     text: Bucket,
     channel_ops: Bucket,
     password_checks: Bucket,
+    icon_fetches: Bucket,
     dropped: u32,
     last_rate_notice: Option<Instant>,
 }
@@ -57,6 +65,8 @@ pub enum Deferred {
 pub struct State {
     pub db: Persisted,
     persister: Persister,
+    icons: HashMap<String, Arc<Vec<u8>>>,
+    icons_dir: PathBuf,
     sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
     pub failures: FailureLimiter,
@@ -138,11 +148,18 @@ fn deliver(s: &Session, msg: ServerMsg) {
 
 impl State {
     /// `db.settings` must be set (the server fills it in on first start).
-    pub fn new(db: Persisted, persister: Persister) -> Self {
+    pub fn new(
+        db: Persisted,
+        persister: Persister,
+        icons_dir: PathBuf,
+        icons: HashMap<String, Arc<Vec<u8>>>,
+    ) -> Self {
         assert!(db.settings.is_some(), "server settings missing");
         Self {
             db,
             persister,
+            icons,
+            icons_dir,
             sessions: HashMap::new(),
             next_id: 1,
             failures: FailureLimiter::new(),
@@ -284,6 +301,7 @@ impl State {
                 text: Bucket::new(TEXT_RATE.0, TEXT_RATE.1),
                 channel_ops: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
                 password_checks: Bucket::new(PASSWORD_CHECK_RATE.0, PASSWORD_CHECK_RATE.1),
+                icon_fetches: Bucket::new(ICON_FETCH_RATE.0, ICON_FETCH_RATE.1),
                 dropped: 0,
                 last_rate_notice: None,
             },
@@ -365,14 +383,16 @@ impl State {
                 topic,
                 password,
                 codec,
-            } => self.create_channel(id, parent, name, topic, password, codec),
+                icon,
+            } => self.create_channel(id, parent, name, topic, password, codec, icon),
             ClientMsg::EditChannel {
                 channel,
                 name,
                 topic,
                 password,
                 codec,
-            } => self.edit_channel(id, channel, name, topic, password, codec),
+                icon,
+            } => self.edit_channel(id, channel, name, topic, password, codec, icon),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveClient { client, channel } => {
                 self.require(id, Permissions::MOVE_CLIENTS)?;
@@ -399,6 +419,17 @@ impl State {
                 Ok(())
             }
             ClientMsg::SetServerSettings(update) => self.set_server_settings(id, update),
+            ClientMsg::UploadIcon { data } => self.upload_icon(id, data),
+            ClientMsg::GetIcon { id: icon } => {
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                let data = is_icon_id(&icon).then(|| self.icons.get(&icon)).flatten();
+                let Some(data) = data else {
+                    return deny(ErrorCode::NotFound, "Icon existiert nicht");
+                };
+                let data = data.as_ref().clone();
+                self.send_to(id, ServerMsg::IconData { id: icon, data });
+                Ok(())
+            }
             ClientMsg::SetClientGroup { client, group } => self.set_group(id, client, group),
             ClientMsg::UsePrivilegeKey { key } => self.use_privilege_key(id, &key),
             ClientMsg::SetEchoTest { on } => {
@@ -562,6 +593,7 @@ impl State {
         topic: String,
         password: Option<String>,
         codec: Codec,
+        icon: Icon,
     ) -> Reply {
         self.require(id, Permissions::CREATE_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -588,6 +620,9 @@ impl State {
         if !codec.is_valid() {
             return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
         }
+        if !self.valid_icon(&icon) {
+            return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
+        }
         if self.sibling_name_taken(parent, &name, None) {
             return deny(ErrorCode::NameInUse, "Kanalname existiert bereits");
         }
@@ -607,6 +642,7 @@ impl State {
             password: password.filter(|p| !p.is_empty()).map(|p| PasswordHash::new(&p)),
             order,
             codec,
+            icon,
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
@@ -624,6 +660,7 @@ impl State {
         topic: Option<String>,
         password: Option<Option<String>>,
         codec: Option<Codec>,
+        icon: Option<Icon>,
     ) -> Reply {
         self.require(id, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -651,6 +688,9 @@ impl State {
         if codec.is_some_and(|c| !c.is_valid()) {
             return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
         }
+        if icon.as_ref().is_some_and(|i| !self.valid_icon(i)) {
+            return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
+        }
         let ch = self.db.channels.get_mut(&channel).expect("checked above");
         if let Some(n) = name {
             ch.name = n;
@@ -663,6 +703,9 @@ impl State {
         }
         if let Some(c) = codec {
             ch.codec = c;
+        }
+        if let Some(i) = icon {
+            ch.icon = i;
         }
         let info = ch.info();
         self.save();
@@ -762,6 +805,38 @@ impl State {
         Ok(())
     }
 
+    fn upload_icon(&mut self, id: ClientId, data: Vec<u8>) -> Reply {
+        let perms = self.permissions(id);
+        if !perms.contains(Permissions::EDIT_CHANNEL) && !perms.contains(Permissions::EDIT_SERVER) {
+            return deny(ErrorCode::PermissionDenied, "Dafür fehlen dir die Rechte");
+        }
+        self.rate(id, |s| &mut s.channel_ops)?;
+        if let Err(why) = validate_icon_png(&data) {
+            return deny(ErrorCode::InvalidRequest, why);
+        }
+        use sha2::Digest;
+        let icon = hex::encode(sha2::Sha256::digest(&data));
+        if !self.icons.contains_key(&icon) {
+            if self.icons.len() >= MAX_STORED_ICONS {
+                return deny(ErrorCode::LimitReached, "Maximale Anzahl eigener Icons erreicht");
+            }
+            let data = Arc::new(data);
+            // The file name is our own hash, never anything the client sent.
+            self.persister.write_file(self.icons_dir.join(&icon), data.clone());
+            self.icons.insert(icon.clone(), data);
+        }
+        self.send_to(id, ServerMsg::IconUploaded { id: icon });
+        Ok(())
+    }
+
+    fn valid_icon(&self, icon: &Icon) -> bool {
+        match icon {
+            Icon::Default => true,
+            Icon::Builtin(name) => BUILTIN_ICONS.contains(&name.as_str()),
+            Icon::Custom(id) => self.icons.contains_key(id),
+        }
+    }
+
     fn set_server_settings(&mut self, id: ClientId, u: ServerSettingsUpdate) -> Reply {
         self.require(id, Permissions::EDIT_SERVER)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -781,6 +856,9 @@ impl State {
         if !in_range {
             return deny(ErrorCode::InvalidRequest, "Ein Wert liegt außerhalb des erlaubten Bereichs");
         }
+        if !self.valid_icon(&u.icon) {
+            return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
+        }
         let password = match u.password {
             PasswordChange::Keep => self.settings().password.clone(),
             PasswordChange::Remove => None,
@@ -799,6 +877,7 @@ impl State {
             max_channels: u.max_channels,
             min_security_level: u.min_security_level,
             password,
+            icon: u.icon,
         });
         self.save();
         let (info, view) = (self.settings().info(), self.settings().admin_view());

@@ -4,6 +4,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type TextTarget = "Channel" | "Server" | { Client: number };
 
+export type Icon = "Default" | { Builtin: string } | { Custom: string };
+
 export type CodecKind = "Voice" | "Music";
 
 export interface Codec {
@@ -33,6 +35,7 @@ export interface ChannelInfo {
   has_password: boolean;
   order: number;
   codec: Codec;
+  icon: Icon;
 }
 
 export interface ClientInfo {
@@ -68,6 +71,7 @@ export interface ServerSettings {
   max_channels: number;
   min_security_level: number;
   has_password: boolean;
+  icon: Icon;
 }
 
 export type PasswordChange = "Keep" | "Remove" | { Set: string };
@@ -82,6 +86,7 @@ export interface Snapshot {
   description: string;
   max_clients: number;
   has_password: boolean;
+  server_icon: Icon;
   my_id: number;
   default_channel: number;
   channels: ChannelInfo[];
@@ -136,7 +141,16 @@ export interface Device {
 export type ClientMsg =
   | { JoinChannel: { channel: number; password: string | null } }
   | { SendText: { target: TextTarget; text: string } }
-  | { CreateChannel: { parent: number | null; name: string; topic: string; password: string | null; codec: Codec } }
+  | {
+      CreateChannel: {
+        parent: number | null;
+        name: string;
+        topic: string;
+        password: string | null;
+        codec: Codec;
+        icon: Icon;
+      };
+    }
   | {
       EditChannel: {
         channel: number;
@@ -145,6 +159,7 @@ export type ClientMsg =
         /** "" removes the password, null leaves it unchanged. */
         password: string | null;
         codec: Codec | null;
+        icon: Icon | null;
       };
     }
   | { DeleteChannel: { channel: number } }
@@ -156,7 +171,8 @@ export type ClientMsg =
   | "ListBans"
   | { Unban: { ban: number } }
   | "GetServerSettings"
-  | { SetServerSettings: ServerSettingsUpdate };
+  | { SetServerSettings: ServerSettingsUpdate }
+  | { UploadIcon: { data: number[] } };
 
 export interface BanInfo {
   id: number;
@@ -186,6 +202,7 @@ export const api = {
   setUserVolume: (client: number, uid: string, volume: number) =>
     invoke<void>("set_user_volume", { client, uid, volume }),
   audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
+  requestIcon: (id: string) => invoke<string | null>("request_icon", { id }),
   setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
   setEchoTest: (on: boolean) => invoke<void>("set_echo_test", { on }),
 };
@@ -199,6 +216,8 @@ export interface Handlers {
   ptt: (pressed: boolean) => void;
   banlist: (bans: BanInfo[]) => void;
   serverSettings: (s: ServerSettings) => void;
+  icon: (id: string, url: string) => void;
+  iconUploaded: (id: string) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -211,6 +230,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<boolean>("ptt", (e) => h.ptt(e.payload)),
     listen<BanInfo[]>("banlist", (e) => h.banlist(e.payload)),
     listen<ServerSettings>("server-settings", (e) => h.serverSettings(e.payload)),
+    listen<{ id: string; url: string }>("icon", (e) => h.icon(e.payload.id, e.payload.url)),
+    listen<string>("icon-uploaded", (e) => h.iconUploaded(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

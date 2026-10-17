@@ -1,4 +1,5 @@
 import { codecLabel } from "./api";
+import { IconView } from "./icons";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
 
 interface Props {
@@ -55,7 +56,15 @@ export function ChannelTree(p: Props) {
             if (c && c.channel !== ch.id) p.onMove(c, ch);
           }}
         >
-          <span className="icon">{ch.has_password ? "🔒" : ch.codec.kind === "Music" ? "♪" : "#"}</span>
+          <span className="icon">
+            <IconView
+              icon={ch.icon}
+              fallback={ch.has_password ? "lock" : ch.codec.kind === "Music" ? "music" : "channel"}
+            />
+          </span>
+          {ch.has_password && ch.icon !== "Default" && (
+            <span className="badge" title="Passwortgeschützt">🔒</span>
+          )}
           <span className="name">{ch.name}</span>
           {ch.topic && <span className="topic">{ch.topic}</span>}
         </div>
@@ -100,6 +109,9 @@ export function ChannelTree(p: Props) {
           p.onServerMenu(e.clientX, e.clientY);
         }}
       >
+        <span className="icon">
+          <IconView icon={p.snap.server_icon} fallback="server" />
+        </span>
         <span className="name">{p.snap.server_name}</span>
         {p.snap.has_password && <span className="badge" title="Privater Server">🔒</span>}
       </div>

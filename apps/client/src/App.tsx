@@ -18,6 +18,7 @@ import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, ServerSettingsDialog, VolumeDialog } from "./Dialogs";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { iconArrived, iconUploaded } from "./icons";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -27,6 +28,7 @@ const EMPTY: Snapshot = {
   description: "",
   max_clients: 0,
   has_password: false,
+  server_icon: "Default",
   my_id: 0,
   default_channel: 0,
   channels: [],
@@ -106,6 +108,8 @@ export default function App() {
       ptt: setPttDown,
       banlist: setBans,
       serverSettings: setServerSettings,
+      icon: iconArrived,
+      iconUploaded,
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()

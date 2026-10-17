@@ -561,3 +561,41 @@ textarea {
   resize: vertical;
   font-family: inherit;
 }
+
+.row .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.icon-img {
+  border-radius: 3px;
+  object-fit: contain;
+}
+.icon-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+  gap: 4px;
+}
+.icon-choice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  color: var(--muted);
+}
+.icon-choice.selected {
+  border-color: var(--accent);
+  color: var(--text);
+  background: #263453;
+}
+.icon-upload {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
