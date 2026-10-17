@@ -38,6 +38,7 @@ struct PermView {
     ban_clients: bool,
     assign_groups: bool,
     join_without_password: bool,
+    edit_server: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -53,6 +54,7 @@ impl From<Permissions> for PermView {
             ban_clients: p.contains(Permissions::BAN_CLIENTS),
             join_without_password: p.contains(Permissions::JOIN_WITHOUT_PASSWORD),
             assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
+            edit_server: p.contains(Permissions::EDIT_SERVER),
         }
     }
 }
@@ -64,7 +66,9 @@ struct Snapshot {
     address: String,
     fingerprint: String,
     server_name: String,
-    welcome_message: String,
+    description: String,
+    max_clients: usize,
+    has_password: bool,
     my_id: ClientId,
     default_channel: ChannelId,
     channels: Vec<ChannelInfo>,
@@ -112,8 +116,7 @@ struct Active {
     generation: u64,
     session: Session,
     address: String,
-    server_name: String,
-    welcome_message: String,
+    server: ServerInfo,
     my_id: ClientId,
     default_channel: ChannelId,
     channels: BTreeMap<ChannelId, ChannelInfo>,
@@ -132,8 +135,10 @@ impl Active {
             connected: true,
             address: self.address.clone(),
             fingerprint: self.session.fingerprint.clone(),
-            server_name: self.server_name.clone(),
-            welcome_message: self.welcome_message.clone(),
+            server_name: self.server.name.clone(),
+            description: self.server.description.clone(),
+            max_clients: self.server.max_clients,
+            has_password: self.server.has_password,
             my_id: self.my_id,
             default_channel: self.default_channel,
             channels: self.channels.values().cloned().collect(),
@@ -341,8 +346,7 @@ impl App {
             generation,
             session: connected.session,
             address,
-            server_name: w.server_name,
-            welcome_message: w.welcome_message.clone(),
+            server: w.server.clone(),
             my_id: w.your_id,
             default_channel: w.default_channel,
             channels: w.channels.into_iter().map(|c| (c.id, c)).collect(),
@@ -351,8 +355,8 @@ impl App {
         });
         self.start_audio();
         self.emit_snapshot();
-        if !w.welcome_message.is_empty() {
-            self.system_chat(w.welcome_message);
+        if !w.server.description.is_empty() {
+            self.system_chat(w.server.description);
         }
 
         let app = self.clone();
@@ -473,6 +477,16 @@ impl App {
             ServerMsg::Error { message, .. } => {
                 changed = false;
                 self.notice("error", message);
+            }
+            ServerMsg::ServerUpdated(info) => {
+                if info.name != a.server.name {
+                    self.system_chat(format!("Der Server heißt jetzt „{}“", info.name));
+                }
+                a.server = info;
+            }
+            ServerMsg::ServerSettings(settings) => {
+                changed = false;
+                self.emit("server-settings", settings);
             }
             ServerMsg::BanList(list) => {
                 changed = false;

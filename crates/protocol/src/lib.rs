@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -23,6 +23,14 @@ pub const MAX_CLIENT_FRAME_LEN: usize = 24 * 1024;
 /// Largest Opus frame (RFC 6716).
 pub const MAX_OPUS_LEN: usize = 1275;
 pub const MAX_PASSWORD_LEN: usize = 128;
+pub const MAX_SERVER_NAME_LEN: usize = 64;
+pub const MAX_DESCRIPTION_LEN: usize = 1024;
+/// Upper bounds for admin-configurable limits.
+pub const MAX_CONFIGURABLE_CLIENTS: usize = 1024;
+pub const MAX_CONFIGURABLE_CONNECTIONS_PER_IP: usize = 64;
+pub const MAX_CONFIGURABLE_CHANNELS: usize = 1000;
+/// Higher levels make joining take minutes on slow devices.
+pub const MAX_CONFIGURABLE_SECURITY_LEVEL: u8 = 26;
 pub const MAX_NICKNAME_LEN: usize = 32;
 pub const MAX_CHANNEL_NAME_LEN: usize = 64;
 pub const MAX_TOPIC_LEN: usize = 256;
@@ -48,6 +56,7 @@ impl Permissions {
     pub const ASSIGN_GROUPS: Self = Self(1 << 7);
     pub const JOIN_WITHOUT_PASSWORD: Self = Self(1 << 8);
     pub const BAN_CLIENTS: Self = Self(1 << 9);
+    pub const EDIT_SERVER: Self = Self(1 << 10);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -178,6 +187,48 @@ pub enum ClientMsg {
     Unban {
         ban: u32,
     },
+    /// Requires EDIT_SERVER; answered with `ServerMsg::ServerSettings`.
+    GetServerSettings,
+    SetServerSettings(ServerSettingsUpdate),
+}
+
+/// Public server information, sent to everyone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    pub description: String,
+    pub max_clients: usize,
+    pub has_password: bool,
+}
+
+/// Everything an admin can configure (the password itself is never sent back).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSettings {
+    pub name: String,
+    pub description: String,
+    pub max_clients: usize,
+    pub max_connections_per_ip: usize,
+    pub max_channels: usize,
+    pub min_security_level: u8,
+    pub has_password: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasswordChange {
+    Keep,
+    Remove,
+    Set(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSettingsUpdate {
+    pub name: String,
+    pub description: String,
+    pub max_clients: usize,
+    pub max_connections_per_ip: usize,
+    pub max_channels: usize,
+    pub min_security_level: u8,
+    pub password: PasswordChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,8 +249,7 @@ pub struct BanInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Welcome {
     pub your_id: ClientId,
-    pub server_name: String,
-    pub welcome_message: String,
+    pub server: ServerInfo,
     pub default_channel: ChannelId,
     pub channels: Vec<ChannelInfo>,
     pub clients: Vec<ClientInfo>,
@@ -267,6 +317,10 @@ pub enum ServerMsg {
     },
     /// Reply to `ListBans`, and after `Unban`.
     BanList(Vec<BanInfo>),
+    /// Broadcast when an admin changes the server settings.
+    ServerUpdated(ServerInfo),
+    /// Reply to `GetServerSettings` and `SetServerSettings`.
+    ServerSettings(ServerSettings),
 }
 
 /// Security level of an identity: leading zero bits of

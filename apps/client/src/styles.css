@@ -68,7 +68,8 @@ button.link {
 }
 
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: var(--text);
   background: var(--bg);
@@ -78,7 +79,8 @@ select {
   width: 100%;
 }
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   outline: none;
   border-color: var(--accent);
 }
@@ -553,4 +555,9 @@ table.bans td {
   font-size: 10px;
   background: var(--danger);
   color: #fff;
+}
+
+textarea {
+  resize: vertical;
+  font-family: inherit;
 }

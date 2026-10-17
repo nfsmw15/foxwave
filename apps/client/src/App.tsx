@@ -8,6 +8,7 @@ import {
   type ChatEvent,
   type ClientInfo,
   type Notice,
+  type ServerSettings,
   type Settings,
   type Snapshot,
 } from "./api";
@@ -15,7 +16,7 @@ import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
-import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, VolumeDialog } from "./Dialogs";
+import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, ServerSettingsDialog, VolumeDialog } from "./Dialogs";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
 const EMPTY: Snapshot = {
@@ -23,7 +24,9 @@ const EMPTY: Snapshot = {
   address: "",
   fingerprint: "",
   server_name: "",
-  welcome_message: "",
+  description: "",
+  max_clients: 0,
+  has_password: false,
   my_id: 0,
   default_channel: 0,
   channels: [],
@@ -40,6 +43,7 @@ const EMPTY: Snapshot = {
     ban_clients: false,
     assign_groups: false,
     join_without_password: false,
+    edit_server: false,
   },
 };
 
@@ -51,6 +55,7 @@ type Dialog =
   | { kind: "volume"; client: ClientInfo }
   | { kind: "ban"; client: ClientInfo }
   | { kind: "banlist" }
+  | { kind: "server" }
   | null;
 
 interface Toast extends Notice {
@@ -71,6 +76,7 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
   const [bans, setBans] = useState<BanInfo[] | null>(null);
+  const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
 
   const snapRef = useRef(snap);
   snapRef.current = snap;
@@ -99,6 +105,7 @@ export default function App() {
       level: setLevel,
       ptt: setPttDown,
       banlist: setBans,
+      serverSettings: setServerSettings,
     }).then((u) => (cancelled ? u() : (off = u)));
     api
       .bootstrap()
@@ -275,6 +282,17 @@ export default function App() {
             Schlüssel einlösen
           </button>
         )}
+        {snap.connected && snap.perms.edit_server && (
+          <button
+            onClick={() => {
+              setServerSettings(null);
+              setDialog({ kind: "server" });
+              run(api.send("GetServerSettings"));
+            }}
+          >
+            Server bearbeiten
+          </button>
+        )}
         {snap.connected && snap.perms.ban_clients && (
           <button
             onClick={() => {
@@ -327,7 +345,11 @@ export default function App() {
 
       <footer className="statusbar">
         <span className={snap.connected ? "dot online" : "dot"} />
-        <span>{snap.connected ? `${snap.server_name} (${snap.address})` : "Getrennt"}</span>
+        <span>
+          {snap.connected
+            ? `${snap.server_name} (${snap.address}) · ${snap.clients.length}/${snap.max_clients} Nutzer${snap.has_password ? " · privat" : ""}`
+            : "Getrennt"}
+        </span>
         <span className="grow" />
         {me && (
           <>
@@ -385,6 +407,13 @@ export default function App() {
           secret={dialog.secret}
           onClose={() => setDialog(null)}
           onOk={dialog.onOk}
+        />
+      )}
+      {dialog?.kind === "server" && (
+        <ServerSettingsDialog
+          current={serverSettings}
+          onSubmit={(msg) => run(api.send(msg))}
+          onClose={() => setDialog(null)}
         />
       )}
       {dialog?.kind === "ban" && (

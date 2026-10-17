@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Instant;
 
+/// Nesting depth of channels; top-level channels have depth 1.
+pub const MAX_CHANNEL_DEPTH: usize = 5;
+
+/// Initial limits for a new server; admins change them from the client later.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Registered clients at once.
@@ -11,8 +15,6 @@ pub struct Limits {
     /// Open connections (including handshakes) per remote IP.
     pub max_connections_per_ip: usize,
     pub max_channels: usize,
-    /// Nesting depth of channels; top-level channels have depth 1.
-    pub max_channel_depth: usize,
     /// Minimum identity proof of work, see `voicechat_protocol::security_level`.
     pub min_security_level: u8,
 }
@@ -23,7 +25,6 @@ impl Default for Limits {
             max_clients: 64,
             max_connections_per_ip: 4,
             max_channels: 200,
-            max_channel_depth: 5,
             min_security_level: 18,
         }
     }

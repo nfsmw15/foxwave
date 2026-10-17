@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
-use crate::limits::{Bucket, FailureLimiter, Limits};
-use crate::persist::{Ban, PasswordHash, Persisted, Persister, StoredChannel, StoredUser};
+use crate::limits::{Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
+use crate::persist::{Ban, PasswordHash, Persisted, Persister, StoredChannel, StoredSettings, StoredUser};
 
 /// Longest temporary ban; anything longer should be permanent.
 const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -59,9 +59,6 @@ pub struct State {
     persister: Persister,
     sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
-    server_name: String,
-    welcome_message: String,
-    pub limits: Limits,
     pub failures: FailureLimiter,
 }
 
@@ -140,23 +137,20 @@ fn deliver(s: &Session, msg: ServerMsg) {
 }
 
 impl State {
-    pub fn new(
-        db: Persisted,
-        persister: Persister,
-        server_name: String,
-        welcome_message: String,
-        limits: Limits,
-    ) -> Self {
+    /// `db.settings` must be set (the server fills it in on first start).
+    pub fn new(db: Persisted, persister: Persister) -> Self {
+        assert!(db.settings.is_some(), "server settings missing");
         Self {
             db,
             persister,
             sessions: HashMap::new(),
             next_id: 1,
-            server_name,
-            welcome_message,
-            limits,
             failures: FailureLimiter::new(),
         }
+    }
+
+    pub fn settings(&self) -> &StoredSettings {
+        self.db.settings.as_ref().expect("checked in State::new")
     }
 
     /// Queues a snapshot for the background writer; no disk I/O under the lock.
@@ -245,7 +239,7 @@ impl State {
         conn: quinn::Connection,
         tx: mpsc::Sender<ServerMsg>,
     ) -> Result<(ClientId, Welcome), (ErrorCode, String)> {
-        if self.sessions.len() >= self.limits.max_clients {
+        if self.sessions.len() >= self.settings().max_clients {
             return Err((ErrorCode::ServerFull, "Der Server ist voll".into()));
         }
         let Some(nickname) = clean_name(nickname, MAX_NICKNAME_LEN) else {
@@ -297,8 +291,7 @@ impl State {
 
         let welcome = Welcome {
             your_id: id,
-            server_name: self.server_name.clone(),
-            welcome_message: self.welcome_message.clone(),
+            server: self.settings().info(),
             default_channel: self.db.default_channel,
             channels: self.db.channels.values().map(StoredChannel::info).collect(),
             clients: self.sessions.values().map(|s| s.info.clone()).collect(),
@@ -397,6 +390,13 @@ impl State {
                 Ok(())
             }
             ClientMsg::Unban { ban } => self.unban(id, ban),
+            ClientMsg::GetServerSettings => {
+                self.require(id, Permissions::EDIT_SERVER)?;
+                let view = self.settings().admin_view();
+                self.send_to(id, ServerMsg::ServerSettings(view));
+                Ok(())
+            }
+            ClientMsg::SetServerSettings(update) => self.set_server_settings(id, update),
             ClientMsg::SetClientGroup { client, group } => self.set_group(id, client, group),
             ClientMsg::UsePrivilegeKey { key } => self.use_privilege_key(id, &key),
             ClientMsg::SetEchoTest { on } => {
@@ -567,10 +567,10 @@ impl State {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
             }
         }
-        if self.db.channels.len() >= self.limits.max_channels {
+        if self.db.channels.len() >= self.settings().max_channels {
             return deny(ErrorCode::LimitReached, "Maximale Anzahl an Kanälen erreicht");
         }
-        if self.depth(parent) + 1 > self.limits.max_channel_depth {
+        if self.depth(parent) + 1 > MAX_CHANNEL_DEPTH {
             return deny(ErrorCode::LimitReached, "Kanäle dürfen nicht so tief verschachtelt werden");
         }
         let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_LEN) else {
@@ -745,6 +745,51 @@ impl State {
         for c in affected {
             self.remove_client(c, message.clone(), LeaveReason::Banned);
         }
+        Ok(())
+    }
+
+    fn set_server_settings(&mut self, id: ClientId, u: ServerSettingsUpdate) -> Reply {
+        self.require(id, Permissions::EDIT_SERVER)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let Some(name) = clean_name(&u.name, MAX_SERVER_NAME_LEN) else {
+            return deny(ErrorCode::InvalidRequest, "Ungültiger Servername");
+        };
+        let description = u.description.trim().to_string();
+        if description.chars().count() > MAX_DESCRIPTION_LEN
+            || description.chars().any(|c| (c.is_control() && c != '\n') || is_deceptive(c))
+        {
+            return deny(ErrorCode::InvalidRequest, "Ungültige Beschreibung");
+        }
+        let in_range = (1..=MAX_CONFIGURABLE_CLIENTS).contains(&u.max_clients)
+            && (1..=MAX_CONFIGURABLE_CONNECTIONS_PER_IP).contains(&u.max_connections_per_ip)
+            && (1..=MAX_CONFIGURABLE_CHANNELS).contains(&u.max_channels)
+            && u.min_security_level <= MAX_CONFIGURABLE_SECURITY_LEVEL;
+        if !in_range {
+            return deny(ErrorCode::InvalidRequest, "Ein Wert liegt außerhalb des erlaubten Bereichs");
+        }
+        let password = match u.password {
+            PasswordChange::Keep => self.settings().password.clone(),
+            PasswordChange::Remove => None,
+            PasswordChange::Set(p) => {
+                if p.is_empty() || p.chars().count() > MAX_PASSWORD_LEN {
+                    return deny(ErrorCode::InvalidRequest, "Passwort leer oder zu lang");
+                }
+                Some(PasswordHash::new(&p))
+            }
+        };
+        self.db.settings = Some(StoredSettings {
+            name,
+            description,
+            max_clients: u.max_clients,
+            max_connections_per_ip: u.max_connections_per_ip,
+            max_channels: u.max_channels,
+            min_security_level: u.min_security_level,
+            password,
+        });
+        self.save();
+        let (info, view) = (self.settings().info(), self.settings().admin_view());
+        self.broadcast(&ServerMsg::ServerUpdated(info));
+        self.send_to(id, ServerMsg::ServerSettings(view));
         Ok(())
     }
 

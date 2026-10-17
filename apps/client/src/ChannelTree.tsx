@@ -89,8 +89,9 @@ export function ChannelTree(p: Props) {
 
   return (
     <div className="tree">
-      <div className="row server">
+      <div className="row server" title={p.snap.description || undefined}>
         <span className="name">{p.snap.server_name}</span>
+        {p.snap.has_password && <span className="badge" title="Privater Server">🔒</span>}
       </div>
       <ul>{(children.get(null) ?? []).sort(byOrder).map((ch) => renderChannel(ch, 0))}</ul>
     </div>

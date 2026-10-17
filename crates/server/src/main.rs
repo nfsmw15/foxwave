@@ -5,6 +5,8 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use voicechat_server::{Config, Limits, Server};
 
+/// Name, description, password and limits are only used when a server starts
+/// for the first time. Afterwards admins change them in the client.
 #[derive(Parser)]
 #[command(about = "Voice chat server")]
 struct Args {
@@ -16,8 +18,9 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, env = "VOICECHAT_NAME", default_value = "Mein Voice-Server")]
     name: String,
-    #[arg(long, env = "VOICECHAT_WELCOME", default_value = "Willkommen auf dem Server!")]
-    welcome: String,
+    /// Initial server description; admins change it from the client.
+    #[arg(long, env = "VOICECHAT_DESCRIPTION", default_value = "Willkommen auf dem Server!")]
+    description: String,
     /// Server password. Prefer the environment variable: a command-line
     /// argument would be visible to every user in the process list.
     #[arg(long, env = "VOICECHAT_SERVER_PASSWORD", hide_env_values = true)]
@@ -50,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         bind: args.bind,
         data_dir: args.data_dir,
         server_name: args.name,
-        welcome_message: args.welcome,
+        description: args.description,
         server_password: args.password,
         limits,
     })?;

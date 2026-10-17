@@ -46,7 +46,7 @@ async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer
         bind: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.clone(),
         server_name: "Test".into(),
-        welcome_message: "Hallo".into(),
+        description: "Hallo".into(),
         server_password: password.map(str::to_string),
         limits,
     })
@@ -128,7 +128,9 @@ async fn welcome_lists_lobby_and_self() {
     let server = start_server().await;
     let c = join(&server, "anna").await;
     assert_eq!(c.session.fingerprint, server.fingerprint);
-    assert_eq!(c.welcome.server_name, "Test");
+    assert_eq!(c.welcome.server.name, "Test");
+    assert_eq!(c.welcome.server.description, "Hallo");
+    assert!(!c.welcome.server.has_password);
     assert!(c.welcome.channels.iter().any(|ch| ch.name == "Lobby"));
     let me = c.welcome.clients.iter().find(|x| x.id == c.welcome.your_id).unwrap();
     assert_eq!(me.nickname, "anna");
@@ -861,4 +863,178 @@ async fn correct_password_spam_is_rate_limited() {
         }
     }
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::RateLimited, .. })).await;
+}
+
+// ---- server settings ----
+
+fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
+    ClientMsg::SetServerSettings(ServerSettingsUpdate {
+        name: name.into(),
+        description: "Neue Beschreibung\nZeile 2".into(),
+        max_clients: 10,
+        max_connections_per_ip: 8,
+        max_channels: 50,
+        min_security_level: TEST_LEVEL,
+        password,
+    })
+}
+
+#[tokio::test]
+async fn admin_edits_server_settings_live() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+
+    admin.session.send(ClientMsg::GetServerSettings).unwrap();
+    let ServerMsg::ServerSettings(current) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerSettings(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(current.name, "Test");
+
+    admin.session.send(settings_update("Umbenannt", PasswordChange::Keep)).unwrap();
+    let ServerMsg::ServerUpdated(info) =
+        expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(info.name, "Umbenannt");
+    assert_eq!(info.description, "Neue Beschreibung\nZeile 2");
+    assert_eq!(info.max_clients, 10);
+
+    // New clients see the new settings.
+    let c = join(&server, "neu").await;
+    assert_eq!(c.welcome.server.name, "Umbenannt");
+}
+
+#[tokio::test]
+async fn only_admins_may_edit_server_settings() {
+    let server = start_server().await;
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::GetServerSettings).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    user.session.send(settings_update("gekapert", PasswordChange::Remove)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn server_password_can_be_set_and_removed_from_the_client() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin.session.send(settings_update("Privat", PasswordChange::Set("geheim".into()))).unwrap();
+    let ServerMsg::ServerUpdated(info) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await
+    else {
+        unreachable!()
+    };
+    assert!(info.has_password);
+
+    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("password now required");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::WrongServerPassword, .. }), "{err}");
+    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+        .await
+        .expect("right password");
+
+    admin.session.send(settings_update("Offen", PasswordChange::Remove)).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(i) if !i.has_password)).await;
+    connect(&server.addr, "y", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .expect("public again");
+}
+
+#[tokio::test]
+async fn invalid_server_settings_are_rejected() {
+    let server = start_server().await;
+    let admin_id = test_identity();
+    join_admin(&server, "admin", &admin_id).await.session.close();
+    let bad = [
+        ServerSettingsUpdate { max_clients: 0, ..base_update() },
+        ServerSettingsUpdate { max_clients: MAX_CONFIGURABLE_CLIENTS + 1, ..base_update() },
+        ServerSettingsUpdate { min_security_level: MAX_CONFIGURABLE_SECURITY_LEVEL + 1, ..base_update() },
+        ServerSettingsUpdate { name: "  ".into(), ..base_update() },
+        ServerSettingsUpdate { name: "Ad\u{202E}min".into(), ..base_update() },
+        ServerSettingsUpdate { description: "x".repeat(MAX_DESCRIPTION_LEN + 1), ..base_update() },
+        ServerSettingsUpdate { password: PasswordChange::Set(String::new()), ..base_update() },
+    ];
+    // Settings changes are rate limited (burst of 5), so use a fresh session per chunk.
+    for chunk in bad.chunks(4) {
+        let mut admin = connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+            .await
+            .unwrap();
+        for update in chunk {
+            admin.session.send(ClientMsg::SetServerSettings(update.clone())).unwrap();
+            expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. }))
+                .await;
+        }
+        admin.session.close();
+    }
+}
+
+fn base_update() -> ServerSettingsUpdate {
+    ServerSettingsUpdate {
+        name: "Name".into(),
+        description: String::new(),
+        max_clients: 10,
+        max_connections_per_ip: 4,
+        max_channels: 10,
+        min_security_level: TEST_LEVEL,
+        password: PasswordChange::Keep,
+    }
+}
+
+#[tokio::test]
+async fn lowered_client_limit_applies_to_new_clients() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { max_clients: 1, ..base_update() }))
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
+    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("full");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::ServerFull, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn server_settings_survive_restart() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    let config = |name: &str| Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: name.into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+    };
+    let server = Server::bind(config("Erststart")).unwrap();
+    let (addr, fp, key) = (
+        server.local_addr().unwrap().to_string(),
+        server.fingerprint.clone(),
+        server.admin_key.clone().unwrap(),
+    );
+    let persister = server.persister();
+    let task = tokio::spawn(server.run());
+    let ts = TestServer { addr, fingerprint: fp, admin_key: key, dir: TempDir(std::path::PathBuf::from("/nonexistent")) };
+    let mut admin = join_admin(&ts, "admin", &test_identity()).await;
+    admin.session.send(settings_update("Gespeichert", PasswordChange::Keep)).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
+    persister.flush();
+    task.abort();
+    drop(admin);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The startup name is ignored now: the admin's choice is stored.
+    let again = Server::bind(config("Ignoriert")).unwrap();
+    let addr = again.local_addr().unwrap().to_string();
+    tokio::spawn(again.run());
+    let c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
+    assert_eq!(c.welcome.server.name, "Gespeichert");
 }

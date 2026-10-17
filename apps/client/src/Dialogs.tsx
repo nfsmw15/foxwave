@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg } from "./api";
+import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, PasswordChange, ServerSettings } from "./api";
 
 export function Modal(p: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   return (
@@ -259,6 +259,111 @@ export function BanListDialog(p: { bans: BanInfo[] | null; onUnban: (id: number)
       <div className="actions">
         <button className="primary" onClick={p.onClose}>
           Schließen
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function ServerSettingsDialog(p: {
+  current: ServerSettings | null;
+  onSubmit: (msg: ClientMsg) => void;
+  onClose: () => void;
+}) {
+  const [s, setS] = useState<ServerSettings | null>(p.current);
+  const [password, setPassword] = useState("");
+  const [removePassword, setRemovePassword] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+
+  // The settings arrive asynchronously after opening the dialog.
+  if (s === null && p.current !== null) setS(p.current);
+  if (s === null) {
+    return (
+      <Modal title="Server bearbeiten" onClose={p.onClose}>
+        <p className="hint">Lade …</p>
+      </Modal>
+    );
+  }
+  const set = <K extends keyof ServerSettings>(k: K, v: ServerSettings[K]) => setS({ ...s, [k]: v });
+  const num = (k: "max_clients" | "max_connections_per_ip" | "max_channels" | "min_security_level", min: number, max: number) => (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={s[k]}
+      onChange={(e) => set(k, Math.max(min, Math.min(max, Number(e.target.value) || min)))}
+    />
+  );
+  const submit = () => {
+    const change: PasswordChange = removePassword ? "Remove" : password ? { Set: password } : "Keep";
+    const { has_password: _, ...rest } = s;
+    p.onSubmit({ SetServerSettings: { ...rest, password: change } });
+    p.onClose();
+  };
+  return (
+    <Modal title="Server bearbeiten" onClose={p.onClose} wide>
+      <label>
+        Name
+        <input autoFocus maxLength={64} value={s.name} onChange={(e) => set("name", e.target.value)} />
+      </label>
+      <label>
+        Beschreibung (wird beim Betreten angezeigt)
+        <textarea
+          rows={4}
+          maxLength={1024}
+          value={s.description}
+          onChange={(e) => set("description", e.target.value)}
+        />
+      </label>
+      <div className="grid">
+        <label>
+          Maximale Nutzer
+          {num("max_clients", 1, 1024)}
+        </label>
+        <label>
+          {s.has_password ? "Neues Server-Passwort (leer = unverändert)" : "Server-Passwort (leer = öffentlich)"}
+          <input
+            type="password"
+            maxLength={128}
+            value={password}
+            disabled={removePassword}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+      </div>
+      {s.has_password && (
+        <label className="check">
+          <input type="checkbox" checked={removePassword} onChange={(e) => setRemovePassword(e.target.checked)} />
+          Passwort entfernen (Server wird öffentlich)
+        </label>
+      )}
+      <button className="link" onClick={() => setAdvanced(!advanced)}>
+        {advanced ? "▾" : "▸"} Erweitert
+      </button>
+      {advanced && (
+        <div className="grid">
+          <label>
+            Verbindungen pro IP
+            {num("max_connections_per_ip", 1, 64)}
+          </label>
+          <label>
+            Maximale Kanäle
+            {num("max_channels", 1, 1000)}
+          </label>
+          <label>
+            Sicherheitsstufe für Identitäten (0–26)
+            {num("min_security_level", 0, 26)}
+          </label>
+          <p className="hint">
+            Höhere Sicherheitsstufen erschweren das massenhafte Erzeugen von Identitäten, verlängern aber das erste
+            Verbinden neuer Nutzer (ab ca. 24 spürbar).
+          </p>
+        </div>
+      )}
+      <div className="actions">
+        <button onClick={p.onClose}>Abbrechen</button>
+        <button className="primary" disabled={!s.name.trim()} onClick={submit}>
+          Speichern
         </button>
       </div>
     </Modal>

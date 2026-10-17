@@ -34,14 +34,32 @@ export interface Perms {
   ban_clients: boolean;
   assign_groups: boolean;
   join_without_password: boolean;
+  edit_server: boolean;
 }
+
+/** Everything an admin can configure; the password itself is never sent back. */
+export interface ServerSettings {
+  name: string;
+  description: string;
+  max_clients: number;
+  max_connections_per_ip: number;
+  max_channels: number;
+  min_security_level: number;
+  has_password: boolean;
+}
+
+export type PasswordChange = "Keep" | "Remove" | { Set: string };
+
+export type ServerSettingsUpdate = Omit<ServerSettings, "has_password"> & { password: PasswordChange };
 
 export interface Snapshot {
   connected: boolean;
   address: string;
   fingerprint: string;
   server_name: string;
-  welcome_message: string;
+  description: string;
+  max_clients: number;
+  has_password: boolean;
   my_id: number;
   default_channel: number;
   channels: ChannelInfo[];
@@ -113,7 +131,9 @@ export type ClientMsg =
   | { UsePrivilegeKey: { key: string } }
   | { BanClient: { client: number; reason: string; duration_secs: number | null; ban_ip: boolean } }
   | "ListBans"
-  | { Unban: { ban: number } };
+  | { Unban: { ban: number } }
+  | "GetServerSettings"
+  | { SetServerSettings: ServerSettingsUpdate };
 
 export interface BanInfo {
   id: number;
@@ -155,6 +175,7 @@ export interface Handlers {
   level: (db: number) => void;
   ptt: (pressed: boolean) => void;
   banlist: (bans: BanInfo[]) => void;
+  serverSettings: (s: ServerSettings) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -166,6 +187,7 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<number>("level", (e) => h.level(e.payload)),
     listen<boolean>("ptt", (e) => h.ptt(e.payload)),
     listen<BanInfo[]>("banlist", (e) => h.banlist(e.payload)),
+    listen<ServerSettings>("server-settings", (e) => h.serverSettings(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

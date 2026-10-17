@@ -14,15 +14,13 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use ed25519_dalek::{Signature, VerifyingKey};
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use voicechat_protocol::*;
 
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
-use persist::{Persisted, Persister};
+use persist::{PasswordHash, Persisted, Persister, StoredSettings};
 use state::{Deferred, State, OUTBOX_CAPACITY};
 use tls::ServerIdentity;
 
@@ -34,12 +32,15 @@ const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 /// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
 const PASSWORD_CHECKS_IN_FLIGHT: usize = 2;
 
+/// Startup configuration. Name, description, password and limits are only
+/// the initial values for a new server; afterwards admins change them from
+/// the client and they are stored with the server data.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
     pub server_name: String,
-    pub welcome_message: String,
+    pub description: String,
     /// If set, clients must send it to join.
     pub server_password: Option<String>,
     pub limits: Limits,
@@ -48,9 +49,7 @@ pub struct Config {
 struct Shared {
     state: Mutex<State>,
     connections: Mutex<ConnectionCounter>,
-    /// SHA-256 of the server password, compared in constant time.
-    password_digest: Option<[u8; 32]>,
-    min_security_level: u8,
+    /// Bounds concurrent Argon2 verifications (server and channel passwords).
     password_checks: tokio::sync::Semaphore,
 }
 
@@ -58,7 +57,6 @@ pub struct Server {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     persister: Persister,
-    limits: Limits,
     /// SHA-256 of the server certificate, for clients to verify.
     pub fingerprint: String,
     /// Set while nobody has claimed admin rights yet.
@@ -101,33 +99,34 @@ impl Server {
         let db_path = config.data_dir.join("server.json");
         let mut db = Persisted::load_or_create(&db_path)?;
         let admin_key = db.ensure_admin_key();
+        if db.settings.is_none() {
+            db.settings = Some(StoredSettings {
+                name: config.server_name,
+                description: config.description,
+                max_clients: config.limits.max_clients,
+                max_connections_per_ip: config.limits.max_connections_per_ip,
+                max_channels: config.limits.max_channels,
+                min_security_level: config.limits.min_security_level,
+                password: config
+                    .server_password
+                    .filter(|p| !p.is_empty())
+                    .map(|p| PasswordHash::new(&p)),
+            });
+        }
         db.save(&db_path)?;
         let persister = Persister::start(db_path)?;
 
         let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
             .with_context(|| format!("binding {}", config.bind))?;
-        let password_digest = config
-            .server_password
-            .filter(|p| !p.is_empty())
-            .map(|p| Sha256::digest(p.as_bytes()).into());
-        let state = State::new(
-            db,
-            persister.clone(),
-            config.server_name,
-            config.welcome_message,
-            config.limits.clone(),
-        );
+        let state = State::new(db, persister.clone());
         Ok(Self {
             endpoint,
             shared: Arc::new(Shared {
                 state: Mutex::new(state),
                 connections: Mutex::new(ConnectionCounter::default()),
-                password_digest,
-                min_security_level: config.limits.min_security_level,
                 password_checks: tokio::sync::Semaphore::new(PASSWORD_CHECKS_IN_FLIGHT),
             }),
             persister,
-            limits: config.limits,
             fingerprint: identity.fingerprint(),
             admin_key,
         })
@@ -138,7 +137,7 @@ impl Server {
     }
 
     pub fn has_password(&self) -> bool {
-        self.shared.password_digest.is_some()
+        self.shared.state.lock().settings().password.is_some()
     }
 
     /// Handle to write pending data to disk, e.g. before shutting down.
@@ -147,7 +146,6 @@ impl Server {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
-        let max_total = self.limits.max_clients + HANDSHAKE_SLACK;
         while let Some(incoming) = self.endpoint.accept().await {
             // Make the client prove it owns its source address before it
             // occupies a slot; otherwise spoofed packets could use up the
@@ -161,11 +159,13 @@ impl Server {
                 continue;
             }
             let ip = incoming.remote_address().ip().to_canonical();
-            let acquired =
-                self.shared
-                    .connections
-                    .lock()
-                    .try_acquire(ip, max_total, self.limits.max_connections_per_ip);
+            // Limits can change at runtime through the admin settings.
+            let (max_total, max_per_ip) = {
+                let state = self.shared.state.lock();
+                let s = state.settings();
+                (s.max_clients + HANDSHAKE_SLACK, s.max_connections_per_ip)
+            };
+            let acquired = self.shared.connections.lock().try_acquire(ip, max_total, max_per_ip);
             if !acquired {
                 tracing::debug!(%ip, "connection refused: limit reached");
                 incoming.refuse();
@@ -254,13 +254,7 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
             password,
         }) = deferred
         {
-            let checked = hash.clone();
-            let ok = match shared.password_checks.acquire().await {
-                Ok(_permit) => tokio::task::spawn_blocking(move || checked.verify(&password))
-                    .await
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
+            let ok = verify_password(&shared, hash.clone(), password).await;
             shared.state.lock().finish_join(id, channel, &hash, ok);
         }
     };
@@ -271,6 +265,16 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
     conn.close(0u32.into(), b"bye");
     tracing::info!(id, "client disconnected: {result}");
     Ok(())
+}
+
+/// Argon2 verification off the async threads, with bounded concurrency.
+async fn verify_password(shared: &Shared, hash: PasswordHash, password: String) -> bool {
+    let Ok(_permit) = shared.password_checks.acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || hash.verify(&password))
+        .await
+        .unwrap_or(false)
 }
 
 struct Verified {
@@ -307,21 +311,32 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         bail!("expected Hello");
     };
 
-    if security_level(&public_key, pow_counter) < shared.min_security_level {
-        let level = shared.min_security_level;
+    let (min_level, password_hash) = {
+        let state = shared.state.lock();
+        (state.settings().min_security_level, state.settings().password.clone())
+    };
+    if security_level(&public_key, pow_counter) < min_level {
+        let level = min_level;
         let message = format!("Der Server verlangt Sicherheitsstufe {level}");
         reject(&mut send, ErrorCode::SecurityLevelTooLow(level), message).await.ok();
         return Ok(None);
     }
 
-    if let Some(expected) = &shared.password_digest {
+    if let Some(expected) = password_hash {
         if !shared.state.lock().failures.allowed(ip) {
             let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
             reject(&mut send, ErrorCode::RateLimited, message).await.ok();
             return Ok(None);
         }
-        let given: [u8; 32] = Sha256::digest(server_password.unwrap_or_default().as_bytes()).into();
-        if !bool::from(given.ct_eq(expected)) {
+        let given = server_password
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_PASSWORD_LEN + 1)
+            .collect::<String>();
+        let ok = given.chars().count() <= MAX_PASSWORD_LEN
+            && !given.is_empty()
+            && verify_password(shared, expected, given).await;
+        if !ok {
             shared.state.lock().failures.record_failure(ip);
             reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
             return Ok(None);

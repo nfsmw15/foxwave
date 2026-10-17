@@ -35,14 +35,14 @@ cargo run -p voicechat-server -- --name "Mein Server"
 - Lauscht auf UDP-Port **7744** (IPv4 und IPv6). Bewusst nicht 9987, den nutzt TeamSpeak.
 - Daten (Zertifikat, Kanäle, Admins) liegen in `./data` (`--data-dir`).
 - Beim ersten Start gibt der Server einen **Berechtigungsschlüssel** aus. Im Client unter „Schlüssel einlösen“ eingeben, um Admin zu werden.
-- Alle Optionen gibt es auch als Umgebungsvariablen (`--help`), das Server-Passwort nur sinnvoll über `VOICECHAT_SERVER_PASSWORD`.
+- Name, Beschreibung, Passwort und Limits stellt ein Admin im Client unter **„Server bearbeiten“** ein; Änderungen wirken sofort. Die Kommandozeilen-Optionen bzw. Umgebungsvariablen (`--help`) sind nur die Startwerte beim allerersten Start.
 
 ### Als Dienst (für den Dauerbetrieb)
 
 ```sh
 cargo build --release -p voicechat-server
 sudo deploy/install-server.sh target/release/voicechat-server [--import-data data]
-sudo nano /etc/voicechat/server.env   # Name, Passwort, Limits
+sudo nano /etc/voicechat/server.env   # nur Port und Startwerte
 sudo systemctl restart voicechat-server
 journalctl -u voicechat-server -f     # Log
 ```

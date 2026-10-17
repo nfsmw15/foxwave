@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions};
+use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -108,6 +108,42 @@ fn first_id() -> u32 {
     1
 }
 
+/// Server settings an admin edits from the client. Created from the startup
+/// configuration on first start; afterwards this is the source of truth.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredSettings {
+    pub name: String,
+    pub description: String,
+    pub max_clients: usize,
+    pub max_connections_per_ip: usize,
+    pub max_channels: usize,
+    pub min_security_level: u8,
+    pub password: Option<PasswordHash>,
+}
+
+impl StoredSettings {
+    pub fn info(&self) -> ServerInfo {
+        ServerInfo {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            max_clients: self.max_clients,
+            has_password: self.password.is_some(),
+        }
+    }
+
+    pub fn admin_view(&self) -> ServerSettings {
+        ServerSettings {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            max_clients: self.max_clients,
+            max_connections_per_ip: self.max_connections_per_ip,
+            max_channels: self.max_channels,
+            min_security_level: self.min_security_level,
+            has_password: self.password.is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivilegeKey {
     pub key: String,
@@ -128,6 +164,9 @@ pub struct Persisted {
     pub bans: Vec<Ban>,
     #[serde(default = "first_id")]
     pub next_ban_id: u32,
+    /// `None` only in data files from before settings were editable.
+    #[serde(default)]
+    pub settings: Option<StoredSettings>,
 }
 
 impl Persisted {
@@ -141,6 +180,7 @@ impl Persisted {
             .union(Permissions::KICK_CLIENTS)
             .union(Permissions::BAN_CLIENTS)
             .union(Permissions::JOIN_WITHOUT_PASSWORD);
+        // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL),
             (GROUP_MODERATOR, "Moderator", moderator),
@@ -180,6 +220,7 @@ impl Persisted {
             next_channel_id: 2,
             bans: Vec::new(),
             next_ban_id: 1,
+            settings: None,
         }
     }
 
