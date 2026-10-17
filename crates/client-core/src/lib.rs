@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,22 +20,31 @@ pub use voicechat_protocol as protocol;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Security level new identities are raised to right away (well below a second).
+pub const DEFAULT_SECURITY_LEVEL: u8 = 20;
+/// Refuse to grind beyond this on a server's request (would take minutes or more).
+pub const MAX_SECURITY_LEVEL: u8 = 30;
+
 /// The client's long-lived key pair. Its public key is the stable user id the
 /// server binds groups to, so keep it safe and reuse it.
 pub struct Identity {
     key: SigningKey,
+    /// Proof-of-work counter; see [`protocol::security_level`].
+    counter: AtomicU64,
 }
 
 impl Identity {
+    /// A new identity, already raised to [`DEFAULT_SECURITY_LEVEL`].
     pub fn generate() -> Self {
-        Self {
-            key: SigningKey::from_bytes(&rand::random()),
-        }
+        let id = Self::from_parts(rand::random(), 0);
+        id.improve(DEFAULT_SECURITY_LEVEL);
+        id
     }
 
-    pub fn from_secret(secret: [u8; 32]) -> Self {
+    pub fn from_parts(secret: [u8; 32], counter: u64) -> Self {
         Self {
             key: SigningKey::from_bytes(&secret),
+            counter: AtomicU64::new(counter),
         }
     }
 
@@ -42,21 +52,53 @@ impl Identity {
         self.key.to_bytes()
     }
 
-    /// Loads the identity stored at `path` (hex), creating it on first use.
+    pub fn counter(&self) -> u64 {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    pub fn security_level(&self) -> u8 {
+        security_level(&self.public_key(), self.counter())
+    }
+
+    /// Raises the security level to at least `level` (CPU-bound; ~2^level hashes).
+    pub fn improve(&self, level: u8) {
+        if self.security_level() >= level {
+            return;
+        }
+        let found = find_pow_counter(&self.public_key(), self.counter() + 1, level);
+        self.counter.store(found, Ordering::Relaxed);
+    }
+
+    /// Loads the identity stored at `path`, creating it on first use.
+    /// Format: hex secret, then the proof-of-work counter on a second line.
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let text = std::fs::read_to_string(path)?;
-            let bytes: [u8; 32] = hex::decode(text.trim())?
+            let mut lines = text.lines();
+            let secret: [u8; 32] = hex::decode(lines.next().unwrap_or_default().trim())?
                 .try_into()
                 .map_err(|_| anyhow!("identity file has wrong length"))?;
-            return Ok(Self::from_secret(bytes));
+            let counter = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+            let id = Self::from_parts(secret, counter);
+            if id.security_level() < DEFAULT_SECURITY_LEVEL {
+                id.improve(DEFAULT_SECURITY_LEVEL);
+                id.save(path)?;
+            }
+            return Ok(id);
         }
         let id = Self::generate();
+        id.save(path)?;
+        Ok(id)
+    }
+
+    /// Stores the identity readable by the current user only.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, hex::encode(id.secret()))?;
-        Ok(id)
+        let text = format!("{}\n{}\n", hex::encode(self.secret()), self.counter());
+        write_private(path, text.as_bytes())?;
+        Ok(())
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -66,6 +108,24 @@ impl Identity {
     pub fn uid(&self) -> String {
         hex::encode(self.public_key())
     }
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)
 }
 
 #[derive(Debug)]
@@ -124,11 +184,40 @@ pub enum ConnectError {
 /// If `pinned_fingerprint` is given, the server certificate must match it;
 /// otherwise any certificate is accepted and its fingerprint is returned in
 /// the session so the caller can pin it (trust on first use).
+///
+/// If the server demands a higher identity security level (up to
+/// [`MAX_SECURITY_LEVEL`]), the identity is improved and the connection
+/// retried once; persist the identity afterwards if `identity.counter()` changed.
 pub async fn connect(
     address: &str,
     nickname: &str,
     identity: &Identity,
     pinned_fingerprint: Option<&str>,
+    server_password: Option<&str>,
+) -> Result<Connected, ConnectError> {
+    match connect_once(address, nickname, identity, pinned_fingerprint, server_password).await {
+        Err(ConnectError::Rejected {
+            code: ErrorCode::SecurityLevelTooLow(level),
+            ..
+        }) if level <= MAX_SECURITY_LEVEL => {
+            let key = identity.public_key();
+            let start = identity.counter() + 1;
+            let counter = tokio::task::spawn_blocking(move || find_pow_counter(&key, start, level))
+                .await
+                .map_err(|e| anyhow!(e))?;
+            identity.counter.store(counter, Ordering::Relaxed);
+            connect_once(address, nickname, identity, pinned_fingerprint, server_password).await
+        }
+        other => other,
+    }
+}
+
+async fn connect_once(
+    address: &str,
+    nickname: &str,
+    identity: &Identity,
+    pinned_fingerprint: Option<&str>,
+    server_password: Option<&str>,
 ) -> Result<Connected, ConnectError> {
     let addr = resolve(address).await?;
     let verifier = Arc::new(PinningVerifier::new(pinned_fingerprint));
@@ -160,6 +249,8 @@ pub async fn connect(
             version: PROTOCOL_VERSION,
             nickname: nickname.to_string(),
             public_key: identity.public_key(),
+            pow_counter: identity.counter(),
+            server_password: server_password.filter(|p| !p.is_empty()).map(str::to_string),
         },
     )
     .await

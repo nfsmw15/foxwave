@@ -21,6 +21,10 @@ hex.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
+argon2.workspace = true
+subtle.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 voicechat-client-core.workspace = true
+serde_json.workspace = true

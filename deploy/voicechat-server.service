@@ -1,0 +1,57 @@
+[Unit]
+Description=VoiceChat server
+Documentation=https://github.com/nfsmw15/voicechat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/voicechat-server
+# Settings and the server password (readable by root only).
+EnvironmentFile=/etc/voicechat/server.env
+Environment=VOICECHAT_DATA_DIR=/var/lib/voicechat
+Restart=on-failure
+RestartSec=2
+
+# --- Sandbox ---------------------------------------------------------------
+# Throwaway unprivileged user; the only writable place is the state directory.
+DynamicUser=yes
+StateDirectory=voicechat
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+# --- Resource limits (a runaway or attacked server can't take the host down)
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=1024
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

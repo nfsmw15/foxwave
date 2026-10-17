@@ -116,7 +116,8 @@ export const api = {
   bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot }>("bootstrap"),
   listDevices: () => invoke<{ inputs: Device[]; outputs: Device[] }>("list_devices"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  connect: (address: string, nickname: string) => invoke<void>("connect_server", { address, nickname }),
+  connect: (address: string, nickname: string, password: string | null) =>
+    invoke<void>("connect_server", { address, nickname, password }),
   trustFingerprint: (address: string, fingerprint: string) =>
     invoke<void>("trust_fingerprint", { address, fingerprint }),
   disconnect: () => invoke<void>("disconnect"),

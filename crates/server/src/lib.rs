@@ -1,26 +1,36 @@
 //! Voice chat server: channels, groups with permissions, text chat and
 //! voice forwarding over QUIC.
 
+mod limits;
 mod persist;
 mod state;
 mod tls;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use ed25519_dalek::{Signature, VerifyingKey};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use voicechat_protocol::*;
 
+pub use limits::Limits;
+use limits::{Bucket, ConnectionCounter};
 use persist::Persisted;
-use state::State;
+use state::{State, OUTBOX_CAPACITY};
 use tls::ServerIdentity;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra connection slots for handshakes in progress beyond `max_clients`.
+const HANDSHAKE_SLACK: usize = 16;
+/// Voice packets per client: 50/s is normal for 20 ms frames.
+const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -28,15 +38,39 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub server_name: String,
     pub welcome_message: String,
+    /// If set, clients must send it to join.
+    pub server_password: Option<String>,
+    pub limits: Limits,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    connections: Mutex<ConnectionCounter>,
+    /// SHA-256 of the server password, compared in constant time.
+    password_digest: Option<[u8; 32]>,
+    min_security_level: u8,
 }
 
 pub struct Server {
     endpoint: quinn::Endpoint,
-    state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
+    limits: Limits,
     /// SHA-256 of the server certificate, for clients to verify.
     pub fingerprint: String,
     /// Set while nobody has claimed admin rights yet.
     pub admin_key: Option<String>,
+}
+
+/// Releases a connection slot when the connection task ends, however it ends.
+struct Slot {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shared.connections.lock().release(self.ip);
+    }
 }
 
 impl Server {
@@ -44,6 +78,11 @@ impl Server {
     pub fn bind(config: Config) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating {}", config.data_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         let identity = ServerIdentity::load_or_create(&config.data_dir)?;
         let db_path = config.data_dir.join("server.json");
         let mut db = Persisted::load_or_create(&db_path)?;
@@ -52,10 +91,26 @@ impl Server {
 
         let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
             .with_context(|| format!("binding {}", config.bind))?;
-        let state = State::new(db, db_path, config.server_name, config.welcome_message);
+        let password_digest = config
+            .server_password
+            .filter(|p| !p.is_empty())
+            .map(|p| Sha256::digest(p.as_bytes()).into());
+        let state = State::new(
+            db,
+            db_path,
+            config.server_name,
+            config.welcome_message,
+            config.limits.clone(),
+        );
         Ok(Self {
             endpoint,
-            state: Arc::new(Mutex::new(state)),
+            shared: Arc::new(Shared {
+                state: Mutex::new(state),
+                connections: Mutex::new(ConnectionCounter::default()),
+                password_digest,
+                min_security_level: config.limits.min_security_level,
+            }),
+            limits: config.limits,
             fingerprint: identity.fingerprint(),
             admin_key,
         })
@@ -65,46 +120,116 @@ impl Server {
         self.endpoint.local_addr()
     }
 
+    pub fn has_password(&self) -> bool {
+        self.shared.password_digest.is_some()
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
+        let max_total = self.limits.max_clients + HANDSHAKE_SLACK;
         while let Some(incoming) = self.endpoint.accept().await {
-            let state = self.state.clone();
-            tokio::spawn(async move {
-                let remote = incoming.remote_address();
-                if let Err(e) = handle_connection(incoming, state).await {
-                    tracing::debug!(%remote, "connection ended: {e:#}");
+            // Make the client prove it owns its source address before it
+            // occupies a slot; otherwise spoofed packets could use up the
+            // per-IP limit of someone else.
+            if !incoming.remote_address_validated() {
+                if incoming.may_retry() {
+                    let _ = incoming.retry();
+                } else {
+                    incoming.ignore();
                 }
+                continue;
+            }
+            let ip = incoming.remote_address().ip().to_canonical();
+            let acquired =
+                self.shared
+                    .connections
+                    .lock()
+                    .try_acquire(ip, max_total, self.limits.max_connections_per_ip);
+            if !acquired {
+                tracing::debug!(%ip, "connection refused: limit reached");
+                incoming.refuse();
+                continue;
+            }
+            let slot = Slot {
+                shared: self.shared.clone(),
+                ip,
+            };
+            let shared = self.shared.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle_connection(incoming, ip, shared).await {
+                    tracing::debug!(%ip, "connection ended: {e:#}");
+                }
+                drop(slot);
             });
         }
         Ok(())
     }
 }
 
-async fn handle_connection(incoming: quinn::Incoming, state: Arc<Mutex<State>>) -> anyhow::Result<()> {
+async fn reject(send: &mut quinn::SendStream, code: ErrorCode, message: impl Into<String>) -> anyhow::Result<()> {
+    let msg = ServerMsg::Error {
+        code,
+        message: message.into(),
+    };
+    let _ = timeout(Duration::from_secs(2), write_frame(send, &msg)).await;
+    let _ = send.finish();
+    // Let the error reach the client before the connection is dropped.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bail!("rejected: {code:?}");
+}
+
+async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
     let conn = timeout(HANDSHAKE_TIMEOUT, incoming).await??;
     let (mut send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await??;
 
-    let hello: ClientMsg = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await??;
+    let body = timeout(HANDSHAKE_TIMEOUT, read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN)).await??;
+    match hello_version(&body) {
+        Some(PROTOCOL_VERSION) => {}
+        Some(v) => {
+            return reject(
+                &mut send,
+                ErrorCode::VersionMismatch,
+                format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den Client aktualisieren."),
+            )
+            .await
+        }
+        None => bail!("expected Hello"),
+    }
     let ClientMsg::Hello {
-        version,
         nickname,
         public_key,
-    } = hello
+        pow_counter,
+        server_password,
+        ..
+    } = decode(&body)?
     else {
         bail!("expected Hello");
     };
-    if version != PROTOCOL_VERSION {
-        let msg = ServerMsg::Error {
-            code: ErrorCode::VersionMismatch,
-            message: format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {version}"),
-        };
-        write_frame(&mut send, &msg).await?;
-        let _ = send.finish();
-        bail!("protocol version mismatch: {version}");
+
+    if security_level(&public_key, pow_counter) < shared.min_security_level {
+        let level = shared.min_security_level;
+        return reject(
+            &mut send,
+            ErrorCode::SecurityLevelTooLow(level),
+            format!("Der Server verlangt Sicherheitsstufe {level}"),
+        )
+        .await;
+    }
+
+    if let Some(expected) = &shared.password_digest {
+        if !shared.state.lock().failures.allowed(ip) {
+            return reject(&mut send, ErrorCode::RateLimited, "Zu viele Fehlversuche, bitte später erneut versuchen").await;
+        }
+        let given: [u8; 32] = Sha256::digest(server_password.unwrap_or_default().as_bytes()).into();
+        if !bool::from(given.ct_eq(expected)) {
+            shared.state.lock().failures.record_failure(ip);
+            return reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await;
+        }
     }
 
     let nonce: [u8; 32] = rand::random();
     write_frame(&mut send, &ServerMsg::Challenge { nonce }).await?;
-    let ClientMsg::Auth { signature } = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await?? else {
+    let body = timeout(HANDSHAKE_TIMEOUT, read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN)).await??;
+    let ClientMsg::Auth { signature } = decode(&body)? else {
         bail!("expected Auth");
     };
     let verified = VerifyingKey::from_bytes(&public_key).ok().is_some_and(|key| {
@@ -112,27 +237,17 @@ async fn handle_connection(incoming: quinn::Incoming, state: Arc<Mutex<State>>) 
             .is_ok_and(|sig| key.verify_strict(&auth_message(&nonce), &sig).is_ok())
     });
     if !verified {
-        let msg = ServerMsg::Error {
-            code: ErrorCode::AuthFailed,
-            message: "Identität konnte nicht bestätigt werden".into(),
-        };
-        write_frame(&mut send, &msg).await?;
-        let _ = send.finish();
-        bail!("authentication failed");
+        return reject(&mut send, ErrorCode::AuthFailed, "Identität konnte nicht bestätigt werden").await;
     }
 
     let uid = hex::encode(public_key);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let registered = state.lock().unwrap().register(uid, &nickname, conn.clone(), tx);
+    let (tx, mut rx) = mpsc::channel(OUTBOX_CAPACITY);
+    let registered = shared.state.lock().register(uid, &nickname, ip, conn.clone(), tx);
     let (id, welcome) = match registered {
         Ok(r) => r,
-        Err((code, message)) => {
-            write_frame(&mut send, &ServerMsg::Error { code, message }).await?;
-            let _ = send.finish();
-            bail!("registration rejected");
-        }
+        Err((code, message)) => return reject(&mut send, code, message).await,
     };
-    tracing::info!(id, nickname = %welcome.clients.iter().find(|c| c.id == id).map_or("", |c| &c.nickname), remote = %conn.remote_address(), "client connected");
+    tracing::info!(id, %ip, "client connected");
     write_frame(&mut send, &ServerMsg::Welcome(welcome)).await?;
 
     let writer = tokio::spawn(async move {
@@ -147,30 +262,40 @@ async fn handle_connection(incoming: quinn::Incoming, state: Arc<Mutex<State>>) 
             }
         }
     });
-    let voice = tokio::spawn(forward_voice(conn.clone(), id, state.clone()));
+    let voice = tokio::spawn(forward_voice(conn.clone(), id, shared.clone()));
 
     let result = loop {
-        match read_frame::<_, ClientMsg>(&mut recv).await {
-            Ok(msg) => state.lock().unwrap().handle(id, msg),
+        let msg = match read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await {
+            Ok(body) => decode::<ClientMsg>(&body),
+            Err(e) => break e,
+        };
+        match msg {
+            Ok(msg) => shared.state.lock().handle(id, msg),
+            // Malformed input is a broken or hostile client; drop it.
             Err(e) => break e,
         }
     };
 
     voice.abort();
     writer.abort();
-    state.lock().unwrap().unregister(id, LeaveReason::Disconnected);
+    shared.state.lock().unregister(id, LeaveReason::Disconnected);
+    conn.close(0u32.into(), b"bye");
     tracing::info!(id, "client disconnected: {result}");
     Ok(())
 }
 
 /// Relays a client's voice datagrams to everyone listening in the same channel.
-/// The server never decodes audio; it only checks permissions and routes.
-async fn forward_voice(conn: quinn::Connection, id: ClientId, state: Arc<Mutex<State>>) {
+/// The server never decodes audio; it only checks permissions, limits and routes.
+async fn forward_voice(conn: quinn::Connection, id: ClientId, shared: Arc<Shared>) {
+    let mut bucket = Bucket::new(VOICE_RATE.0, VOICE_RATE.1);
     while let Ok(data) = conn.read_datagram().await {
         let Some((seq, flags, opus)) = decode_client_voice(&data) else {
             continue;
         };
-        let Some(targets) = state.lock().unwrap().voice_targets(id) else {
+        if opus.len() > MAX_OPUS_LEN || !bucket.take() {
+            continue;
+        }
+        let Some(targets) = shared.state.lock().voice_targets(id) else {
             continue;
         };
         let packet = encode_server_voice(id, seq, flags, &opus);

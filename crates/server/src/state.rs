@@ -1,29 +1,49 @@
 //! In-memory server state and the handling of control messages.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
+use crate::limits::{Bucket, FailureLimiter, Limits};
 use crate::persist::{PasswordHash, Persisted, StoredChannel, StoredUser};
+
+/// Messages queued for one client. A client that stops reading fills this
+/// and is disconnected instead of growing server memory.
+pub const OUTBOX_CAPACITY: usize = 512;
+/// Control messages a client may send: sustained rate and burst.
+const CONTROL_RATE: (f64, f64) = (10.0, 30.0);
+const TEXT_RATE: (f64, f64) = (2.0, 6.0);
+const CHANNEL_OPS_RATE: (f64, f64) = (0.5, 5.0);
+/// Messages dropped for rate limiting before the client is disconnected.
+const MAX_DROPPED: u32 = 200;
 
 pub struct Session {
     pub info: ClientInfo,
     pub conn: quinn::Connection,
-    pub tx: mpsc::UnboundedSender<ServerMsg>,
+    tx: mpsc::Sender<ServerMsg>,
+    ip: IpAddr,
     /// Voice goes back to the sender only (microphone test).
-    pub echo_test: bool,
+    echo_test: bool,
+    control: Bucket,
+    text: Bucket,
+    channel_ops: Bucket,
+    dropped: u32,
+    last_rate_notice: Option<Instant>,
 }
 
 pub struct State {
     pub db: Persisted,
     db_path: PathBuf,
-    pub sessions: HashMap<ClientId, Session>,
+    sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
     server_name: String,
     welcome_message: String,
+    pub limits: Limits,
+    pub failures: FailureLimiter,
 }
 
 type Reply = Result<(), (ErrorCode, String)>;
@@ -40,8 +60,20 @@ fn clean_name(name: &str, max: usize) -> Option<String> {
     Some(name.to_string())
 }
 
+fn valid_password(p: &Option<String>) -> bool {
+    p.as_ref().is_none_or(|p| p.chars().count() <= MAX_PASSWORD_LEN)
+}
+
+/// Drops a client that can't keep up; its connection task then unregisters it.
+fn deliver(s: &Session, msg: ServerMsg) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = s.tx.try_send(msg) {
+        tracing::warn!(id = s.info.id, "client too slow, disconnecting");
+        s.conn.close(2u32.into(), b"too slow");
+    }
+}
+
 impl State {
-    pub fn new(db: Persisted, db_path: PathBuf, server_name: String, welcome_message: String) -> Self {
+    pub fn new(db: Persisted, db_path: PathBuf, server_name: String, welcome_message: String, limits: Limits) -> Self {
         Self {
             db,
             db_path,
@@ -49,6 +81,8 @@ impl State {
             next_id: 1,
             server_name,
             welcome_message,
+            limits,
+            failures: FailureLimiter::new(),
         }
     }
 
@@ -60,13 +94,13 @@ impl State {
 
     fn broadcast(&self, msg: &ServerMsg) {
         for s in self.sessions.values() {
-            let _ = s.tx.send(msg.clone());
+            deliver(s, msg.clone());
         }
     }
 
     fn send_to(&self, id: ClientId, msg: ServerMsg) {
         if let Some(s) = self.sessions.get(&id) {
-            let _ = s.tx.send(msg);
+            deliver(s, msg);
         }
     }
 
@@ -94,6 +128,30 @@ impl State {
         }
     }
 
+    /// Takes a token from one of the session's buckets.
+    fn rate(&mut self, id: ClientId, pick: fn(&mut Session) -> &mut Bucket) -> Reply {
+        let s = self.sessions.get_mut(&id).expect("dispatch checks the session exists");
+        if pick(s).take() {
+            Ok(())
+        } else {
+            deny(ErrorCode::RateLimited, "Zu viele Anfragen, bitte kurz warten")
+        }
+    }
+
+    fn ip_of(&self, id: ClientId) -> IpAddr {
+        self.sessions[&id].ip
+    }
+
+    /// Guards password and privilege-key checks against guessing.
+    fn require_attempt_allowed(&mut self, id: ClientId) -> Reply {
+        let ip = self.ip_of(id);
+        if self.failures.allowed(ip) {
+            Ok(())
+        } else {
+            deny(ErrorCode::RateLimited, "Zu viele Fehlversuche, bitte später erneut versuchen")
+        }
+    }
+
     fn unique_nickname(&self, wanted: &str) -> String {
         let taken = |n: &str| self.sessions.values().any(|s| s.info.nickname == n);
         if !taken(wanted) {
@@ -109,21 +167,30 @@ impl State {
         &mut self,
         uid: String,
         nickname: &str,
+        ip: IpAddr,
         conn: quinn::Connection,
-        tx: mpsc::UnboundedSender<ServerMsg>,
+        tx: mpsc::Sender<ServerMsg>,
     ) -> Result<(ClientId, Welcome), (ErrorCode, String)> {
+        if self.sessions.len() >= self.limits.max_clients {
+            return Err((ErrorCode::ServerFull, "Der Server ist voll".into()));
+        }
         let Some(nickname) = clean_name(nickname, MAX_NICKNAME_LEN) else {
             return Err((ErrorCode::InvalidRequest, "Ungültiger Nickname".into()));
         };
         let nickname = self.unique_nickname(&nickname);
-        let default_group = self.db.default_group;
-        let user = self.db.users.entry(uid.clone()).or_insert(StoredUser {
-            group: default_group,
-            last_nickname: nickname.clone(),
-        });
-        user.last_nickname = nickname.clone();
-        let group = user.group;
-        self.save();
+        let group = match self.db.users.get_mut(&uid) {
+            Some(user) => {
+                if user.last_nickname != nickname {
+                    user.last_nickname = nickname.clone();
+                    let group = user.group;
+                    self.save();
+                    group
+                } else {
+                    user.group
+                }
+            }
+            None => self.db.default_group,
+        };
 
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -143,7 +210,13 @@ impl State {
                 info,
                 conn,
                 tx,
+                ip,
                 echo_test: false,
+                control: Bucket::new(CONTROL_RATE.0, CONTROL_RATE.1),
+                text: Bucket::new(TEXT_RATE.0, TEXT_RATE.1),
+                channel_ops: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
+                dropped: 0,
+                last_rate_notice: None,
             },
         );
 
@@ -167,6 +240,33 @@ impl State {
     }
 
     pub fn handle(&mut self, id: ClientId, msg: ClientMsg) {
+        // A kicked client's connection may still deliver queued messages.
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if !session.control.take() {
+            session.dropped += 1;
+            if session.dropped > MAX_DROPPED {
+                tracing::warn!(id, "client flooding, disconnecting");
+                session.conn.close(3u32.into(), b"flooding");
+                return;
+            }
+            // Tell the client, but at most once per second.
+            let notify = session
+                .last_rate_notice
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if notify {
+                session.last_rate_notice = Some(Instant::now());
+                self.send_to(
+                    id,
+                    ServerMsg::Error {
+                        code: ErrorCode::RateLimited,
+                        message: "Zu viele Anfragen, bitte kurz warten".into(),
+                    },
+                );
+            }
+            return;
+        }
         if let Err((code, message)) = self.dispatch(id, msg) {
             self.send_to(id, ServerMsg::Error { code, message });
         }
@@ -233,11 +333,17 @@ impl State {
         let Some(ch) = self.db.channels.get(&channel) else {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
         };
-        if let Some(hash) = &ch.password {
-            let bypass = self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD);
-            let ok = password.as_deref().is_some_and(|p| hash.verify(p));
-            if !bypass && !ok {
-                return deny(ErrorCode::WrongPassword, "Falsches Kanal-Passwort");
+        if let Some(hash) = ch.password.clone() {
+            if !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD) {
+                self.require_attempt_allowed(id)?;
+                let ok = password
+                    .as_deref()
+                    .is_some_and(|p| p.chars().count() <= MAX_PASSWORD_LEN && hash.verify(p));
+                if !ok {
+                    let ip = self.ip_of(id);
+                    self.failures.record_failure(ip);
+                    return deny(ErrorCode::WrongPassword, "Falsches Kanal-Passwort");
+                }
             }
         }
         self.move_client(id, channel)
@@ -256,6 +362,7 @@ impl State {
 
     fn send_text(&mut self, id: ClientId, target: TextTarget, text: String) -> Reply {
         self.require(id, Permissions::SEND_TEXT)?;
+        self.rate(id, |s| &mut s.text)?;
         let text = text.trim().to_string();
         if text.is_empty() || text.chars().count() > MAX_TEXT_LEN {
             return deny(ErrorCode::InvalidRequest, "Nachricht leer oder zu lang");
@@ -299,6 +406,20 @@ impl State {
             .any(|c| c.parent == parent && Some(c.id) != except && c.name.eq_ignore_ascii_case(name))
     }
 
+    /// Depth of a channel: 1 for top level. Bounded by the channel count, so
+    /// a corrupted parent cycle in the data file cannot loop forever.
+    fn depth(&self, mut channel: Option<ChannelId>) -> usize {
+        let mut depth = 0;
+        while let Some(id) = channel {
+            depth += 1;
+            if depth > self.db.channels.len() {
+                break;
+            }
+            channel = self.db.channels.get(&id).and_then(|c| c.parent);
+        }
+        depth
+    }
+
     fn create_channel(
         &mut self,
         id: ClientId,
@@ -308,16 +429,26 @@ impl State {
         password: Option<String>,
     ) -> Reply {
         self.require(id, Permissions::CREATE_CHANNEL)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
         if let Some(p) = parent {
             if !self.db.channels.contains_key(&p) {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
             }
         }
+        if self.db.channels.len() >= self.limits.max_channels {
+            return deny(ErrorCode::LimitReached, "Maximale Anzahl an Kanälen erreicht");
+        }
+        if self.depth(parent) + 1 > self.limits.max_channel_depth {
+            return deny(ErrorCode::LimitReached, "Kanäle dürfen nicht so tief verschachtelt werden");
+        }
         let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_LEN) else {
             return deny(ErrorCode::InvalidRequest, "Ungültiger Kanalname");
         };
-        if topic.chars().count() > MAX_TOPIC_LEN {
-            return deny(ErrorCode::InvalidRequest, "Thema zu lang");
+        if topic.chars().count() > MAX_TOPIC_LEN || topic.chars().any(|c| c.is_control() && c != '\n') {
+            return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
+        }
+        if !valid_password(&password) {
+            return deny(ErrorCode::InvalidRequest, "Passwort zu lang");
         }
         if self.sibling_name_taken(parent, &name, None) {
             return deny(ErrorCode::NameInUse, "Kanalname existiert bereits");
@@ -355,6 +486,7 @@ impl State {
         password: Option<Option<String>>,
     ) -> Reply {
         self.require(id, Permissions::EDIT_CHANNEL)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
         let Some(parent) = self.db.channels.get(&channel).map(|c| c.parent) else {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
         };
@@ -370,8 +502,14 @@ impl State {
             }
             None => None,
         };
-        if topic.as_ref().is_some_and(|t| t.chars().count() > MAX_TOPIC_LEN) {
-            return deny(ErrorCode::InvalidRequest, "Thema zu lang");
+        if topic
+            .as_ref()
+            .is_some_and(|t| t.chars().count() > MAX_TOPIC_LEN || t.chars().any(|c| c.is_control() && c != '\n'))
+        {
+            return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
+        }
+        if password.as_ref().is_some_and(|p| !valid_password(p)) {
+            return deny(ErrorCode::InvalidRequest, "Passwort zu lang");
         }
         let ch = self.db.channels.get_mut(&channel).expect("checked above");
         if let Some(n) = name {
@@ -391,6 +529,7 @@ impl State {
 
     fn delete_channel(&mut self, id: ClientId, channel: ChannelId) -> Reply {
         self.require(id, Permissions::DELETE_CHANNEL)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
         if !self.db.channels.contains_key(&channel) {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
         }
@@ -417,7 +556,8 @@ impl State {
         let Some(session) = self.sessions.get(&client) else {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
         };
-        let _ = session.tx.send(ServerMsg::Kicked { reason });
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(MAX_TOPIC_LEN).collect();
+        deliver(session, ServerMsg::Kicked { reason });
         // Give the writer a moment to deliver the Kicked message before closing.
         let conn = session.conn.clone();
         tokio::spawn(async move {
@@ -444,11 +584,19 @@ impl State {
     }
 
     fn assign_group(&mut self, client: ClientId, group: GroupId) -> Reply {
-        let Some(uid) = self.sessions.get(&client).map(|s| s.info.uid.clone()) else {
+        let Some(info) = self.sessions.get(&client).map(|s| s.info.clone()) else {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
         };
-        if let Some(user) = self.db.users.get_mut(&uid) {
-            user.group = group;
+        if group == self.db.default_group {
+            self.db.users.remove(&info.uid);
+        } else {
+            self.db.users.insert(
+                info.uid,
+                StoredUser {
+                    group,
+                    last_nickname: info.nickname,
+                },
+            );
         }
         self.save();
         self.update_client(client, |c| c.group = group);
@@ -456,7 +604,16 @@ impl State {
     }
 
     fn use_privilege_key(&mut self, id: ClientId, key: &str) -> Reply {
-        let Some(pos) = self.db.privilege_keys.iter().position(|k| k.key == key.trim()) else {
+        self.require_attempt_allowed(id)?;
+        let given = key.trim().as_bytes();
+        let Some(pos) = self
+            .db
+            .privilege_keys
+            .iter()
+            .position(|k| bool::from(subtle::ConstantTimeEq::ct_eq(k.key.as_bytes(), given)))
+        else {
+            let ip = self.ip_of(id);
+            self.failures.record_failure(ip);
             return deny(ErrorCode::NotFound, "Ungültiger Berechtigungsschlüssel");
         };
         let group = self.db.privilege_keys.remove(pos).group;

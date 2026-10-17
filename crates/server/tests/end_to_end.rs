@@ -7,13 +7,16 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 use voicechat_client_core::protocol::*;
 use voicechat_client_core::{connect, ConnectError, Connected, Event, Identity};
-use voicechat_server::{Config, Server};
+use voicechat_server::{Config, Limits, Server};
+
+/// Low proof-of-work level so tests don't spend time hashing.
+const TEST_LEVEL: u8 = 8;
 
 struct TestServer {
     addr: String,
     fingerprint: String,
     admin_key: String,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 struct TempDir(PathBuf);
@@ -24,13 +27,28 @@ impl Drop for TempDir {
     }
 }
 
+fn test_limits() -> Limits {
+    Limits {
+        min_security_level: TEST_LEVEL,
+        // All test clients come from 127.0.0.1.
+        max_connections_per_ip: 32,
+        ..Limits::default()
+    }
+}
+
 async fn start_server() -> TestServer {
+    start_server_with(test_limits(), None).await
+}
+
+async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer {
     let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
     let server = Server::bind(Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.clone(),
         server_name: "Test".into(),
         welcome_message: "Hallo".into(),
+        server_password: password.map(str::to_string),
+        limits,
     })
     .unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -41,7 +59,7 @@ async fn start_server() -> TestServer {
         addr,
         fingerprint,
         admin_key,
-        _dir: TempDir(dir),
+        dir: TempDir(dir),
     }
 }
 
@@ -56,10 +74,38 @@ fn rand_u64() -> u64 {
     h.finish()
 }
 
+fn test_identity() -> Identity {
+    let id = Identity::from_parts(rand_secret(), 0);
+    id.improve(TEST_LEVEL);
+    id
+}
+
+fn rand_secret() -> [u8; 32] {
+    let mut s = [0u8; 32];
+    for chunk in s.chunks_mut(8) {
+        chunk.copy_from_slice(&rand_u64().to_le_bytes());
+    }
+    s
+}
+
 async fn join(server: &TestServer, nick: &str) -> Connected {
-    connect(&server.addr, nick, &Identity::generate(), Some(&server.fingerprint))
+    connect(&server.addr, nick, &test_identity(), Some(&server.fingerprint), None)
         .await
         .unwrap()
+}
+
+async fn next_disconnect(events: &mut UnboundedReceiver<Event>) -> String {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(Event::Disconnected(r)) => return r,
+                None => return "stream ended".to_string(),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected a disconnect")
 }
 
 /// Waits for the next control message matching `pred`, skipping others.
@@ -92,7 +138,7 @@ async fn welcome_lists_lobby_and_self() {
 #[tokio::test]
 async fn wrong_fingerprint_is_rejected() {
     let server = start_server().await;
-    let err = connect(&server.addr, "eve", &Identity::generate(), Some(&"00".repeat(32)))
+    let err = connect(&server.addr, "eve", &test_identity(), Some(&"00".repeat(32)), None)
         .await
         .err()
         .expect("must fail");
@@ -295,8 +341,8 @@ async fn voice_is_forwarded_within_channel_and_respects_deafen() {
 #[tokio::test]
 async fn identity_keeps_group_across_reconnects() {
     let server = start_server().await;
-    let id = Identity::generate();
-    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint)).await.unwrap();
+    let id = test_identity();
+    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
     c.session
         .send(ClientMsg::UsePrivilegeKey {
             key: server.admin_key.clone(),
@@ -305,7 +351,7 @@ async fn identity_keeps_group_across_reconnects() {
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ClientUpdated(_))).await;
     c.session.close();
 
-    let again = connect(&server.addr, "boss", &id, Some(&server.fingerprint)).await.unwrap();
+    let again = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
     let me = again.welcome.clients.iter().find(|x| x.id == again.welcome.your_id).unwrap();
     assert_eq!(me.group, 1);
 }
@@ -343,4 +389,178 @@ async fn echo_test_returns_voice_only_to_sender() {
     })
     .await;
     assert!(leaked.is_err(), "neighbour heard the echo test");
+}
+
+// ---- abuse protection ----
+
+#[tokio::test]
+async fn server_password_is_required() {
+    let server = start_server_with(test_limits(), Some("geheim")).await;
+    for wrong in [None, Some("falsch")] {
+        let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), wrong)
+            .await
+            .err()
+            .expect("must be rejected");
+        assert!(
+            matches!(err, ConnectError::Rejected { code: ErrorCode::WrongServerPassword, .. }),
+            "{err}"
+        );
+    }
+    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn server_password_guessing_locks_out_ip() {
+    let server = start_server_with(test_limits(), Some("geheim")).await;
+    for _ in 0..5 {
+        let _ = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("rate")).await;
+    }
+    // Even the right password is refused while locked out.
+    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+        .await
+        .err()
+        .expect("locked out");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::RateLimited, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn weak_identity_is_raised_to_server_level() {
+    let limits = Limits {
+        min_security_level: 12,
+        ..test_limits()
+    };
+    let server = start_server_with(limits, None).await;
+    let id = Identity::from_parts(rand_secret(), 0);
+    id.improve(4);
+    assert!(id.security_level() < 12);
+    connect(&server.addr, "x", &id, Some(&server.fingerprint), None).await.unwrap();
+    assert!(id.security_level() >= 12);
+}
+
+#[tokio::test]
+async fn connections_per_ip_are_limited() {
+    let limits = Limits {
+        max_connections_per_ip: 2,
+        ..test_limits()
+    };
+    let server = start_server_with(limits, None).await;
+    let _a = join(&server, "a").await;
+    let _b = join(&server, "b").await;
+    let third = connect(&server.addr, "c", &test_identity(), Some(&server.fingerprint), None).await;
+    assert!(third.is_err(), "third connection from the same IP must be refused");
+}
+
+#[tokio::test]
+async fn server_full_is_reported() {
+    let limits = Limits {
+        max_clients: 1,
+        ..test_limits()
+    };
+    let server = start_server_with(limits, None).await;
+    let _a = join(&server, "a").await;
+    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("full");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::ServerFull, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn chat_spam_is_rate_limited() {
+    let server = start_server().await;
+    let mut c = join(&server, "spammer").await;
+    for i in 0..15 {
+        c.session
+            .send(ClientMsg::SendText {
+                target: TextTarget::Server,
+                text: format!("spam {i}"),
+            })
+            .unwrap();
+    }
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::RateLimited, .. })).await;
+}
+
+#[tokio::test]
+async fn flooding_client_is_disconnected() {
+    let server = start_server().await;
+    let mut c = join(&server, "flood").await;
+    for nonce in 0..400 {
+        c.session.send(ClientMsg::Ping { nonce }).unwrap();
+    }
+    let reason = next_disconnect(&mut c.events).await;
+    assert!(reason.contains("flooding"), "{reason}");
+}
+
+#[tokio::test]
+async fn privilege_key_guessing_locks_out() {
+    let server = start_server().await;
+    let mut c = join(&server, "guesser").await;
+    for i in 0..5 {
+        c.session
+            .send(ClientMsg::UsePrivilegeKey {
+                key: format!("wrong{i}"),
+            })
+            .unwrap();
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+    }
+    c.session
+        .send(ClientMsg::UsePrivilegeKey {
+            key: server.admin_key.clone(),
+        })
+        .unwrap();
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::RateLimited, .. })).await;
+}
+
+#[tokio::test]
+async fn channel_count_is_capped() {
+    let limits = Limits {
+        max_channels: 2,
+        ..test_limits()
+    };
+    let server = start_server_with(limits, None).await;
+    let mut admin = join(&server, "admin").await;
+    admin
+        .session
+        .send(ClientMsg::UsePrivilegeKey {
+            key: server.admin_key.clone(),
+        })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(_))).await;
+    let create = |name: &str| ClientMsg::CreateChannel {
+        parent: None,
+        name: name.into(),
+        topic: String::new(),
+        password: None,
+    };
+    admin.session.send(create("eins")).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
+    admin.session.send(create("zwei")).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::LimitReached, .. })).await;
+}
+
+#[tokio::test]
+async fn throwaway_identities_are_not_persisted() {
+    let server = start_server().await;
+    for i in 0..3 {
+        let c = join(&server, &format!("gast{i}")).await;
+        c.session.close();
+    }
+    let data = std::fs::read_to_string(server.dir.0.join("server.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(json["users"].as_object().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn data_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = start_server().await;
+    for f in ["server.json", "key.der"] {
+        let mode = std::fs::metadata(server.dir.0.join(f)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{f}");
+    }
+    let mode = std::fs::metadata(&server.dir.0).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
 }

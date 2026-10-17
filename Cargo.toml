@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/protocol", "crates/server", "crates/client-core", "crates/audio", "apps/client/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -26,7 +26,10 @@ sha2 = "0.10"
 hex = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+argon2 = "0.6"
+subtle = "2"
+parking_lot = "0.12"
 
 # Smaller debug builds; dependencies optimized so audio DSP runs in real time.
 [profile.dev]

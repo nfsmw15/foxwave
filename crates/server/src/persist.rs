@@ -4,33 +4,36 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::Context;
+use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use voicechat_protocol::{ChannelId, ChannelInfo, GroupId, GroupInfo, Permissions};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
 pub const GROUP_NORMAL: GroupId = 3;
 
+/// Argon2id hash in PHC string format.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PasswordHash {
-    salt: String,
-    hash: String,
+#[serde(transparent)]
+pub struct PasswordHash(String);
+
+/// Light Argon2id parameters (4 MiB, 3 passes, a few ms): verification runs
+/// while the server state is locked, and attempts are rate limited per IP.
+fn hasher() -> Argon2<'static> {
+    let params = Params::new(4 * 1024, 3, 1, None).expect("valid argon2 params");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
 impl PasswordHash {
     pub fn new(password: &str) -> Self {
-        let salt = hex::encode(rand::random::<[u8; 16]>());
-        let hash = Self::digest(&salt, password);
-        Self { salt, hash }
+        let hash = hasher()
+            .hash_password(password.as_bytes())
+            .expect("argon2 hashing with valid params cannot fail");
+        Self(hash.to_string())
     }
 
     pub fn verify(&self, password: &str) -> bool {
-        Self::digest(&self.salt, password) == self.hash
-    }
-
-    fn digest(salt: &str, password: &str) -> String {
-        hex::encode(Sha256::digest(format!("{salt}:{password}")))
+        hasher().verify_password(password.as_bytes(), self.0.as_str()).is_ok()
     }
 }
 
@@ -57,6 +60,8 @@ impl StoredChannel {
     }
 }
 
+/// Only users whose group differs from the default are stored, so connecting
+/// with throwaway identities cannot grow this file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredUser {
     pub group: GroupId,
@@ -135,18 +140,23 @@ impl Persisted {
         if path.exists() {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            return serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", path.display()));
+            let mut db: Self =
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            // Only users with a non-default group are worth remembering.
+            let default_group = db.default_group;
+            db.users.retain(|_, u| u.group != default_group);
+            return Ok(db);
         }
         let fresh = Self::fresh();
         fresh.save(path)?;
         Ok(fresh)
     }
 
-    /// Writes atomically via a temp file so a crash never leaves a half-written file.
+    /// Writes atomically via a temp file so a crash never leaves a half-written
+    /// file. Readable by the server's user only: it holds hashes and admin keys.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        crate::tls::write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }

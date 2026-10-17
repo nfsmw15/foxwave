@@ -10,6 +10,7 @@ export function ConnectDialog(p: {
 }) {
   const [address, setAddress] = useState(p.settings.last_address || "localhost");
   const [nickname, setNickname] = useState(p.settings.nickname);
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
@@ -19,7 +20,7 @@ export function ConnectDialog(p: {
     setError(null);
     setMismatch(null);
     try {
-      await api.connect(address, nickname);
+      await api.connect(address, nickname, password || null);
       p.onConnected();
     } catch (e) {
       const text = errorText(e);
@@ -77,7 +78,7 @@ export function ConnectDialog(p: {
         <input
           autoFocus
           value={address}
-          placeholder="host oder host:9987"
+          placeholder="host oder host:7744"
           onChange={(e) => setAddress(e.target.value)}
         />
       </label>
@@ -87,6 +88,16 @@ export function ConnectDialog(p: {
           value={nickname}
           maxLength={32}
           onChange={(e) => setNickname(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && valid && !busy && connect()}
+        />
+      </label>
+      <label>
+        Server-Passwort (falls nötig)
+        <input
+          type="password"
+          value={password}
+          maxLength={128}
+          onChange={(e) => setPassword(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && valid && !busy && connect()}
         />
       </label>

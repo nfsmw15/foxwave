@@ -292,13 +292,25 @@ impl App {
         self.speaking.lock().unwrap().clear();
     }
 
-    async fn connect(self: &Arc<Self>, address: String, nickname: String) -> Result<(), String> {
+    async fn connect(
+        self: &Arc<Self>,
+        address: String,
+        nickname: String,
+        password: Option<String>,
+    ) -> Result<(), String> {
         self.disconnect();
         let address = address.trim().to_string();
         let key = server_key(&address);
         let pinned = self.known_servers.lock().unwrap().get(&key).cloned();
-        let connected = connect(&address, &nickname, &self.identity, pinned.as_deref())
-            .await
+        let counter_before = self.identity.counter();
+        let result = connect(&address, &nickname, &self.identity, pinned.as_deref(), password.as_deref()).await;
+        // The server may have made us raise our identity's security level.
+        if self.identity.counter() != counter_before {
+            if let Err(e) = self.identity.save(&self.dir.join("identity.key")) {
+                tracing::warn!("saving identity: {e:#}");
+            }
+        }
+        let connected = result
             .map_err(|e| match e {
                 ConnectError::FingerprintMismatch { actual, .. } => format!("FINGERPRINT_MISMATCH:{actual}"),
                 other => format!("{other:#}"),
@@ -596,9 +608,14 @@ fn save_settings(app: AppState, settings: Settings) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn connect_server(app: AppState<'_>, address: String, nickname: String) -> Result<(), String> {
+async fn connect_server(
+    app: AppState<'_>,
+    address: String,
+    nickname: String,
+    password: Option<String>,
+) -> Result<(), String> {
     let app = app.inner().clone();
-    app.connect(address, nickname).await
+    app.connect(address, nickname, password).await
 }
 
 #[tauri::command]

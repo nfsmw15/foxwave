@@ -26,15 +26,42 @@ Dazu Rust (rustup) und Node.js ≥ 20.
 
 ## Server
 
+Zum Ausprobieren:
+
 ```sh
-cargo run -p voicechat-server -- --bind 0.0.0.0:9987 --name "Mein Server"
+cargo run -p voicechat-server -- --name "Mein Server"
 ```
 
-- Daten (Zertifikat, Kanäle, Nutzer) liegen in `./data` (änderbar mit `--data-dir`).
+- Lauscht auf UDP-Port **7744** (IPv4 und IPv6). Bewusst nicht 9987, den nutzt TeamSpeak.
+- Daten (Zertifikat, Kanäle, Admins) liegen in `./data` (`--data-dir`).
 - Beim ersten Start gibt der Server einen **Berechtigungsschlüssel** aus. Im Client unter „Schlüssel einlösen“ eingeben, um Admin zu werden.
-- Port 9987/UDP muss erreichbar sein.
+- Alle Optionen gibt es auch als Umgebungsvariablen (`--help`), das Server-Passwort nur sinnvoll über `VOICECHAT_SERVER_PASSWORD`.
+
+### Als Dienst (für den Dauerbetrieb)
+
+```sh
+cargo build --release -p voicechat-server
+sudo deploy/install-server.sh target/release/voicechat-server [--import-data data]
+sudo nano /etc/voicechat/server.env   # Name, Passwort, Limits
+sudo systemctl restart voicechat-server
+journalctl -u voicechat-server -f     # Log
+```
+
+Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer systemd-Sandbox: Schreibzugriff nur auf `/var/lib/voicechat`, kein Zugriff auf `/home`, nur IPv4/IPv6-Sockets, Speicher- und Prozesslimits.
 
 Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer einwirken, die keine Rechte haben, die man selbst nicht hat.
+
+### Schutzmaßnahmen
+
+| Bereich | Maßnahme |
+| --- | --- |
+| Transport | QUIC mit TLS 1.3; Adressprüfung (Retry), bevor eine Verbindung zählt |
+| Identität | ed25519-Signatur; Sicherheitsstufe (Proof of Work, Standard 18) gegen massenhaft erzeugte Identitäten |
+| Zugang | optionales Server-Passwort (Vergleich in konstanter Zeit), max. Clients, max. Verbindungen pro IP |
+| Missbrauch | Ratenbegrenzung für Steuernachrichten, Chat, Kanal-Aktionen und Sprachpakete; Dauer-Flooder werden getrennt |
+| Raten | Fehlversuche bei Server-/Kanal-Passwort und Berechtigungsschlüssel: 5, dann 1 alle 20 s pro IP |
+| Speicher | begrenzte Nachrichtengröße und Warteschlangen; wer nicht mitliest, wird getrennt; Kanäle begrenzt |
+| Daten | Kanal-Passwörter als Argon2id; Datenordner 700, Dateien 600; nur Nutzer mit Sonderrechten werden gespeichert |
 
 ## Client
 

@@ -53,13 +53,20 @@ impl ServerIdentity {
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
         transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
+        // A client needs exactly one control stream; deny anything else and
+        // keep per-connection buffers small so connections stay cheap.
+        transport.max_concurrent_bidi_streams(1u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
+        transport.stream_receive_window((64 * 1024u32).into());
+        transport.receive_window((128 * 1024u32).into());
+        transport.datagram_receive_buffer_size(Some(64 * 1024));
         config.transport_config(Arc::new(transport));
         Ok(config)
     }
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -72,6 +79,6 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)
 }

@@ -8,12 +8,21 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// ALPN stays fixed across protocol versions so old clients still reach the
+/// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
-pub const DEFAULT_PORT: u16 = 9987;
+/// Deliberately not 9987, which TeamSpeak uses.
+pub const DEFAULT_PORT: u16 = 7744;
 /// TLS server name the client always uses; certificates are pinned by fingerprint instead.
 pub const SERVER_NAME: &str = "voicechat";
+/// Largest frame a client accepts (server state snapshots can be large).
 pub const MAX_FRAME_LEN: usize = 1 << 20;
+/// Largest frame the server accepts from a client; a max-length text message fits easily.
+pub const MAX_CLIENT_FRAME_LEN: usize = 24 * 1024;
+/// Largest Opus frame (RFC 6716).
+pub const MAX_OPUS_LEN: usize = 1275;
+pub const MAX_PASSWORD_LEN: usize = 128;
 pub const MAX_NICKNAME_LEN: usize = 32;
 pub const MAX_CHANNEL_NAME_LEN: usize = 64;
 pub const MAX_TOPIC_LEN: usize = 256;
@@ -93,10 +102,15 @@ pub enum TextTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
+    /// `version` must stay the first field: the server reads it before
+    /// decoding the rest, so it can reject other versions cleanly.
     Hello {
         version: u32,
         nickname: String,
         public_key: [u8; 32],
+        /// Proof of work for `public_key`, see [`security_level`].
+        pow_counter: u64,
+        server_password: Option<String>,
     },
     Auth {
         signature: Vec<u8>,
@@ -174,6 +188,12 @@ pub enum ErrorCode {
     WrongPassword,
     NameInUse,
     ChannelNotEmpty,
+    ServerFull,
+    RateLimited,
+    WrongServerPassword,
+    /// The identity's proof of work is below the level the server requires.
+    SecurityLevelTooLow(u8),
+    LimitReached,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +237,36 @@ pub enum ServerMsg {
     },
 }
 
+/// Security level of an identity: leading zero bits of
+/// SHA-256("voicechat-pow-v1" | public key | counter). Raising it costs the
+/// client about 2^level hashes once, which makes mass-creating identities
+/// expensive (same idea as TeamSpeak's identity security level).
+pub fn security_level(public_key: &[u8; 32], counter: u64) -> u8 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"voicechat-pow-v1");
+    h.update(public_key);
+    h.update(counter.to_le_bytes());
+    let digest = h.finalize();
+    let mut bits = 0u8;
+    for byte in digest {
+        if byte == 0 {
+            bits += 8;
+        } else {
+            bits += byte.leading_zeros() as u8;
+            break;
+        }
+    }
+    bits
+}
+
+/// Searches counters from `start` until the level is reached.
+pub fn find_pow_counter(public_key: &[u8; 32], start: u64, level: u8) -> u64 {
+    (start..)
+        .find(|&c| security_level(public_key, c) >= level)
+        .expect("level is reachable")
+}
+
 /// The bytes a client signs with its identity key to answer a challenge.
 pub fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
     let mut msg = b"voicechat-auth-v1".to_vec();
@@ -255,13 +305,37 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    let body = read_frame_bytes(r, MAX_FRAME_LEN).await?;
+    Ok(postcard::from_bytes(&body)?)
+}
+
+/// Reads one raw frame, rejecting it before allocating if it exceeds `max`.
+pub async fn read_frame_bytes<R>(r: &mut R, max: usize) -> Result<Vec<u8>, FrameError>
+where
+    R: AsyncRead + Unpin,
+{
     let len = r.read_u32().await? as usize;
-    if len > MAX_FRAME_LEN {
+    if len > max {
         return Err(FrameError::TooLarge(len));
     }
     let mut body = vec![0; len];
     r.read_exact(&mut body).await?;
-    Ok(postcard::from_bytes(&body)?)
+    Ok(body)
+}
+
+pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
+    Ok(postcard::from_bytes(body)?)
+}
+
+/// Protocol version of an encoded `Hello`, readable even if the rest of the
+/// message has a layout from another version. Relies on postcard encoding the
+/// enum variant index and then `version` as the first two varints.
+pub fn hello_version(body: &[u8]) -> Option<u32> {
+    let (variant, rest): (u32, &[u8]) = postcard::take_from_bytes(body).ok()?;
+    if variant != 0 {
+        return None;
+    }
+    postcard::take_from_bytes::<u32>(rest).ok().map(|(v, _)| v)
 }
 
 /// Flag bit: last packet of a transmission (push-to-talk released / silence).
@@ -342,6 +416,34 @@ mod tests {
         let s = encode_server_voice(42, 9, 0, b"xy");
         let p = decode_server_voice(&s).unwrap();
         assert_eq!((p.from, p.seq, p.flags, &p.payload[..]), (42, 9, 0, &b"xy"[..]));
+    }
+
+    #[test]
+    fn hello_version_is_readable_across_layouts() {
+        let hello = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            nickname: "x".into(),
+            public_key: [7; 32],
+            pow_counter: 3,
+            server_password: None,
+        };
+        assert_eq!(hello_version(&postcard::to_stdvec(&hello).unwrap()), Some(PROTOCOL_VERSION));
+        // A version-1 Hello had only (version, nickname, public_key).
+        #[derive(Serialize)]
+        enum OldMsg {
+            Hello { version: u32, nickname: String, public_key: [u8; 32] },
+        }
+        let old = OldMsg::Hello { version: 1, nickname: "x".into(), public_key: [7; 32] };
+        assert_eq!(hello_version(&postcard::to_stdvec(&old).unwrap()), Some(1));
+        let ping = ClientMsg::Ping { nonce: 1 };
+        assert_eq!(hello_version(&postcard::to_stdvec(&ping).unwrap()), None);
+    }
+
+    #[test]
+    fn proof_of_work_reaches_level() {
+        let key = [42u8; 32];
+        let c = find_pow_counter(&key, 0, 10);
+        assert!(security_level(&key, c) >= 10);
     }
 
     #[test]
