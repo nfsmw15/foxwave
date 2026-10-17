@@ -31,6 +31,11 @@ struct Args {
     max_connections_per_ip: usize,
     #[arg(long, env = "VOICECHAT_MAX_CHANNELS", default_value_t = Limits::default().max_channels)]
     max_channels: usize,
+    /// Overwrite the stored server settings (name, description, password,
+    /// limits) with the values given here. For recovery, e.g. a forgotten
+    /// server password; run once, then start normally again.
+    #[arg(long)]
+    reset_settings: bool,
     /// Minimum identity security level (proof of work bits).
     #[arg(long, env = "VOICECHAT_MIN_SECURITY_LEVEL", default_value_t = Limits::default().min_security_level)]
     min_security_level: u8,
@@ -56,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         description: args.description,
         server_password: args.password,
         limits,
+        reset_settings: args.reset_settings,
     })?;
     tracing::info!("listening on {}", server.local_addr()?);
     tracing::info!("certificate fingerprint: {}", server.fingerprint);

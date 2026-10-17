@@ -3,7 +3,7 @@
 
 mod settings;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -190,7 +190,12 @@ pub struct App {
     speaking: Mutex<HashMap<ClientId, Instant>>,
     /// Custom icons as data URLs, keyed by content hash (valid across servers).
     icons: Mutex<HashMap<String, String>>,
+    /// Icons we asked for; anything else a server sends is dropped.
+    icon_requests: Mutex<HashSet<String>>,
 }
+
+/// Cached custom icons at most (each up to ~22 KB as data URL).
+const MAX_CACHED_ICONS: usize = 512;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -223,6 +228,7 @@ impl App {
             echo_test: AtomicBool::new(false),
             speaking: Mutex::new(HashMap::new()),
             icons: Mutex::new(HashMap::new()),
+            icon_requests: Mutex::new(HashSet::new()),
         })
     }
 
@@ -514,14 +520,20 @@ impl App {
                 // Never trust the server: same checks as on upload, and the
                 // content must match the id it claims to be.
                 use sha2::Digest;
+                let requested = self.icon_requests.lock().unwrap().remove(&id);
                 let matches = hex::encode(sha2::Sha256::digest(&data)) == id;
-                if matches && validate_icon_png(&data).is_ok() {
+                if requested && matches && validate_icon_png(&data).is_ok() {
                     use base64::Engine;
                     let url = format!(
                         "data:image/png;base64,{}",
                         base64::engine::general_purpose::STANDARD.encode(&data)
                     );
-                    self.icons.lock().unwrap().insert(id.clone(), url.clone());
+                    let mut icons = self.icons.lock().unwrap();
+                    if icons.len() >= MAX_CACHED_ICONS {
+                        icons.clear(); // rare; visible icons are simply fetched again
+                    }
+                    icons.insert(id.clone(), url.clone());
+                    drop(icons);
                     self.emit("icon", IconEvent { id, url });
                 }
             }
@@ -756,7 +768,11 @@ fn request_icon(app: AppState, id: String) -> Option<String> {
         return Some(url.clone());
     }
     if is_icon_id(&id) {
-        let _ = app.send(ClientMsg::GetIcon { id });
+        let mut pending = app.icon_requests.lock().unwrap();
+        if pending.len() < MAX_CACHED_ICONS && pending.insert(id.clone()) {
+            drop(pending);
+            let _ = app.send(ClientMsg::GetIcon { id });
+        }
     }
     None
 }

@@ -49,6 +49,7 @@ async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer
         description: "Hallo".into(),
         server_password: password.map(str::to_string),
         limits,
+        reset_settings: false,
     })
     .unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -1023,6 +1024,7 @@ async fn server_settings_survive_restart() {
         description: String::new(),
         server_password: None,
         limits: test_limits(),
+        reset_settings: false,
     };
     let server = Server::bind(config("Erststart")).unwrap();
     let (addr, fp, key) = (
@@ -1191,6 +1193,7 @@ async fn uploaded_icons_survive_restart() {
         description: String::new(),
         server_password: None,
         limits: test_limits(),
+        reset_settings: false,
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
@@ -1214,4 +1217,24 @@ async fn uploaded_icons_survive_restart() {
     let mut c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
     c.session.send(ClientMsg::GetIcon { id: id.clone() }).unwrap();
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::IconData { id: got, .. } if *got == id)).await;
+}
+
+#[tokio::test]
+async fn admins_can_join_a_full_server() {
+    let server = start_server().await;
+    let admin_id = test_identity();
+    let mut admin = join_admin(&server, "admin", &admin_id).await;
+    admin
+        .session
+        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { max_clients: 1, ..base_update() }))
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
+    // Someone else takes the only slot...
+    admin.session.close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _squatter = join(&server, "squatter").await;
+    // ...but the admin still gets in to fix it.
+    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+        .await
+        .expect("admins bypass the client limit");
 }

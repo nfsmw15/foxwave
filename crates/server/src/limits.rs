@@ -1,8 +1,28 @@
 //! Abuse limits: configurable caps and token-bucket rate limiting.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Instant;
+
+/// Key for per-address limits and bans. A single IPv6 host usually controls a
+/// whole /64 (often more), so IPv6 is limited per /64 network, IPv4 per address.
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// How an IP ban is stored and matched: the address for IPv4, the /64 for IPv6.
+pub fn ban_key(ip: IpAddr) -> String {
+    match limit_key(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("{v6}/64"),
+    }
+}
 
 /// Nesting depth of channels; top-level channels have depth 1.
 pub const MAX_CHANNEL_DEPTH: usize = 5;
@@ -105,7 +125,7 @@ impl FailureLimiter {
     }
 
     pub fn allowed(&mut self, ip: IpAddr) -> bool {
-        self.buckets.get_mut(&ip).is_none_or(Bucket::has_token)
+        self.buckets.get_mut(&limit_key(ip)).is_none_or(Bucket::has_token)
     }
 
     pub fn record_failure(&mut self, ip: IpAddr) {
@@ -114,9 +134,27 @@ impl FailureLimiter {
             self.buckets.retain(|_, b| !b.is_full());
         }
         self.buckets
-            .entry(ip)
+            .entry(limit_key(ip))
             .or_insert_with(|| Bucket::new(FAILURE_REFILL_PER_SEC, FAILURE_BURST))
             .charge();
+    }
+
+    /// Charges an attempt before checking it, so parallel attempts from one
+    /// network can't all slip through before the first failure is counted.
+    /// Returns false if no attempt is allowed. Call [`Self::refund`] on success.
+    pub fn begin_attempt(&mut self, ip: IpAddr) -> bool {
+        if !self.allowed(ip) {
+            return false;
+        }
+        self.record_failure(ip);
+        true
+    }
+
+    pub fn refund(&mut self, ip: IpAddr) {
+        if let Some(b) = self.buckets.get_mut(&limit_key(ip)) {
+            b.refill();
+            b.tokens = (b.tokens + 1.0).min(b.burst);
+        }
     }
 }
 
@@ -129,6 +167,7 @@ pub struct ConnectionCounter {
 
 impl ConnectionCounter {
     pub fn try_acquire(&mut self, ip: IpAddr, max_total: usize, max_per_ip: usize) -> bool {
+        let ip = limit_key(ip);
         let n = self.per_ip.get(&ip).copied().unwrap_or(0);
         if self.total >= max_total || n >= max_per_ip {
             return false;
@@ -139,6 +178,7 @@ impl ConnectionCounter {
     }
 
     pub fn release(&mut self, ip: IpAddr) {
+        let ip = limit_key(ip);
         self.total = self.total.saturating_sub(1);
         if let Some(n) = self.per_ip.get_mut(&ip) {
             *n -= 1;
@@ -171,6 +211,33 @@ mod tests {
         }
         assert!(!f.allowed(ip));
         assert!(f.allowed(other));
+    }
+
+    #[test]
+    fn ipv6_is_limited_per_64() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let mut c = ConnectionCounter::default();
+        assert!(c.try_acquire(a, 10, 1));
+        assert!(!c.try_acquire(b, 10, 1), "same /64");
+        assert!(c.try_acquire(other, 10, 1));
+        assert_eq!(ban_key(a), "2001:db8:1:2::/64");
+        assert_eq!(ban_key(b), ban_key(a));
+        let mapped: IpAddr = "::ffff:192.0.2.5".parse().unwrap();
+        assert_eq!(ban_key(mapped), "192.0.2.5");
+    }
+
+    #[test]
+    fn attempts_are_charged_up_front() {
+        let mut f = FailureLimiter::new();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        for _ in 0..5 {
+            assert!(f.begin_attempt(ip));
+        }
+        assert!(!f.begin_attempt(ip), "parallel attempts can't exceed the burst");
+        f.refund(ip);
+        assert!(f.begin_attempt(ip), "a successful attempt gives its token back");
     }
 
     #[test]

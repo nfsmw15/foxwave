@@ -114,6 +114,48 @@ fn first_id() -> u32 {
     1
 }
 
+/// The server password: a shared access word, not a personal account, so a
+/// salted SHA-256 is enough and keeps the pre-authentication check cheap
+/// (an expensive hash there would let anonymous clients exhaust the CPU).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerPassword {
+    Salted { salt: String, sha256: String },
+    /// Argon2 hash written by versions 0.4/0.5; still accepted until the
+    /// admin sets a new password.
+    Legacy(PasswordHash),
+}
+
+impl ServerPassword {
+    pub fn new(password: &str) -> Self {
+        let salt = hex::encode(rand::random::<[u8; 16]>());
+        let sha256 = hex::encode(Self::digest(&salt, password));
+        Self::Salted { salt, sha256 }
+    }
+
+    fn digest(salt: &str, password: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(salt.as_bytes());
+        h.update([0]);
+        h.update(password.as_bytes());
+        h.finalize().into()
+    }
+
+    /// Constant-time check. Legacy hashes need Argon2 (slow) and are verified
+    /// by the caller off the async threads.
+    pub fn verify_fast(&self, password: &str) -> Option<bool> {
+        use subtle::ConstantTimeEq;
+        match self {
+            Self::Salted { salt, sha256 } => {
+                let expected = hex::decode(sha256).unwrap_or_default();
+                Some(bool::from(Self::digest(salt, password).as_slice().ct_eq(&expected)))
+            }
+            Self::Legacy(_) => None,
+        }
+    }
+}
+
 /// Server settings an admin edits from the client. Created from the startup
 /// configuration on first start; afterwards this is the source of truth.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,7 +166,7 @@ pub struct StoredSettings {
     pub max_connections_per_ip: usize,
     pub max_channels: usize,
     pub min_security_level: u8,
-    pub password: Option<PasswordHash>,
+    pub password: Option<ServerPassword>,
     #[serde(default)]
     pub icon: Icon,
 }
@@ -290,6 +332,7 @@ impl Persisted {
 enum PersistCmd {
     Save(Box<Persisted>),
     WriteFile(PathBuf, std::sync::Arc<Vec<u8>>),
+    RemoveFile(PathBuf),
     Flush(mpsc::Sender<()>),
 }
 
@@ -312,8 +355,17 @@ impl Persister {
                     match cmd {
                         PersistCmd::Save(db) => latest = Some(db),
                         PersistCmd::WriteFile(path, data) => {
-                            if let Err(e) = crate::tls::write_private(&path, &data) {
+                            // Temp file + rename: a crash never leaves a truncated file.
+                            let tmp = path.with_extension("tmp");
+                            let result = crate::tls::write_private(&tmp, &data)
+                                .and_then(|()| std::fs::rename(&tmp, &path));
+                            if let Err(e) = result {
                                 tracing::error!("writing {} failed: {e}", path.display());
+                            }
+                        }
+                        PersistCmd::RemoveFile(path) => {
+                            if let Err(e) = std::fs::remove_file(&path) {
+                                tracing::warn!("removing {} failed: {e}", path.display());
                             }
                         }
                         PersistCmd::Flush(ack) => acks.push(ack),
@@ -341,6 +393,10 @@ impl Persister {
         let _ = self.tx.send(PersistCmd::WriteFile(path, data));
     }
 
+    pub fn remove_file(&self, path: PathBuf) {
+        let _ = self.tx.send(PersistCmd::RemoveFile(path));
+    }
+
     /// Blocks until everything queued so far is on disk.
     pub fn flush(&self) {
         let (ack, done) = mpsc::channel();
@@ -359,12 +415,18 @@ pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<V
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if !voicechat_protocol::is_icon_id(&name) {
+        if !voicechat_protocol::is_icon_id(&name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let data = std::fs::read(entry.path())?;
-        if voicechat_protocol::validate_icon_png(&data).is_ok() {
+        let Ok(data) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        use sha2::{Digest, Sha256};
+        let intact = hex::encode(Sha256::digest(&data)) == name;
+        if intact && voicechat_protocol::validate_icon_png(&data).is_ok() {
             icons.insert(name, std::sync::Arc::new(data));
+        } else {
+            tracing::warn!("ignoring damaged icon file {name}");
         }
     }
     Ok(icons)

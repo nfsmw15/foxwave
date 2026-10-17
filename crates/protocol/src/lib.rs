@@ -26,9 +26,11 @@ pub const MAX_PASSWORD_LEN: usize = 128;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
 /// Upper bounds for admin-configurable limits.
-pub const MAX_CONFIGURABLE_CLIENTS: usize = 1024;
+/// These caps keep the worst-case Welcome (all channels and clients with
+/// maximum-length names) below MAX_FRAME_LEN; see the size test.
+pub const MAX_CONFIGURABLE_CLIENTS: usize = 512;
 pub const MAX_CONFIGURABLE_CONNECTIONS_PER_IP: usize = 64;
-pub const MAX_CONFIGURABLE_CHANNELS: usize = 1000;
+pub const MAX_CONFIGURABLE_CHANNELS: usize = 300;
 /// Higher levels make joining take minutes on slow devices.
 pub const MAX_CONFIGURABLE_SECURITY_LEVEL: u8 = 26;
 pub const MAX_NICKNAME_LEN: usize = 32;
@@ -694,6 +696,63 @@ mod tests {
         assert!(!is_icon_id(&"A1".repeat(32)));
         assert!(!is_icon_id("../../etc/passwd"));
         assert!(!is_icon_id(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn worst_case_snapshots_fit_in_a_frame() {
+        let wide = |n: usize| "😀".repeat(n); // 4 bytes per char
+        let channel = |id| ChannelInfo {
+            id,
+            parent: Some(id),
+            name: wide(MAX_CHANNEL_NAME_LEN),
+            topic: wide(MAX_TOPIC_LEN),
+            has_password: true,
+            order: i32::MAX,
+            codec: Codec::DEFAULT,
+            icon: Icon::Custom("a".repeat(64)),
+        };
+        let client = |id| ClientInfo {
+            id,
+            uid: "a".repeat(64),
+            nickname: wide(MAX_NICKNAME_LEN),
+            channel: u32::MAX,
+            group: u32::MAX,
+            muted: true,
+            deafened: true,
+        };
+        let welcome = ServerMsg::Welcome(Welcome {
+            your_id: 1,
+            server: ServerInfo {
+                name: wide(MAX_SERVER_NAME_LEN),
+                description: wide(MAX_DESCRIPTION_LEN),
+                max_clients: MAX_CONFIGURABLE_CLIENTS,
+                has_password: true,
+                icon: Icon::Custom("a".repeat(64)),
+            },
+            default_channel: 1,
+            channels: (0..MAX_CONFIGURABLE_CHANNELS as u32).map(channel).collect(),
+            clients: (0..MAX_CONFIGURABLE_CLIENTS as u32).map(client).collect(),
+            groups: (0..16)
+                .map(|id| GroupInfo { id, name: wide(MAX_CHANNEL_NAME_LEN), permissions: Permissions::ALL })
+                .collect(),
+        });
+        let size = postcard::to_stdvec(&welcome).unwrap().len();
+        assert!(size < MAX_FRAME_LEN * 9 / 10, "welcome is {size} bytes");
+
+        // 500 bans (server cap) with maximum-length fields.
+        let ban = |id| BanInfo {
+            id,
+            uid: Some("a".repeat(64)),
+            ip: Some("ffff:ffff:ffff:ffff::/64".into()),
+            nickname: wide(MAX_NICKNAME_LEN),
+            reason: wide(MAX_TOPIC_LEN),
+            banned_by: wide(MAX_NICKNAME_LEN),
+            created_at: u64::MAX,
+            expires_at: Some(u64::MAX),
+        };
+        let bans = ServerMsg::BanList((0..500).map(ban).collect());
+        let size = postcard::to_stdvec(&bans).unwrap().len();
+        assert!(size < MAX_FRAME_LEN * 9 / 10, "ban list is {size} bytes");
     }
 
     #[test]

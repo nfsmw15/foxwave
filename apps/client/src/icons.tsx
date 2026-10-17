@@ -103,7 +103,7 @@ export function IconView({ icon, fallback, size = 16 }: { icon: Icon; fallback: 
       <Svg d={DEFAULTS[fallback] ?? PATHS[fallback]} size={size} />
     );
   }
-  if (typeof icon === "object" && "Builtin" in icon && PATHS[icon.Builtin]) {
+  if (typeof icon === "object" && "Builtin" in icon && Object.hasOwn(PATHS, icon.Builtin)) {
     return <Svg d={PATHS[icon.Builtin]} size={size} />;
   }
   return <Svg d={DEFAULTS[fallback] ?? PATHS[fallback]} size={size} />;

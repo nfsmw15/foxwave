@@ -20,8 +20,9 @@ use voicechat_protocol::*;
 
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
-use persist::{load_icons, PasswordHash, Persisted, Persister, StoredSettings};
-use state::{Deferred, State, OUTBOX_CAPACITY};
+use persist::{load_icons, PasswordHash, Persisted, Persister, ServerPassword, StoredSettings};
+use state::{Deferred, Outgoing, State, OUTBOX_CAPACITY};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tls::ServerIdentity;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,6 +45,9 @@ pub struct Config {
     /// If set, clients must send it to join.
     pub server_password: Option<String>,
     pub limits: Limits,
+    /// Replace the stored settings with the values above (recovery if an
+    /// admin locked everyone out, e.g. with a forgotten password).
+    pub reset_settings: bool,
 }
 
 struct Shared {
@@ -99,7 +103,10 @@ impl Server {
         let db_path = config.data_dir.join("server.json");
         let mut db = Persisted::load_or_create(&db_path)?;
         let admin_key = db.ensure_admin_key();
-        if db.settings.is_none() {
+        if config.reset_settings {
+            tracing::warn!("resetting stored server settings to the startup values");
+        }
+        if db.settings.is_none() || config.reset_settings {
             db.settings = Some(StoredSettings {
                 name: config.server_name,
                 description: config.description,
@@ -110,7 +117,7 @@ impl Server {
                 password: config
                     .server_password
                     .filter(|p| !p.is_empty())
-                    .map(|p| PasswordHash::new(&p)),
+                    .map(|p| ServerPassword::new(&p)),
                 icon: Icon::Default,
             });
         }
@@ -211,8 +218,12 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
         Ok(Err(e)) => return Err(e),
         Err(_) => bail!("handshake timed out"),
     };
-    let (tx, mut rx) = mpsc::channel(OUTBOX_CAPACITY);
-    let registered = shared.state.lock().register(id.uid.clone(), &id.nickname, ip, conn.clone(), tx);
+    let (tx, mut rx) = mpsc::channel::<Outgoing>(OUTBOX_CAPACITY);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let registered = shared
+        .state
+        .lock()
+        .register(id.uid.clone(), &id.nickname, ip, conn.clone(), tx, queued.clone());
     let (id, welcome) = match registered {
         Ok(r) => r,
         Err((code, message)) => return reject(&mut send, code, message).await,
@@ -227,9 +238,11 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
             welcome_conn.close(2u32.into(), b"too slow");
             return;
         }
-        while let Some(msg) = rx.recv().await {
+        while let Some((msg, size)) = rx.recv().await {
             let kicked = matches!(msg, ServerMsg::Kicked { .. });
-            if write_frame(&mut send, &msg).await.is_err() {
+            let written = write_frame(&mut send, &msg).await;
+            queued.fetch_sub(size, Ordering::Relaxed);
+            if written.is_err() {
                 break;
             }
             if kicked {
@@ -326,7 +339,9 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     }
 
     if let Some(expected) = password_hash {
-        if !shared.state.lock().failures.allowed(ip) {
+        // Charged up front and refunded on success: parallel guesses from one
+        // network can't all pass before the first failure is counted.
+        if !shared.state.lock().failures.begin_attempt(ip) {
             let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
             reject(&mut send, ErrorCode::RateLimited, message).await.ok();
             return Ok(None);
@@ -336,14 +351,18 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
             .chars()
             .take(MAX_PASSWORD_LEN + 1)
             .collect::<String>();
-        let ok = given.chars().count() <= MAX_PASSWORD_LEN
-            && !given.is_empty()
-            && verify_password(shared, expected, given).await;
+        let plausible = !given.is_empty() && given.chars().count() <= MAX_PASSWORD_LEN;
+        let ok = plausible
+            && match (expected.verify_fast(&given), expected) {
+                (Some(ok), _) => ok,
+                (None, ServerPassword::Legacy(hash)) => verify_password(shared, hash, given).await,
+                (None, _) => false,
+            };
         if !ok {
-            shared.state.lock().failures.record_failure(ip);
             reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
             return Ok(None);
         }
+        shared.state.lock().failures.refund(ip);
     }
 
     let nonce: [u8; 32] = rand::random();

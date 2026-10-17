@@ -3,14 +3,17 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
-use crate::limits::{Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
-use crate::persist::{Ban, PasswordHash, Persisted, Persister, StoredChannel, StoredSettings, StoredUser};
+use crate::limits::{ban_key, Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
+use crate::persist::{
+    Ban, PasswordHash, Persisted, Persister, ServerPassword, StoredChannel, StoredSettings, StoredUser,
+};
 
 /// Uploaded icons kept at most (each up to MAX_ICON_BYTES).
 const MAX_STORED_ICONS: usize = 256;
@@ -27,6 +30,24 @@ fn unix_now() -> u64 {
 /// Messages queued for one client. A client that stops reading fills this
 /// and is disconnected instead of growing server memory.
 pub const OUTBOX_CAPACITY: usize = 512;
+/// Bytes queued for one client, so a few large messages (icons, long texts)
+/// can't add up to megabytes per client either.
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+/// Stored bans at most; keeps the ban list well within one frame.
+const MAX_BANS: usize = 500;
+
+/// A queued message and its approximate size, released by the writer.
+pub type Outgoing = (ServerMsg, usize);
+
+/// Rough serialized size, for the per-client byte budget.
+fn approx_size(msg: &ServerMsg) -> usize {
+    match msg {
+        ServerMsg::IconData { data, .. } => data.len() + 96,
+        ServerMsg::Text { text, from_name, .. } => text.len() + from_name.len() + 32,
+        ServerMsg::BanList(list) => list.len() * 512 + 16,
+        _ => 512,
+    }
+}
 /// Control messages a client may send: sustained rate and burst.
 const CONTROL_RATE: (f64, f64) = (10.0, 30.0);
 const TEXT_RATE: (f64, f64) = (2.0, 6.0);
@@ -39,7 +60,9 @@ const MAX_DROPPED: u32 = 200;
 pub struct Session {
     pub info: ClientInfo,
     pub conn: quinn::Connection,
-    tx: mpsc::Sender<ServerMsg>,
+    tx: mpsc::Sender<Outgoing>,
+    /// Bytes queued but not yet written; shared with the connection's writer.
+    queued: Arc<AtomicUsize>,
     ip: IpAddr,
     /// Voice goes back to the sender only (microphone test).
     echo_test: bool,
@@ -140,9 +163,20 @@ fn valid_password(p: &Option<String>) -> bool {
 
 /// Drops a client that can't keep up; its connection task then unregisters it.
 fn deliver(s: &Session, msg: ServerMsg) {
-    if let Err(mpsc::error::TrySendError::Full(_)) = s.tx.try_send(msg) {
-        tracing::warn!(id = s.info.id, "client too slow, disconnecting");
+    let size = approx_size(&msg);
+    let over_budget = s.queued.load(Ordering::Relaxed) + size > MAX_QUEUED_BYTES;
+    if over_budget {
+        tracing::warn!(id = s.info.id, "client too slow (queue full), disconnecting");
         s.conn.close(2u32.into(), b"too slow");
+        return;
+    }
+    s.queued.fetch_add(size, Ordering::Relaxed);
+    if let Err(e) = s.tx.try_send((msg, size)) {
+        s.queued.fetch_sub(size, Ordering::Relaxed);
+        if let mpsc::error::TrySendError::Full(_) = e {
+            tracing::warn!(id = s.info.id, "client too slow, disconnecting");
+            s.conn.close(2u32.into(), b"too slow");
+        }
     }
 }
 
@@ -254,9 +288,17 @@ impl State {
         nickname: &str,
         ip: IpAddr,
         conn: quinn::Connection,
-        tx: mpsc::Sender<ServerMsg>,
+        tx: mpsc::Sender<Outgoing>,
+        queued: Arc<AtomicUsize>,
     ) -> Result<(ClientId, Welcome), (ErrorCode, String)> {
-        if self.sessions.len() >= self.settings().max_clients {
+        // Server admins always get in, so a full or misconfigured server can
+        // still be fixed from the client.
+        let is_server_admin = self
+            .db
+            .users
+            .get(&uid)
+            .is_some_and(|u| self.db.group_permissions(u.group).contains(Permissions::EDIT_SERVER));
+        if self.sessions.len() >= self.settings().max_clients && !is_server_admin {
             return Err((ErrorCode::ServerFull, "Der Server ist voll".into()));
         }
         let Some(nickname) = clean_name(nickname, MAX_NICKNAME_LEN) else {
@@ -295,6 +337,7 @@ impl State {
                 info,
                 conn,
                 tx,
+                queued,
                 ip,
                 echo_test: false,
                 control: Bucket::new(CONTROL_RATE.0, CONTROL_RATE.1),
@@ -768,17 +811,22 @@ impl State {
         }
         self.require_rank(id, client)?;
         self.rate(id, |s| &mut s.channel_ops)?;
-        let Some(target) = self.sessions.get(&client) else {
+        if !self.sessions.contains_key(&client) {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
-        };
+        }
         if duration.is_some_and(|d| d == 0 || d > MAX_BAN_SECS) {
             return deny(ErrorCode::InvalidRequest, "Ungültige Bann-Dauer");
         }
+        self.prune_bans();
+        if self.db.bans.len() >= MAX_BANS {
+            return deny(ErrorCode::LimitReached, "Maximale Anzahl an Banns erreicht");
+        }
+        let target = &self.sessions[&client];
         let now = unix_now();
         let ban = Ban {
             id: self.db.next_ban_id,
             uid: Some(target.info.uid.clone()),
-            ip: ban_ip.then(|| target.ip.to_string()),
+            ip: ban_ip.then(|| ban_key(target.ip)),
             nickname: target.info.nickname.clone(),
             reason: sanitize_reason(&reason),
             banned_by: self.sessions[&id].info.nickname.clone(),
@@ -786,7 +834,7 @@ impl State {
             expires_at: duration.map(|d| now + d),
         };
         self.db.next_ban_id += 1;
-        let (uid, ip) = (target.info.uid.clone(), target.ip);
+        let (uid, key) = (target.info.uid.clone(), ban_key(target.ip));
         let message = ban_message(&ban);
         self.db.bans.push(ban);
         self.save();
@@ -795,7 +843,7 @@ impl State {
         let affected: Vec<ClientId> = self
             .sessions
             .values()
-            .filter(|s| s.info.uid == uid || (ban_ip && s.ip == ip))
+            .filter(|s| s.info.uid == uid || (ban_ip && ban_key(s.ip) == key))
             .map(|s| s.info.id)
             .filter(|&c| c != id)
             .collect();
@@ -818,6 +866,9 @@ impl State {
         let icon = hex::encode(sha2::Sha256::digest(&data));
         if !self.icons.contains_key(&icon) {
             if self.icons.len() >= MAX_STORED_ICONS {
+                self.collect_unused_icons();
+            }
+            if self.icons.len() >= MAX_STORED_ICONS {
                 return deny(ErrorCode::LimitReached, "Maximale Anzahl eigener Icons erreicht");
             }
             let data = Arc::new(data);
@@ -827,6 +878,22 @@ impl State {
         }
         self.send_to(id, ServerMsg::IconUploaded { id: icon });
         Ok(())
+    }
+
+    /// Deletes uploaded icons that no channel and not the server uses.
+    fn collect_unused_icons(&mut self) {
+        let mut used = std::collections::HashSet::new();
+        let icons = self.db.channels.values().map(|c| &c.icon).chain(std::iter::once(&self.settings().icon));
+        for icon in icons {
+            if let Icon::Custom(id) = icon {
+                used.insert(id.clone());
+            }
+        }
+        let unused: Vec<String> = self.icons.keys().filter(|id| !used.contains(*id)).cloned().collect();
+        for id in unused {
+            self.icons.remove(&id);
+            self.persister.remove_file(self.icons_dir.join(&id));
+        }
     }
 
     fn valid_icon(&self, icon: &Icon) -> bool {
@@ -866,7 +933,7 @@ impl State {
                 if p.is_empty() || p.chars().count() > MAX_PASSWORD_LEN {
                     return deny(ErrorCode::InvalidRequest, "Passwort leer oder zu lang");
                 }
-                Some(PasswordHash::new(&p))
+                Some(ServerPassword::new(&p))
             }
         };
         self.db.settings = Some(StoredSettings {
@@ -919,7 +986,7 @@ impl State {
     /// address with someone they banned (same household, NAT) isn't locked out.
     pub fn ban_check(&mut self, uid: &str, ip: IpAddr) -> Option<String> {
         self.prune_bans();
-        let ip = ip.to_string();
+        let key = ban_key(ip);
         let exempt_from_ip_bans = self
             .db
             .users
@@ -930,7 +997,7 @@ impl State {
             .iter()
             .find(|b| {
                 b.uid.as_deref() == Some(uid)
-                    || (!exempt_from_ip_bans && b.ip.as_deref() == Some(ip.as_str()))
+                    || (!exempt_from_ip_bans && b.ip.as_deref() == Some(key.as_str()))
             })
             .map(ban_message)
     }
