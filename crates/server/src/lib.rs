@@ -31,6 +31,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_SLACK: usize = 16;
 /// Voice packets per client: 50/s is normal for 20 ms frames.
 const VOICE_RATE: (f64, f64) = (60.0, 100.0);
+/// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
+const PASSWORD_CHECKS_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -49,6 +51,7 @@ struct Shared {
     /// SHA-256 of the server password, compared in constant time.
     password_digest: Option<[u8; 32]>,
     min_security_level: u8,
+    password_checks: tokio::sync::Semaphore,
 }
 
 pub struct Server {
@@ -121,6 +124,7 @@ impl Server {
                 connections: Mutex::new(ConnectionCounter::default()),
                 password_digest,
                 min_security_level: config.limits.min_security_level,
+                password_checks: tokio::sync::Semaphore::new(PASSWORD_CHECKS_IN_FLIGHT),
             }),
             persister,
             limits: config.limits,
@@ -212,8 +216,12 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
     };
     tracing::info!(id, %ip, "client connected");
 
+    let welcome_conn = conn.clone();
     let writer = tokio::spawn(async move {
-        if write_frame(&mut send, &ServerMsg::Welcome(welcome)).await.is_err() {
+        // A client that never reads must not keep its slot either.
+        let sent = timeout(HANDSHAKE_TIMEOUT, write_frame(&mut send, &ServerMsg::Welcome(welcome))).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            welcome_conn.close(2u32.into(), b"too slow");
             return;
         }
         while let Some(msg) = rx.recv().await {
@@ -247,9 +255,12 @@ async fn handle_connection(incoming: quinn::Incoming, ip: IpAddr, shared: Arc<Sh
         }) = deferred
         {
             let checked = hash.clone();
-            let ok = tokio::task::spawn_blocking(move || checked.verify(&password))
-                .await
-                .unwrap_or(false);
+            let ok = match shared.password_checks.acquire().await {
+                Ok(_permit) => tokio::task::spawn_blocking(move || checked.verify(&password))
+                    .await
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
             shared.state.lock().finish_join(id, channel, &hash, ok);
         }
     };

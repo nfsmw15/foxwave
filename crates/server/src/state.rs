@@ -24,6 +24,8 @@ pub const OUTBOX_CAPACITY: usize = 512;
 const CONTROL_RATE: (f64, f64) = (10.0, 30.0);
 const TEXT_RATE: (f64, f64) = (2.0, 6.0);
 const CHANNEL_OPS_RATE: (f64, f64) = (0.5, 5.0);
+/// Channel password checks (Argon2), charged for right and wrong attempts alike.
+const PASSWORD_CHECK_RATE: (f64, f64) = (1.0, 3.0);
 /// Messages dropped for rate limiting before the client is disconnected.
 const MAX_DROPPED: u32 = 200;
 
@@ -37,6 +39,7 @@ pub struct Session {
     control: Bucket,
     text: Bucket,
     channel_ops: Bucket,
+    password_checks: Bucket,
     dropped: u32,
     last_rate_notice: Option<Instant>,
 }
@@ -286,6 +289,7 @@ impl State {
                 control: Bucket::new(CONTROL_RATE.0, CONTROL_RATE.1),
                 text: Bucket::new(TEXT_RATE.0, TEXT_RATE.1),
                 channel_ops: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
+                password_checks: Bucket::new(PASSWORD_CHECK_RATE.0, PASSWORD_CHECK_RATE.1),
                 dropped: 0,
                 last_rate_notice: None,
             },
@@ -431,6 +435,9 @@ impl State {
         let Some(ch) = self.db.channels.get(&channel) else {
             return Err((ErrorCode::NotFound, "Kanal existiert nicht".into()));
         };
+        if self.sessions[&id].info.channel == channel {
+            return Ok(None); // already there; nothing to check
+        }
         let needs_password =
             ch.password.is_some() && !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD);
         if !needs_password {
@@ -439,6 +446,7 @@ impl State {
         }
         let hash = ch.password.clone().expect("checked above");
         self.require_attempt_allowed(id)?;
+        self.rate(id, |s| &mut s.password_checks)?;
         match password.filter(|p| !p.is_empty() && p.chars().count() <= MAX_PASSWORD_LEN) {
             Some(password) => Ok(Some(Deferred::CheckChannelPassword {
                 channel,

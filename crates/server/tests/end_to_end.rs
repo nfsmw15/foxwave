@@ -833,3 +833,32 @@ fn accept_pinned(fingerprint: &str) -> quinn::ClientConfig {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()))
 }
+
+#[tokio::test]
+async fn correct_password_spam_is_rate_limited() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: None,
+            name: "Privat".into(),
+            topic: String::new(),
+            password: Some("pw".into()),
+        })
+        .unwrap();
+    let ServerMsg::ChannelCreated(ch) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await
+    else {
+        unreachable!()
+    };
+    let mut user = join(&server, "user").await;
+    let lobby = user.welcome.default_channel;
+    // Bounce between the lobby and the password channel: each entry costs a check.
+    for _ in 0..5 {
+        for (channel, password) in [(ch.id, Some("pw".to_string())), (lobby, None)] {
+            user.session.send(ClientMsg::JoinChannel { channel, password }).unwrap();
+        }
+    }
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::RateLimited, .. })).await;
+}

@@ -37,6 +37,7 @@ struct PermView {
     kick_clients: bool,
     ban_clients: bool,
     assign_groups: bool,
+    join_without_password: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -50,6 +51,7 @@ impl From<Permissions> for PermView {
             move_clients: p.contains(Permissions::MOVE_CLIENTS),
             kick_clients: p.contains(Permissions::KICK_CLIENTS),
             ban_clients: p.contains(Permissions::BAN_CLIENTS),
+            join_without_password: p.contains(Permissions::JOIN_WITHOUT_PASSWORD),
             assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
         }
     }

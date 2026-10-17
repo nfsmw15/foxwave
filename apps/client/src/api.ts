@@ -33,6 +33,7 @@ export interface Perms {
   kick_clients: boolean;
   ban_clients: boolean;
   assign_groups: boolean;
+  join_without_password: boolean;
 }
 
 export interface Snapshot {

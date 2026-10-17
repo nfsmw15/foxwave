@@ -39,6 +39,7 @@ const EMPTY: Snapshot = {
     kick_clients: false,
     ban_clients: false,
     assign_groups: false,
+    join_without_password: false,
   },
 };
 
@@ -127,7 +128,7 @@ export default function App() {
 
   const joinChannel = (ch: ChannelInfo) => {
     if (!me || me.channel === ch.id) return;
-    if (ch.has_password && !snap.perms.move_clients) {
+    if (ch.has_password && !snap.perms.join_without_password) {
       setDialog({
         kind: "prompt",
         title: `„${ch.name}“ betreten`,

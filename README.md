@@ -49,7 +49,7 @@ journalctl -u voicechat-server -f     # Log
 
 Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer systemd-Sandbox: Schreibzugriff nur auf `/var/lib/voicechat`, kein Zugriff auf `/home`, nur IPv4/IPv6-Sockets, Speicher- und Prozesslimits.
 
-Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer einwirken, die keine Rechte haben, die man selbst nicht hat.
+Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag unter `users` in `server.json` löscht (`/var/lib/private/voicechat/server.json`).
 
 ### Schutzmaßnahmen
 
