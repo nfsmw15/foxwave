@@ -42,6 +42,8 @@ pub struct Settings {
     pub user_volumes: HashMap<String, f32>,
     pub sounds_enabled: bool,
     pub sounds_volume: f32,
+    /// Closing the window keeps the client running in the tray.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             user_volumes: HashMap::new(),
             sounds_enabled: true,
             sounds_volume: 0.5,
+            close_to_tray: true,
         }
     }
 }

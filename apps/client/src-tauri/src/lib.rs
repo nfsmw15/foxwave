@@ -233,6 +233,8 @@ pub struct App {
     connected_since: Mutex<Option<Instant>>,
     /// Consecutive short-lived connections; the next backoff starts here.
     reconnect_streak: AtomicU32,
+    /// The tray icon exists, so hiding the window on close is safe.
+    tray_ok: AtomicBool,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -309,6 +311,7 @@ impl App {
             kicked: AtomicBool::new(false),
             connected_since: Mutex::new(None),
             reconnect_streak: AtomicU32::new(0),
+            tray_ok: AtomicBool::new(false),
         })
     }
 
@@ -834,6 +837,26 @@ impl App {
         self.send(ClientMsg::SetVoiceState { muted, deafened })
     }
 
+    /// Mute/deafen toggles for the tray menu, based on our current state.
+    fn toggle_voice(&self, mute: bool) {
+        let me = self
+            .conn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|a| a.clients.get(&a.my_id).map(|c| (c.muted, c.deafened)));
+        if let Some((muted, deafened)) = me {
+            let result = if mute {
+                self.set_voice_state(!muted, deafened)
+            } else {
+                self.set_voice_state(muted, !deafened)
+            };
+            if let Err(e) = result {
+                self.notice("error", e);
+            }
+        }
+    }
+
     fn set_ptt(&self, pressed: bool) {
         if let Some(audio) = self.audio.lock().unwrap().as_ref() {
             audio.set_ptt(pressed);
@@ -1045,6 +1068,68 @@ fn audio_preview(app: AppState, on: bool) {
     }
 }
 
+fn show_main_window(handle: &AppHandle) {
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Tray icon: click shows the window, the menu offers the most common actions.
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
+    let menu = Menu::with_items(
+        app,
+        &[
+            &item("show", "Anzeigen")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("mute", "Mikrofon an/aus")?,
+            &item("deafen", "Ton an/aus")?,
+            &item("disconnect", "Trennen")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("quit", "Beenden")?,
+        ],
+    )?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("VoiceChat")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|handle, event| {
+            let app = handle.state::<Arc<App>>();
+            match event.id.as_ref() {
+                "show" => show_main_window(handle),
+                "mute" => app.toggle_voice(true),
+                "deafen" => app.toggle_voice(false),
+                "disconnect" => app.disconnect(),
+                "quit" => {
+                    app.disconnect();
+                    handle.exit(0);
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -1075,8 +1160,25 @@ pub fn run() {
             if let Err(e) = app.register_ptt() {
                 tracing::warn!("{e}");
             }
+            #[cfg(desktop)]
+            match setup_tray(tauri_app) {
+                Ok(()) => app.tray_ok.store(true, Ordering::Relaxed),
+                // Not every desktop has a tray; the app works without it.
+                Err(e) => tracing::warn!("tray icon unavailable: {e}"),
+            }
             tauri::async_runtime::spawn(app.ticker());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Keep running in the tray instead of quitting, if enabled.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.state::<Arc<App>>();
+                let to_tray = app.tray_ok.load(Ordering::Relaxed) && app.settings.lock().unwrap().close_to_tray;
+                if to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,

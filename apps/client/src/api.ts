@@ -159,6 +159,7 @@ export interface Settings {
   user_volumes: Record<string, number>;
   sounds_enabled: boolean;
   sounds_volume: number;
+  close_to_tray: boolean;
 }
 
 export type ConnectionState =

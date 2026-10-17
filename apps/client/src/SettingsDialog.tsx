@@ -236,6 +236,11 @@ export function SettingsDialog(p: {
         </label>
       </fieldset>
 
+      <label className="check">
+        <input type="checkbox" checked={s.close_to_tray} onChange={(e) => set("close_to_tray", e.target.checked)} />
+        Beim Schließen im Systembereich weiterlaufen (Beenden über das Tray-Symbol)
+      </label>
+
       <div className="grid">
         <label>
           Mikrofon-Verstärkung: {Math.round(s.input_gain * 100)} %

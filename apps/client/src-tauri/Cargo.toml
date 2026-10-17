@@ -20,7 +20,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 sha2.workspace = true
 hex.workspace = true
 base64 = "0.22"
