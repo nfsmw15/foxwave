@@ -36,7 +36,7 @@ export function SettingsDialog(p: {
   const [s, setS] = useState<Settings>(p.settings);
   const [devices, setDevices] = useState<{ inputs: Device[]; outputs: Device[] }>({ inputs: [], outputs: [] });
   const [recording, setRecording] = useState(false);
-  const [loopback, setLoopback] = useState(false);
+  const [test, setTest] = useState<"off" | "local" | "server">("off");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -45,13 +45,19 @@ export function SettingsDialog(p: {
     api.audioPreview(true);
     return () => {
       api.setLoopback(false);
+      api.setEchoTest(false);
       api.audioPreview(false);
     };
   }, []);
 
-  const toggleLoopback = (on: boolean) => {
-    setLoopback(on);
-    api.setLoopback(on).catch((e) => setError(errorText(e)));
+  const switchTest = async (next: "off" | "local" | "server") => {
+    try {
+      await api.setLoopback(next === "local");
+      await api.setEchoTest(next === "server");
+      setTest(next);
+    } catch (e) {
+      setError(errorText(e));
+    }
   };
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((old) => ({ ...old, [k]: v }));
@@ -157,13 +163,29 @@ export function SettingsDialog(p: {
         <div className="meter-row">
           <span>Pegel</span>
           <LevelMeter db={p.level} threshold={s.transmit_mode === "voice_activation" ? s.vad_threshold_db : null} />
-          <button className={loopback ? "toggle-test on" : "toggle-test"} onClick={() => toggleLoopback(!loopback)}>
-            {loopback ? "Test beenden" : "Mich selbst hören"}
+        </div>
+        <div className="test-row">
+          <span>Mich selbst hören:</span>
+          <button
+            className={test === "local" ? "toggle-test on" : "toggle-test"}
+            onClick={() => switchTest(test === "local" ? "off" : "local")}
+          >
+            {test === "local" ? "Test beenden" : "Lokal"}
+          </button>
+          <button
+            className={test === "server" ? "toggle-test on" : "toggle-test"}
+            disabled={!p.connected}
+            title={p.connected ? undefined : "Nur mit Serververbindung"}
+            onClick={() => switchTest(test === "server" ? "off" : "server")}
+          >
+            {test === "server" ? "Test beenden" : "Über den Server"}
           </button>
         </div>
-        {loopback && (
+        {test !== "off" && (
           <p className="hint">
-            Du hörst dich so, wie andere dich hören, nur leicht verzögert. Es wird nichts an den Server gesendet.
+            {test === "local"
+              ? "Du hörst dich so, wie andere dich hören, ohne Netzwerk. Es wird nichts gesendet."
+              : "Deine Stimme geht zum Server und nur zu dir zurück, mit echter Netzwerkverzögerung. Die anderen hören nichts."}{" "}
             Kopfhörer verwenden, sonst gibt es Rückkopplungen.
             {s.transmit_mode === "push_to_talk" && ` Zum Sprechen ${s.ptt_shortcut} gedrückt halten.`}
           </p>

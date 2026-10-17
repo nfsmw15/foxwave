@@ -13,6 +13,8 @@ pub struct Session {
     pub info: ClientInfo,
     pub conn: quinn::Connection,
     pub tx: mpsc::UnboundedSender<ServerMsg>,
+    /// Voice goes back to the sender only (microphone test).
+    pub echo_test: bool,
 }
 
 pub struct State {
@@ -135,7 +137,15 @@ impl State {
             deafened: false,
         };
         self.broadcast(&ServerMsg::ClientJoined(info.clone()));
-        self.sessions.insert(id, Session { info, conn, tx });
+        self.sessions.insert(
+            id,
+            Session {
+                info,
+                conn,
+                tx,
+                echo_test: false,
+            },
+        );
 
         let welcome = Welcome {
             your_id: id,
@@ -194,6 +204,12 @@ impl State {
             ClientMsg::KickClient { client, reason } => self.kick(id, client, reason),
             ClientMsg::SetClientGroup { client, group } => self.set_group(id, client, group),
             ClientMsg::UsePrivilegeKey { key } => self.use_privilege_key(id, &key),
+            ClientMsg::SetEchoTest { on } => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    s.echo_test = on;
+                }
+                Ok(())
+            }
             ClientMsg::SetVoiceState { muted, deafened } => {
                 self.update_client(id, |c| {
                     c.muted = muted;
@@ -449,7 +465,11 @@ impl State {
 
     /// Connections that should receive voice from `id`, or `None` if `id` may not talk.
     pub fn voice_targets(&self, id: ClientId) -> Option<Vec<quinn::Connection>> {
-        let me = &self.sessions.get(&id)?.info;
+        let session = self.sessions.get(&id)?;
+        if session.echo_test {
+            return Some(vec![session.conn.clone()]);
+        }
+        let me = &session.info;
         if me.muted || !self.permissions(id).contains(Permissions::TALK) {
             return None;
         }

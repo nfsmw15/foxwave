@@ -347,6 +347,16 @@ input[type="range"] {
   flex: 1;
   height: 12px;
 }
+.test-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.test-row span {
+  color: var(--muted);
+  font-size: 13px;
+}
 .toggle-test {
   white-space: nowrap;
 }

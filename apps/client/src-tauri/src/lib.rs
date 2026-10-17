@@ -159,6 +159,8 @@ pub struct App {
     audio: Mutex<Option<AudioEngine>>,
     /// Microphone test active; reapplied when the engine restarts.
     loopback: AtomicBool,
+    /// Server echo test active for the current connection.
+    echo_test: AtomicBool,
     speaking: Mutex<HashMap<ClientId, Instant>>,
 }
 
@@ -190,6 +192,7 @@ impl App {
             generation: AtomicU64::new(0),
             audio: Mutex::new(None),
             loopback: AtomicBool::new(false),
+            echo_test: AtomicBool::new(false),
             speaking: Mutex::new(HashMap::new()),
         })
     }
@@ -275,6 +278,7 @@ impl App {
                     engine.set_user_volume(id, v);
                 }
                 engine.set_loopback(self.loopback.load(Ordering::Relaxed));
+                engine.set_echo_test(self.echo_test.load(Ordering::Relaxed));
                 *self.audio.lock().unwrap() = Some(engine);
             }
             Err(e) => {
@@ -314,6 +318,7 @@ impl App {
         }
         self.save_settings_file();
 
+        self.echo_test.store(false, Ordering::Relaxed);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let w = connected.welcome;
         *self.conn.lock().unwrap() = Some(Active {
@@ -640,6 +645,20 @@ fn set_loopback(app: AppState, on: bool) {
     }
 }
 
+#[tauri::command]
+fn set_echo_test(app: AppState, on: bool) -> Result<(), String> {
+    if app.conn.lock().unwrap().is_none() {
+        app.echo_test.store(false, Ordering::Relaxed);
+        return if on { Err("Nicht verbunden".into()) } else { Ok(()) };
+    }
+    app.send(ClientMsg::SetEchoTest { on })?;
+    app.echo_test.store(on, Ordering::Relaxed);
+    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+        audio.set_echo_test(on);
+    }
+    Ok(())
+}
+
 /// Opens the audio devices without a connection so the settings dialog can show the input level.
 #[tauri::command]
 fn audio_preview(app: AppState, on: bool) {
@@ -698,6 +717,7 @@ pub fn run() {
             set_ptt,
             set_user_volume,
             set_loopback,
+            set_echo_test,
             audio_preview
         ])
         .run(tauri::generate_context!())

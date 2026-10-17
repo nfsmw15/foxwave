@@ -119,6 +119,8 @@ struct Controls {
     transmitting: AtomicBool,
     /// Play encoded frames locally instead of sending them (microphone test).
     loopback: AtomicBool,
+    /// Server echo test: send even while muted.
+    echo_test: AtomicBool,
     running: AtomicBool,
 }
 
@@ -250,6 +252,7 @@ impl AudioEngine {
             input_level_db: AtomicF32::new(-100.0),
             transmitting: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
+            echo_test: AtomicBool::new(false),
             running: AtomicBool::new(true),
         });
         let playback = Arc::new(Mutex::new(Playback::default()));
@@ -321,6 +324,11 @@ impl AudioEngine {
         if let Some(s) = pb.speakers.get_mut(&id) {
             s.volume = volume;
         }
+    }
+
+    /// Server echo test: frames are sent even while muted; the server returns them to us only.
+    pub fn set_echo_test(&self, on: bool) {
+        self.controls.echo_test.store(on, Ordering::Relaxed);
     }
 
     pub fn set_ptt(&self, pressed: bool) {
@@ -590,8 +598,9 @@ fn encoder_loop<F>(
             }
         };
         let loopback = controls.loopback.load(Ordering::Relaxed);
-        // Muting must not silence the microphone test.
-        let sending = wants && (loopback || !controls.muted.load(Ordering::Relaxed));
+        // Muting must not silence the microphone tests.
+        let testing = loopback || controls.echo_test.load(Ordering::Relaxed);
+        let sending = wants && (testing || !controls.muted.load(Ordering::Relaxed));
         controls.transmitting.store(sending, Ordering::Relaxed);
 
         if sending || was_sending {

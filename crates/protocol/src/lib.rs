@@ -147,6 +147,10 @@ pub enum ClientMsg {
     Ping {
         nonce: u64,
     },
+    /// Microphone test: the server sends your voice back to you only.
+    SetEchoTest {
+        on: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

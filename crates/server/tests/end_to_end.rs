@@ -309,3 +309,38 @@ async fn identity_keeps_group_across_reconnects() {
     let me = again.welcome.clients.iter().find(|x| x.id == again.welcome.your_id).unwrap();
     assert_eq!(me.group, 1);
 }
+
+#[tokio::test]
+async fn echo_test_returns_voice_only_to_sender() {
+    let server = start_server().await;
+    let mut a = join(&server, "tester").await;
+    let mut b = join(&server, "nachbar").await;
+    let a_id = a.welcome.your_id;
+
+    a.session.send(ClientMsg::SetEchoTest { on: true }).unwrap();
+    // Ping round trip guarantees the flag is set before voice is sent.
+    a.session.send(ClientMsg::Ping { nonce: 1 }).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Pong { nonce: 1 })).await;
+
+    a.session.send_voice(1, 0, b"echo").unwrap();
+    let packet = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Voice(p) = a.events.recv().await.unwrap() {
+                return p;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((packet.from, &packet.payload[..]), (a_id, &b"echo"[..]));
+
+    let leaked = timeout(Duration::from_millis(300), async {
+        loop {
+            if let Event::Voice(p) = b.events.recv().await.unwrap() {
+                return p;
+            }
+        }
+    })
+    .await;
+    assert!(leaked.is_err(), "neighbour heard the echo test");
+}
