@@ -52,8 +52,6 @@ export function ChannelDialog(p: {
   parent: number | null;
   parentName?: string;
   edit?: ChannelInfo;
-  /** Names of the other channels on the same level (spacers need unique names). */
-  siblingNames: string[];
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
@@ -63,20 +61,8 @@ export function ChannelDialog(p: {
   const [removePassword, setRemovePassword] = useState(false);
   const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
   const [icon, setIcon] = useState<Icon>(p.edit?.icon ?? "Default");
-  const existingSpacer = p.edit ? parseSpacer(p.edit.name) : null;
-  const [kind, setKind] = useState<"channel" | "spacer">(existingSpacer ? "spacer" : "channel");
-  const [align, setAlign] = useState<SpacerAlign>(existingSpacer?.align ?? "center");
-  const [spacerText, setSpacerText] = useState(existingSpacer?.text ?? "");
-  const unchangedSpacer = existingSpacer && existingSpacer.align === align && existingSpacer.text === spacerText;
-  const effectiveName =
-    kind === "channel"
-      ? name
-      : unchangedSpacer
-        ? p.edit!.name
-        : spacerName(align, align === "repeat" ? spacerText || "─" : spacerText || " ", p.siblingNames);
 
   const submit = () => {
-    const name = effectiveName;
     if (!name.trim()) return;
     if (p.edit) {
       p.onSubmit({
@@ -96,67 +82,21 @@ export function ChannelDialog(p: {
   };
 
   const title = p.edit
-    ? existingSpacer
-      ? `Trenner „${existingSpacer.text.trim() || "Linie"}“ bearbeiten`
-      : `Kanal „${p.edit.name}“ bearbeiten`
+    ? `Kanal „${p.edit.name}“ bearbeiten`
     : p.parentName
       ? `Unterkanal in „${p.parentName}“`
       : "Kanal erstellen";
 
   return (
     <Modal title={title} onClose={p.onClose}>
-      <div className="radios">
-        <label className="check">
-          <input type="radio" checked={kind === "channel"} onChange={() => setKind("channel")} />
-          Kanal
-        </label>
-        <label className="check">
-          <input type="radio" checked={kind === "spacer"} onChange={() => setKind("spacer")} />
-          Trenner (Spacer)
-        </label>
-      </div>
-      {kind === "spacer" ? (
-        <>
-          <div className="grid">
-            <label>
-              Ausrichtung
-              <select value={align} onChange={(e) => setAlign(e.target.value as SpacerAlign)}>
-                <option value="left">Links</option>
-                <option value="center">Mitte</option>
-                <option value="right">Rechts</option>
-                <option value="repeat">Wiederholen (Linie)</option>
-              </select>
-            </label>
-            <label>
-              {align === "repeat" ? "Zeichen, z. B. ─ oder ·" : "Text"}
-              <input
-                autoFocus
-                maxLength={align === "repeat" ? 4 : 48}
-                value={spacerText}
-                onChange={(e) => setSpacerText(e.target.value)}
-              />
-            </label>
-          </div>
-          <div className="spacer-preview">
-            <SpacerLine align={align} text={align === "repeat" ? spacerText || "─" : spacerText} />
-          </div>
-          <p className="hint">
-            Trenner gliedern die Kanalliste und funktionieren sonst wie normale Kanäle. Wer niemanden hineinlassen
-            will, setzt ein Passwort.
-          </p>
-        </>
-      ) : (
-        <label>
-          Name
-          <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
-        </label>
-      )}
-      {kind === "channel" && (
-        <label>
-          Thema
-          <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
-        </label>
-      )}
+      <label>
+        Name
+        <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <label>
+        Thema
+        <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
+      </label>
       <label>
         {p.edit?.has_password ? "Neues Passwort (leer = unverändert)" : "Passwort (optional)"}
         <input
@@ -177,19 +117,11 @@ export function ChannelDialog(p: {
         <legend>Audioqualität</legend>
         <div className="radios">
           <label className="check">
-            <input
-              type="radio"
-              checked={codec.kind === "Voice"}
-              onChange={() => setCodec({ ...codec, kind: "Voice" })}
-            />
+            <input type="radio" checked={codec.kind === "Voice"} onChange={() => setCodec({ ...codec, kind: "Voice" })} />
             Sprache
           </label>
           <label className="check">
-            <input
-              type="radio"
-              checked={codec.kind === "Music"}
-              onChange={() => setCodec({ ...codec, kind: "Music" })}
-            />
+            <input type="radio" checked={codec.kind === "Music"} onChange={() => setCodec({ ...codec, kind: "Music" })} />
             Musik
           </label>
         </div>
@@ -210,16 +142,81 @@ export function ChannelDialog(p: {
             : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
         </p>
       </fieldset>
-      {kind === "channel" && (
-        <fieldset>
-          <legend>Icon</legend>
-          <IconPicker value={icon} fallback="channel" onChange={setIcon} />
-        </fieldset>
-      )}
+      <fieldset>
+        <legend>Icon</legend>
+        <IconPicker value={icon} fallback="channel" onChange={setIcon} />
+      </fieldset>
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
-        <button className="primary" disabled={!effectiveName.trim()} onClick={submit}>
+        <button className="primary" disabled={!name.trim()} onClick={submit}>
           {p.edit ? "Speichern" : "Erstellen"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+const ALIGNMENTS: [SpacerAlign, string][] = [
+  ["center", "Mitte"],
+  ["left", "Links"],
+  ["right", "Rechts"],
+  ["repeat", "Linie"],
+];
+
+/** Inserting or editing a spacer (separator line in the channel list). */
+export function SpacerDialog(p: {
+  parent: number | null;
+  edit?: ChannelInfo;
+  /** Names of the other channels on the same level (spacer names must be unique). */
+  siblingNames: string[];
+  onSubmit: (msg: ClientMsg) => void;
+  onClose: () => void;
+}) {
+  const existing = p.edit ? parseSpacer(p.edit.name) : null;
+  const [align, setAlign] = useState<SpacerAlign>(existing?.align ?? "center");
+  const [text, setText] = useState(existing?.text ?? "");
+  const shown = align === "repeat" ? text || "─" : text;
+
+  const submit = () => {
+    const unchanged = existing && existing.align === align && existing.text === text;
+    const name = unchanged ? p.edit!.name : spacerName(align, align === "repeat" ? shown : text || " ", p.siblingNames);
+    if (p.edit) {
+      if (!unchanged)
+        p.onSubmit({ EditChannel: { channel: p.edit.id, name, topic: null, password: null, codec: null, icon: null } });
+    } else {
+      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic: "", password: null, codec: DEFAULT_CODEC, icon: "Default" } });
+    }
+    p.onClose();
+  };
+
+  return (
+    <Modal title={p.edit ? "Trenner bearbeiten" : "Trenner einfügen"} onClose={p.onClose}>
+      <label>
+        {align === "repeat" ? "Zeichen (wird über die ganze Breite wiederholt)" : "Text"}
+        <input
+          autoFocus
+          maxLength={align === "repeat" ? 4 : 48}
+          value={text}
+          placeholder={align === "repeat" ? "─" : "z. B. Gaming"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && submit()}
+        />
+      </label>
+      <div className="radios">
+        {ALIGNMENTS.map(([value, label]) => (
+          <label key={value} className="check">
+            <input type="radio" checked={align === value} onChange={() => setAlign(value)} />
+            {label}
+          </label>
+        ))}
+      </div>
+      <div className="spacer-preview" title="Vorschau">
+        <SpacerLine align={align} text={shown || "\u00a0"} />
+      </div>
+      <div className="actions">
+        <button onClick={p.onClose}>Abbrechen</button>
+        <button className="primary" onClick={submit}>
+          {p.edit ? "Speichern" : "Einfügen"}
         </button>
       </div>
     </Modal>

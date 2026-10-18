@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -406,6 +406,19 @@ pub enum ClientMsg {
         id: u32,
     },
     SetInstanceSettings(InstanceSettings),
+    /// A new one-time key to add another instance admin.
+    CreateInstanceKey,
+    /// Revokes another admin's instance rights (not your own).
+    RemoveInstanceAdmin {
+        uid: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceAdminInfo {
+    pub uid: String,
+    /// Nickname when the rights were claimed.
+    pub name: String,
 }
 
 /// What the instance admin allows a virtual server and its admins.
@@ -642,6 +655,11 @@ pub enum ServerMsg {
     VServerList {
         vservers: Vec<VServerInfo>,
         settings: InstanceSettings,
+        admins: Vec<InstanceAdminInfo>,
+    },
+    /// Reply to `CreateInstanceKey`.
+    InstanceKey {
+        key: String,
     },
     VServerAdminKey {
         id: u32,

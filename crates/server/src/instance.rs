@@ -24,6 +24,9 @@ pub struct InstanceData {
     pub next_id: u32,
     /// uids with instance admin rights.
     pub admins: HashSet<String>,
+    /// Nickname of each admin when they claimed the rights (for display).
+    #[serde(default)]
+    pub admin_names: std::collections::HashMap<String, String>,
     /// One-time key to become instance admin, while nobody is.
     pub instance_key: Option<String>,
     pub settings: InstanceSettings,
@@ -35,6 +38,7 @@ impl InstanceData {
             next_id: first.id + 1,
             vservers: vec![first],
             admins: HashSet::new(),
+            admin_names: Default::default(),
             instance_key: None,
             settings: InstanceSettings {
                 max_connections_per_ip: 4,
@@ -58,10 +62,10 @@ impl InstanceData {
         Ok(())
     }
 
-    /// The instance key, created while no instance admin exists.
+    /// The instance key, created while no instance admin exists. (A key an
+    /// admin created to invite another admin is kept but not returned.)
     pub fn ensure_instance_key(&mut self) -> Option<String> {
         if !self.admins.is_empty() {
-            self.instance_key = None;
             return None;
         }
         Some(

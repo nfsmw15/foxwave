@@ -1,4 +1,4 @@
-//! Tray icon with live state: a red dot for unread messages, a green dot
+//! Tray icon with live state: an orange dot for unread messages, a green dot
 //! while transmitting (red while muted), grey while disconnected.
 //!
 //! On Linux the icon is a StatusNotifierItem (via `ksni`), because the
@@ -17,6 +17,8 @@ const BLUE: [u8; 3] = [79, 140, 255];
 const GREY: [u8; 3] = [110, 118, 135];
 const GREEN: [u8; 3] = [60, 207, 122];
 const RED: [u8; 3] = [239, 91, 91];
+/// Unread marker; orange so it isn't mistaken for the red "mic off" dot.
+const ORANGE: [u8; 3] = [255, 159, 28];
 const OUTLINE: [u8; 3] = [22, 24, 29];
 
 /// Draws the icon as RGBA, `size`×`size` pixels.
@@ -78,7 +80,7 @@ pub fn draw_rgba(size: u32, state: TrayState) -> Vec<u8> {
         dot(n * 0.24, n * 0.76, if state.muted { RED } else { GREEN });
     }
     if state.unread {
-        dot(n * 0.76, n * 0.24, RED);
+        dot(n * 0.76, n * 0.24, ORANGE);
     }
     px
 }

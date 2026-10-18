@@ -102,9 +102,19 @@ impl Shared {
                 quota: e.quota,
             })
             .collect();
+        let mut admins: Vec<InstanceAdminInfo> = data
+            .admins
+            .iter()
+            .map(|uid| InstanceAdminInfo {
+                uid: uid.clone(),
+                name: data.admin_names.get(uid).cloned().unwrap_or_default(),
+            })
+            .collect();
+        admins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         ServerMsg::VServerList {
             vservers,
             settings: data.settings,
+            admins,
         }
     }
 }
@@ -479,6 +489,8 @@ fn is_instance_request(msg: &ClientMsg) -> bool {
             | ClientMsg::DeleteVServer { .. }
             | ClientMsg::CreateVServerAdminKey { .. }
             | ClientMsg::SetInstanceSettings(_)
+            | ClientMsg::CreateInstanceKey
+            | ClientMsg::RemoveInstanceAdmin { .. }
     )
 }
 
@@ -504,6 +516,8 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             return deny(ErrorCode::NotFound, "Ungültiger Instanz-Schlüssel");
         }
         data.admins.insert(uid.to_string());
+        let name = vs.state.lock().nickname(id);
+        data.admin_names.insert(uid.to_string(), name);
         data.instance_key = None;
         shared.save_instance(&data);
         drop(data);
@@ -650,6 +664,27 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             };
             let key = v.state.lock().create_admin_key(&actor);
             vs.state.lock().reply(id, ServerMsg::VServerAdminKey { id: target, key });
+        }
+        ClientMsg::CreateInstanceKey => {
+            // Replaces an unused earlier key, so at most one is ever valid.
+            let key = hex::encode(rand::random::<[u8; 20]>());
+            data.instance_key = Some(key.clone());
+            shared.save_instance(&data);
+            vs.state.lock().reply(id, ServerMsg::InstanceKey { key });
+        }
+        ClientMsg::RemoveInstanceAdmin { uid: target } => {
+            if target == uid {
+                return deny(ErrorCode::InvalidRequest, "Eigene Instanz-Rechte kann man nicht selbst entfernen");
+            }
+            if !data.admins.remove(&target) {
+                return deny(ErrorCode::NotFound, "Kein Instanz-Admin");
+            }
+            data.admin_names.remove(&target);
+            shared.save_instance(&data);
+            for v in shared.vservers.read().values() {
+                v.state.lock().revoke_instance_admin(&target);
+            }
+            tracing::warn!(by = uid, removed = target, "instance admin removed");
         }
         ClientMsg::SetInstanceSettings(settings) => {
             if !(1..=MAX_CONFIGURABLE_CONNECTIONS_PER_IP).contains(&settings.max_connections_per_ip) {

@@ -19,7 +19,16 @@ import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
-import { BanDialog, BanListDialog, ChannelDialog, PromptDialog, ServerSettingsDialog, VolumeDialog } from "./Dialogs";
+import {
+  BanDialog,
+  BanListDialog,
+  ChannelDialog,
+  PromptDialog,
+  ServerSettingsDialog,
+  SpacerDialog,
+  VolumeDialog,
+} from "./Dialogs";
+import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { iconArrived, iconUploaded } from "./icons";
 import { GroupsDialog } from "./Groups";
@@ -27,7 +36,7 @@ import { configureSounds, sounds } from "./sounds";
 import { channelPath, FavoritesDialog, findChannelByPath } from "./Favorites";
 import { appendHistory, loadHistory } from "./history";
 import { InstanceDialog } from "./Instance";
-import type { InstanceSettings, VServerInfo } from "./api";
+import type { InstanceAdminInfo, InstanceSettings, VServerInfo } from "./api";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -64,6 +73,7 @@ type Dialog =
   | { kind: "connect" }
   | { kind: "settings" }
   | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
+  | { kind: "spacer"; parent: number | null; edit?: ChannelInfo }
   | { kind: "prompt"; title: string; label: string; secret?: boolean; onOk: (v: string) => void }
   | { kind: "volume"; client: ClientInfo }
   | { kind: "ban"; client: ClientInfo }
@@ -104,6 +114,8 @@ export default function App() {
   const [vservers, setVservers] = useState<VServerInfo[] | null>(null);
   const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
   const [vserverKey, setVserverKey] = useState<{ id: number; key: string } | null>(null);
+  const [instanceAdmins, setInstanceAdmins] = useState<InstanceAdminInfo[]>([]);
+  const [instanceKey, setInstanceKey] = useState<string | null>(null);
   const connectionRef = useRef<ConnectionState>({ state: "disconnected" });
 
   const snapRef = useRef(snap);
@@ -168,7 +180,9 @@ export default function App() {
       vservers: (v) => {
         setVservers(v.vservers);
         setInstanceSettings(v.settings);
+        setInstanceAdmins(v.admins);
       },
+      instanceKey: setInstanceKey,
       vserverKey: setVserverKey,
       poke: (p) => {
         sounds.poke();
@@ -281,8 +295,14 @@ export default function App() {
       });
     if (snap.perms.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => setDialog({ kind: "channel", parent: ch.id }) });
+    const isSpacer = parseSpacer(ch.name) !== null;
+    if (snap.perms.create_channel)
+      items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: ch.parent }) });
     if (snap.perms.edit_channel)
-      items.push({ label: "Bearbeiten …", action: () => setDialog({ kind: "channel", parent: ch.parent, edit: ch }) });
+      items.push({
+        label: isSpacer ? "Trenner bearbeiten …" : "Bearbeiten …",
+        action: () => setDialog({ kind: isSpacer ? "spacer" : "channel", parent: ch.parent, edit: ch }),
+      });
     if (snap.perms.delete_channel)
       items.push({
         label: "Löschen",
@@ -378,13 +398,16 @@ export default function App() {
         action: () => {
           setVservers(null);
           setVserverKey(null);
+          setInstanceKey(null);
           setDialog({ kind: "instance" });
           run(api.send("ListVServers"));
         },
       });
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
-    if (snap.perms.create_channel)
+    if (snap.perms.create_channel) {
       items.push({ label: "Kanal erstellen …", action: () => setDialog({ kind: "channel", parent: null }) });
+      items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: null }) });
+    }
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste", action: openBanList });
@@ -662,6 +685,14 @@ export default function App() {
           parent={dialog.parent}
           edit={dialog.edit}
           parentName={snap.channels.find((c) => c.id === dialog.parent)?.name}
+          onClose={() => setDialog(null)}
+          onSubmit={(msg) => run(api.send(msg))}
+        />
+      )}
+      {dialog?.kind === "spacer" && (
+        <SpacerDialog
+          parent={dialog.parent}
+          edit={dialog.edit}
           siblingNames={snap.channels
             .filter((c) => c.parent === dialog.parent && c.id !== dialog.edit?.id)
             .map((c) => c.name)}
@@ -683,6 +714,9 @@ export default function App() {
           vservers={vservers}
           settings={instanceSettings}
           createdKey={vserverKey}
+          admins={instanceAdmins}
+          instanceKey={instanceKey}
+          myUid={snap.clients.find((c) => c.id === snap.my_id)?.uid ?? ""}
           host={snap.address.split("/")[0]}
           onSend={(msg) => run(api.send(msg))}
           onClose={() => setDialog(null)}

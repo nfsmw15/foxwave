@@ -141,6 +141,11 @@ export interface VServerInfo {
   quota: VServerQuota;
 }
 
+export interface InstanceAdminInfo {
+  uid: string;
+  name: string;
+}
+
 export interface InstanceSettings {
   max_connections_per_ip: number;
 }
@@ -285,7 +290,9 @@ export type ClientMsg =
   | { UpdateVServer: { id: number; name: string | null; enabled: boolean | null; quota: VServerQuota | null } }
   | { DeleteVServer: { id: number } }
   | { CreateVServerAdminKey: { id: number } }
-  | { SetInstanceSettings: InstanceSettings };
+  | { SetInstanceSettings: InstanceSettings }
+  | "CreateInstanceKey"
+  | { RemoveInstanceAdmin: { uid: string } };
 
 export interface BanInfo {
   id: number;
@@ -340,7 +347,8 @@ export interface Handlers {
   connection: (state: ConnectionState) => void;
   ping: (ms: number) => void;
   poke: (p: { from: number; from_name: string; message: string }) => void;
-  vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings }) => void;
+  vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }) => void;
+  instanceKey: (key: string) => void;
   vserverKey: (k: { id: number; key: string }) => void;
 }
 
@@ -361,7 +369,10 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<ConnectionState>("connection", (e) => h.connection(e.payload)),
     listen<number>("ping", (e) => h.ping(e.payload)),
     listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke(e.payload)),
-    listen<{ vservers: VServerInfo[]; settings: InstanceSettings }>("vservers", (e) => h.vservers(e.payload)),
+    listen<{ vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }>("vservers", (e) =>
+      h.vservers(e.payload),
+    ),
+    listen<string>("instance-key", (e) => h.instanceKey(e.payload)),
     listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
   ]);
   return () => offs.forEach((off) => off());

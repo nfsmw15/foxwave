@@ -732,6 +732,8 @@ textarea {
   text-overflow: clip;
 }
 .spacer-preview {
+  min-height: 30px;
+  align-items: center;
   border: 1px dashed var(--border);
   border-radius: 6px;
   padding: 6px 10px;
@@ -753,4 +755,20 @@ textarea {
 }
 .status-icon.warn {
   color: var(--warn);
+}
+
+.admin-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.admin-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
 }

@@ -123,6 +123,14 @@ fn is_deceptive(c: char) -> bool {
         | '\u{E0000}'..='\u{E007F}')
 }
 
+/// Comparison key for names: lookalike characters from any script map to the
+/// same key (Unicode TS #39 skeleton), case-insensitively. "Admin", "admin"
+/// and "Аdmin" (Cyrillic А) all compare equal.
+pub fn name_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    unicode_security::skeleton(&lower).collect::<String>().to_lowercase()
+}
+
 pub fn clean_name(name: &str, max: usize) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
@@ -259,6 +267,22 @@ impl State {
         }
     }
 
+    /// Takes instance rights from every session of that identity on this server.
+    pub fn revoke_instance_admin(&mut self, uid: &str) {
+        let ids: Vec<ClientId> = self
+            .sessions
+            .values_mut()
+            .filter(|s| s.info.uid == uid && s.instance_admin)
+            .map(|s| {
+                s.instance_admin = false;
+                s.info.id
+            })
+            .collect();
+        for id in ids {
+            self.send_to(id, ServerMsg::InstanceAdmin(false));
+        }
+    }
+
     /// Applies the instance's limits, lowering channels above the codec quality cap.
     pub fn set_quota(&mut self, quota: VServerQuota) {
         self.quota = quota;
@@ -387,7 +411,10 @@ impl State {
     }
 
     fn unique_nickname(&self, wanted: &str) -> String {
-        let taken = |n: &str| self.sessions.values().any(|s| s.info.nickname == n);
+        let taken = |n: &str| {
+            let key = name_key(n);
+            self.sessions.values().any(|s| name_key(&s.info.nickname) == key)
+        };
         if !taken(wanted) {
             return wanted.to_string();
         }
@@ -558,7 +585,9 @@ impl State {
             | ClientMsg::UpdateVServer { .. }
             | ClientMsg::DeleteVServer { .. }
             | ClientMsg::CreateVServerAdminKey { .. }
-            | ClientMsg::SetInstanceSettings(_) => deny(ErrorCode::InvalidRequest, "Nicht unterstützt"),
+            | ClientMsg::SetInstanceSettings(_)
+            | ClientMsg::CreateInstanceKey
+            | ClientMsg::RemoveInstanceAdmin { .. } => deny(ErrorCode::InvalidRequest, "Nicht unterstützt"),
             ClientMsg::SendText { target, text } => self.send_text(id, target, text),
             ClientMsg::CreateChannel {
                 parent,
@@ -782,7 +811,7 @@ impl State {
         self.db
             .channels
             .values()
-            .any(|c| c.parent == parent && Some(c.id) != except && c.name.eq_ignore_ascii_case(name))
+            .any(|c| c.parent == parent && Some(c.id) != except && name_key(&c.name) == name_key(name))
     }
 
     /// Depth of a channel: 1 for top level. Bounded by the channel count, so
@@ -1169,7 +1198,7 @@ impl State {
         self.db
             .groups
             .values()
-            .any(|g| Some(g.id) != except && g.name.eq_ignore_ascii_case(name))
+            .any(|g| Some(g.id) != except && name_key(&g.name) == name_key(name))
     }
 
     fn create_group(&mut self, id: ClientId, name: String, permissions: Permissions) -> Reply {
@@ -1476,6 +1505,14 @@ mod tests {
             assert!(clean_name(bad, 32).is_none(), "{bad:?}");
         }
         assert!(clean_name(&"x".repeat(33), 32).is_none());
+    }
+
+    #[test]
+    fn lookalike_names_share_a_key() {
+        assert_eq!(name_key("Admin"), name_key("admin"));
+        assert_eq!(name_key("Admin"), name_key("\u{0410}dmin"), "Cyrillic A");
+        assert_eq!(name_key("Paypal"), name_key("Pаypаl"), "Cyrillic a");
+        assert_ne!(name_key("Anna"), name_key("Anne"));
     }
 
     #[test]

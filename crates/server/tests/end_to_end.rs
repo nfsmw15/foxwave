@@ -1914,3 +1914,55 @@ async fn instance_request_floods_are_rate_limited() {
     let reason = next_disconnect(&mut c.events).await;
     assert!(reason.contains("flooding"), "{reason}");
 }
+
+#[tokio::test]
+async fn lookalike_nicknames_get_a_suffix() {
+    let server = start_server().await;
+    let _real = join(&server, "Admin").await;
+    let fake = join(&server, "\u{0410}dmin").await; // Cyrillic А
+    let me = fake.welcome.clients.iter().find(|c| c.id == fake.welcome.your_id).unwrap();
+    assert_eq!(me.nickname, "\u{0410}dmin1");
+    let lower = join(&server, "admin").await;
+    let me = lower.welcome.clients.iter().find(|c| c.id == lower.welcome.your_id).unwrap();
+    assert_ne!(me.nickname, "admin", "case-insensitive too");
+}
+
+#[tokio::test]
+async fn instance_admins_can_be_added_and_removed() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    boss.session.send(ClientMsg::CreateInstanceKey).unwrap();
+    let ServerMsg::InstanceKey { key } = expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::InstanceKey { .. })).await
+    else {
+        unreachable!()
+    };
+    let second_id = test_identity();
+    let mut second = connect(&server.addr, "zweiter", &second_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    second.session.send(ClientMsg::UseInstanceKey { key: key.clone() }).unwrap();
+    expect_msg(&mut second.events, |m| matches!(m, ServerMsg::InstanceAdmin(true))).await;
+
+    boss.session.send(ClientMsg::ListVServers).unwrap();
+    let ServerMsg::VServerList { admins, .. } =
+        expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::VServerList { admins, .. } if admins.len() == 2)).await
+    else {
+        unreachable!()
+    };
+    let second_uid = admins.iter().find(|a| a.name == "zweiter").expect("listed with name").uid.clone();
+    assert_eq!(second_uid, second_id.uid());
+
+    // Nobody can remove themselves, so an instance can't lose its last admin by accident.
+    second.session.send(ClientMsg::RemoveInstanceAdmin { uid: second_uid.clone() }).unwrap();
+    expect_msg(&mut second.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // Removal takes effect immediately, also for the online session.
+    boss.session.send(ClientMsg::RemoveInstanceAdmin { uid: second_uid }).unwrap();
+    expect_msg(&mut second.events, |m| matches!(m, ServerMsg::InstanceAdmin(false))).await;
+    second.session.send(ClientMsg::ListVServers).unwrap();
+    expect_msg(&mut second.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    // The used key is gone.
+    let mut third = join(&server, "dritter").await;
+    third.session.send(ClientMsg::UseInstanceKey { key }).unwrap();
+    expect_msg(&mut third.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+}

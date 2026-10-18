@@ -125,6 +125,7 @@ struct Notice {
 struct VServerListEvent {
     vservers: Vec<VServerInfo>,
     settings: InstanceSettings,
+    admins: Vec<InstanceAdminInfo>,
 }
 
 #[derive(Clone, Serialize)]
@@ -780,11 +781,21 @@ impl App {
                 a.instance_admin = yes;
                 if yes {
                     self.notice("info", "Du bist jetzt Instanz-Admin (Rechtsklick auf den Server: „Instanz verwalten“)");
+                } else {
+                    self.notice("info", "Deine Instanz-Admin-Rechte wurden entfernt");
                 }
             }
-            ServerMsg::VServerList { vservers, settings } => {
+            ServerMsg::VServerList {
+                vservers,
+                settings,
+                admins,
+            } => {
                 changed = false;
-                self.emit("vservers", VServerListEvent { vservers, settings });
+                self.emit("vservers", VServerListEvent { vservers, settings, admins });
+            }
+            ServerMsg::InstanceKey { key } => {
+                changed = false;
+                self.emit("instance-key", key);
             }
             ServerMsg::VServerAdminKey { id, key } => {
                 changed = false;

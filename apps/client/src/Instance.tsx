@@ -1,6 +1,6 @@
 // Instance administration: virtual servers, their quotas and instance settings.
 import { useEffect, useState } from "react";
-import type { ClientMsg, InstanceSettings, VServerInfo, VServerQuota } from "./api";
+import type { ClientMsg, InstanceAdminInfo, InstanceSettings, VServerInfo, VServerQuota } from "./api";
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
@@ -17,6 +17,10 @@ export function InstanceDialog(p: {
   vservers: VServerInfo[] | null;
   settings: InstanceSettings | null;
   createdKey: { id: number; key: string } | null;
+  admins: InstanceAdminInfo[];
+  /** A freshly created key to invite another instance admin. */
+  instanceKey: string | null;
+  myUid: string;
   /** Host part of the current address, to show full addresses. */
   host: string;
   onSend: (msg: ClientMsg) => void;
@@ -66,6 +70,9 @@ export function InstanceDialog(p: {
         </div>
       )}
       {p.settings && <InstanceSettingsForm settings={p.settings} onSend={p.onSend} />}
+      {p.vservers !== null && (
+        <InstanceAdmins admins={p.admins} instanceKey={p.instanceKey} myUid={p.myUid} onSend={p.onSend} />
+      )}
       <div className="actions">
         <button className="primary" onClick={p.onClose}>
           Schließen
@@ -243,6 +250,61 @@ function InstanceSettingsForm(p: { settings: InstanceSettings; onSend: (msg: Cli
           Übernehmen
         </button>
       </div>
+    </fieldset>
+  );
+}
+
+function InstanceAdmins(p: {
+  admins: InstanceAdminInfo[];
+  instanceKey: string | null;
+  myUid: string;
+  onSend: (msg: ClientMsg) => void;
+}) {
+  const [confirm, setConfirm] = useState<string | null>(null);
+  return (
+    <fieldset>
+      <legend>Instanz-Admins</legend>
+      <ul className="admin-list">
+        {p.admins.map((a) => (
+          <li key={a.uid}>
+            <span title={a.uid}>
+              {a.name || "(unbekannt)"} <span className="hint mono">{a.uid.slice(0, 8)}…</span>
+              {a.uid === p.myUid && <span className="hint"> (du)</span>}
+            </span>
+            {a.uid !== p.myUid &&
+              (confirm === a.uid ? (
+                <span className="actions" style={{ margin: 0 }}>
+                  <button className="small" onClick={() => setConfirm(null)}>
+                    Abbrechen
+                  </button>
+                  <button
+                    className="small danger"
+                    onClick={() => {
+                      p.onSend({ RemoveInstanceAdmin: { uid: a.uid } });
+                      setConfirm(null);
+                    }}
+                  >
+                    Rechte entfernen
+                  </button>
+                </span>
+              ) : (
+                <button className="small" onClick={() => setConfirm(a.uid)}>
+                  Entfernen …
+                </button>
+              ))}
+          </li>
+        ))}
+      </ul>
+      <div className="actions" style={{ justifyContent: "flex-start" }}>
+        <button onClick={() => p.onSend("CreateInstanceKey")}>Instanz-Schlüssel erzeugen</button>
+        <span className="hint">für einen weiteren Hauptadmin, gilt einmal</span>
+      </div>
+      {p.instanceKey && (
+        <div className="created-key">
+          <span className="mono">{p.instanceKey}</span>
+          <CopyButton text={p.instanceKey} />
+        </div>
+      )}
     </fieldset>
   );
 }

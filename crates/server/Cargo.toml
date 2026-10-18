@@ -24,6 +24,7 @@ clap.workspace = true
 argon2.workspace = true
 subtle.workspace = true
 parking_lot.workspace = true
+unicode-security.workspace = true
 
 [dev-dependencies]
 voicechat-client-core.workspace = true
