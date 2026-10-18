@@ -1785,10 +1785,18 @@ async fn instance_admin_outranks_vserver_admins_and_can_disable_and_delete() {
         unreachable!()
     };
     assert!(vservers[0].slug.is_empty());
-    let parked = std::fs::read_dir(server.dir.0.join("vservers"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .any(|e| e.file_name().to_string_lossy().starts_with(&format!("deleted-{vid}-")));
+    // The data is moved aside in the background.
+    let mut parked = false;
+    for _ in 0..20 {
+        parked = std::fs::read_dir(server.dir.0.join("vservers"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(&format!("deleted-{vid}-")));
+        if parked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(parked, "deleted server data is kept aside");
 }
 
@@ -1847,4 +1855,85 @@ async fn existing_single_server_data_is_migrated() {
     tokio::spawn(server.run());
     let c = connect(&addr, "x", &test_identity(), Some(&fp), None).await.unwrap();
     assert_eq!(c.welcome.server.name, "Mein alter Server");
+}
+
+#[tokio::test]
+async fn vserver_admins_cannot_exceed_the_client_quota() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let quota = VServerQuota { max_clients: 2, ..VServerQuota::default() };
+    let (_, key) = create_vserver(&mut boss, "eng", quota).await;
+    // Two admins (the most the quota allows) fill the server...
+    let mut admins = Vec::new();
+    for i in 0..2 {
+        let id = test_identity();
+        let mut c = connect(&at(&server, "eng"), &format!("a{i}"), &id, Some(&server.fingerprint), None)
+            .await
+            .unwrap();
+        if i == 0 {
+            c.session.send(ClientMsg::UsePrivilegeKey { key: key.clone() }).unwrap();
+            expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.group == 1)).await;
+        }
+        admins.push((c, id));
+    }
+    let second = admins[1].0.welcome.your_id;
+    admins[0].0.session.send(ClientMsg::SetClientGroup { client: second, group: 1 }).unwrap();
+    expect_msg(&mut admins[0].0.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == second && x.group == 1)).await;
+    // ...and a third admin identity still doesn't get past the quota.
+    admins[0].0.session.send(ClientMsg::CreatePrivilegeKey { group: 1, description: String::new() }).unwrap();
+    let ServerMsg::PrivilegeKeyCreated { key: third_key } =
+        expect_msg(&mut admins[0].0.events, |m| matches!(m, ServerMsg::PrivilegeKeyCreated { .. })).await
+    else {
+        unreachable!()
+    };
+    let _ = third_key;
+    let err = connect(&at(&server, "eng"), "a2", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("quota reached");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::ServerFull, .. }), "{err}");
+    // An admin reconnecting while the server is full is refused too.
+    let (c1, id1) = admins.remove(1);
+    c1.session.close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _filler = connect(&at(&server, "eng"), "filler", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    let err = connect(&at(&server, "eng"), "a1", &id1, Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("admins can't exceed the quota");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::ServerFull, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn lowering_the_codec_quota_clamps_existing_channels() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let (vid, _) = create_vserver(&mut boss, "hifi", VServerQuota::default()).await;
+    let mut user = connect(&at(&server, "hifi"), "u", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    let lobby = user.welcome.channels[0].clone();
+    assert_eq!(lobby.codec.quality, 6);
+    boss.session
+        .send(ClientMsg::UpdateVServer {
+            id: vid,
+            name: None,
+            enabled: None,
+            quota: Some(VServerQuota { max_codec_quality: 3, ..VServerQuota::default() }),
+        })
+        .unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == lobby.id && c.codec.quality == 3)).await;
+}
+
+#[tokio::test]
+async fn instance_request_floods_are_rate_limited() {
+    let server = start_server().await;
+    let mut c = join(&server, "flood").await;
+    for _ in 0..400 {
+        c.session.send(ClientMsg::ListVServers).unwrap();
+    }
+    let reason = next_disconnect(&mut c.events).await;
+    assert!(reason.contains("flooding"), "{reason}");
 }

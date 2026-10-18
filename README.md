@@ -45,6 +45,7 @@ Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Serv
 - Beim ersten Start gibt der Server einen **Instanz-Schlüssel** aus. Einlösen per Rechtsklick auf den Server → „Instanz-Schlüssel einlösen“. Instanz-Admins haben auf jedem VServer volle Rechte und stehen im Rang über allen VServer-Admins.
 - „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben, nicht gelöscht), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
 - Ein bestehender Einzelserver wird beim ersten Start automatisch zum Standard-VServer.
+- Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und seine Kennung aus `admins` in `instance.json` löscht (`/var/lib/private/voicechat/instance.json`). Ist die Liste leer, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
 
 ### Als Dienst (für den Dauerbetrieb)
 

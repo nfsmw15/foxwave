@@ -167,6 +167,14 @@ fn open_vserver(
 /// Moves a pre-VServer data directory (server.json and icons/ at the top)
 /// into vservers/1 and creates the instance around it.
 fn migrate_single_server(data_dir: &std::path::Path, config: &Config) -> anyhow::Result<InstanceData> {
+    if data_dir.join("vservers").exists() {
+        // instance.json is missing but servers exist: never guess and overwrite.
+        anyhow::bail!(
+            "{} fehlt, aber {} existiert. Bitte instance.json aus einer Sicherung wiederherstellen.",
+            data_dir.join("instance.json").display(),
+            data_dir.join("vservers").display()
+        );
+    }
     let target = vserver_dir(data_dir, 1);
     std::fs::create_dir_all(&target)?;
     let mut name = config.server_name.clone();
@@ -433,6 +441,9 @@ async fn handle_connection(
             Err(e) => break e,
         };
         if is_instance_request(&msg) {
+            if !vs.state.lock().admit(id) {
+                continue;
+            }
             if let Err((code, message)) = handle_instance(&shared, &vs, id, &who.uid, msg).await {
                 vs.state.lock().reply(id, ServerMsg::Error { code, message });
             }
@@ -537,8 +548,14 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             if dir.exists() {
                 return deny(ErrorCode::InvalidRequest, "Datenordner existiert bereits");
             }
-            let (vs_new, _) = open_vserver(&dir, new_id, &name, &shared.defaults, quota, false)
-                .map_err(|e| (ErrorCode::InvalidRequest, format!("Anlegen fehlgeschlagen: {e:#}")))?;
+            let (vs_new, _) = match open_vserver(&dir, new_id, &name, &shared.defaults, quota, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Don't leave a half-created directory that blocks this id.
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return deny(ErrorCode::InvalidRequest, format!("Anlegen fehlgeschlagen: {e:#}"));
+                }
+            };
             let key = vs_new.state.lock().create_admin_key(&actor);
             data.next_id += 1;
             data.vservers.push(VServerEntry {
@@ -603,20 +620,29 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             }
             data.vservers.retain(|e| e.id != target);
             shared.save_instance(&data);
-            if let Some(v) = shared.vservers.write().remove(&target) {
+            let removed = shared.vservers.write().remove(&target);
+            let list = shared.list(&data);
+            drop(data);
+            vs.state.lock().reply(id, list);
+            // Slow parts without holding instance-wide locks.
+            if let Some(v) = removed {
                 v.state.lock().close_all("Dieser Server wurde gelöscht");
-                v.persister.flush();
+                let data_dir = shared.data_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    v.persister.flush();
+                    // Kept, not erased: a deleted server can be restored by hand.
+                    let dir = vserver_dir(&data_dir, target);
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let parked = data_dir.join("vservers").join(format!("deleted-{target}-{stamp}"));
+                    if let Err(e) = std::fs::rename(&dir, &parked) {
+                        tracing::warn!("moving deleted server data failed: {e}");
+                    }
+                });
             }
-            // Kept, not erased: a deleted server can be restored by hand.
-            let dir = vserver_dir(&shared.data_dir, target);
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let parked = shared.data_dir.join("vservers").join(format!("deleted-{target}-{stamp}"));
-            if let Err(e) = std::fs::rename(&dir, &parked) {
-                tracing::warn!("moving deleted server data failed: {e}");
-            }
+            return Ok(());
         }
         ClientMsg::CreateVServerAdminKey { id: target } => {
             let Some(v) = data.entry(target).and_then(|_| shared.vserver(target)) else {

@@ -259,8 +259,22 @@ impl State {
         }
     }
 
+    /// Applies the instance's limits, lowering channels above the codec quality cap.
     pub fn set_quota(&mut self, quota: VServerQuota) {
         self.quota = quota;
+        let mut changed = Vec::new();
+        for ch in self.db.channels.values_mut() {
+            if ch.codec.quality > quota.max_codec_quality {
+                ch.codec.quality = quota.max_codec_quality;
+                changed.push(ch.info());
+            }
+        }
+        if !changed.is_empty() {
+            self.save();
+            for info in changed {
+                self.broadcast(&ServerMsg::ChannelUpdated(info));
+            }
+        }
     }
 
     pub fn online(&self) -> usize {
@@ -400,7 +414,10 @@ impl State {
             .users
             .get(&uid)
             .is_some_and(|u| self.db.group_permissions(u.group).contains(Permissions::EDIT_SERVER));
-        if self.sessions.len() >= self.max_clients() && !is_server_admin && !instance_admin {
+        // Server admins may exceed their own setting, but never the instance's
+        // quota (they could otherwise promote helpers to get around it).
+        let limit = if is_server_admin { self.quota.max_clients } else { self.max_clients() };
+        if self.sessions.len() >= limit && !instance_admin {
             return Err((ErrorCode::ServerFull, "Der Server ist voll".into()));
         }
         let Some(nickname) = clean_name(nickname, MAX_NICKNAME_LEN) else {
@@ -473,32 +490,42 @@ impl State {
         }
     }
 
-    pub fn handle(&mut self, id: ClientId, msg: ClientMsg) -> Option<Deferred> {
+    /// Charges one control message to the client's budget; floods are
+    /// dropped and persistent flooders disconnected. Every message from a
+    /// client passes here first, including instance requests.
+    pub fn admit(&mut self, id: ClientId) -> bool {
         // A kicked client's connection may still deliver queued messages.
         let Some(session) = self.sessions.get_mut(&id) else {
-            return None;
+            return false;
         };
-        if !session.control.take() {
-            session.dropped += 1;
-            if session.dropped > MAX_DROPPED {
-                tracing::warn!(id, "client flooding, disconnecting");
-                session.conn.close(3u32.into(), b"flooding");
-                return None;
-            }
-            // Tell the client, but at most once per second.
-            let notify = session
-                .last_rate_notice
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-            if notify {
-                session.last_rate_notice = Some(Instant::now());
-                self.send_to(
-                    id,
-                    ServerMsg::Error {
-                        code: ErrorCode::RateLimited,
-                        message: "Zu viele Anfragen, bitte kurz warten".into(),
-                    },
-                );
-            }
+        if session.control.take() {
+            return true;
+        }
+        session.dropped += 1;
+        if session.dropped > MAX_DROPPED {
+            tracing::warn!(id, "client flooding, disconnecting");
+            session.conn.close(3u32.into(), b"flooding");
+            return false;
+        }
+        // Tell the client, but at most once per second.
+        let notify = session
+            .last_rate_notice
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if notify {
+            session.last_rate_notice = Some(Instant::now());
+            self.send_to(
+                id,
+                ServerMsg::Error {
+                    code: ErrorCode::RateLimited,
+                    message: "Zu viele Anfragen, bitte kurz warten".into(),
+                },
+            );
+        }
+        false
+    }
+
+    pub fn handle(&mut self, id: ClientId, msg: ClientMsg) -> Option<Deferred> {
+        if !self.admit(id) {
             return None;
         }
         let result = match msg {

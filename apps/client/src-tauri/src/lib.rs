@@ -308,8 +308,9 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Certificates belong to the instance, so pins ignore the virtual server name.
 fn server_key(address: &str) -> String {
-    address.trim().to_lowercase()
+    voicechat_client_core::split_vserver(address).0.to_lowercase()
 }
 
 impl App {

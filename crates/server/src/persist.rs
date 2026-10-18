@@ -345,62 +345,77 @@ impl Persisted {
 }
 
 enum PersistCmd {
-    Save(Box<Persisted>),
+    Save(PathBuf, Box<Persisted>),
     WriteFile(PathBuf, std::sync::Arc<Vec<u8>>),
     RemoveFile(PathBuf),
     Flush(mpsc::Sender<()>),
 }
 
-/// Writes snapshots of the server data on a background thread, so disk I/O
-/// never happens while the server state is locked. Bursts of saves coalesce
-/// into one write of the latest snapshot.
+/// One writer thread for all virtual servers (a thread per server would hit
+/// the service's task limit with many servers).
+fn writer() -> std::io::Result<mpsc::Sender<PersistCmd>> {
+    static WRITER: std::sync::OnceLock<mpsc::Sender<PersistCmd>> = std::sync::OnceLock::new();
+    if let Some(tx) = WRITER.get() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<PersistCmd>();
+    std::thread::Builder::new().name("persist".into()).spawn(move || {
+        while let Ok(first) = rx.recv() {
+            // Bursts of saves coalesce into one write of each file's latest snapshot.
+            let mut latest: Vec<(PathBuf, Box<Persisted>)> = Vec::new();
+            let mut acks = Vec::new();
+            for cmd in std::iter::once(first).chain(rx.try_iter()) {
+                match cmd {
+                    PersistCmd::Save(path, db) => match latest.iter_mut().find(|(p, _)| *p == path) {
+                        Some(entry) => entry.1 = db,
+                        None => latest.push((path, db)),
+                    },
+                    PersistCmd::WriteFile(path, data) => {
+                        // Temp file + rename: a crash never leaves a truncated file.
+                        let tmp = path.with_extension("tmp");
+                        let result =
+                            crate::tls::write_private(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &path));
+                        if let Err(e) = result {
+                            tracing::error!("writing {} failed: {e}", path.display());
+                        }
+                    }
+                    PersistCmd::RemoveFile(path) => {
+                        if let Err(e) = std::fs::remove_file(&path) {
+                            tracing::warn!("removing {} failed: {e}", path.display());
+                        }
+                    }
+                    PersistCmd::Flush(ack) => acks.push(ack),
+                }
+            }
+            for (path, db) in latest {
+                if let Err(e) = db.save(&path) {
+                    tracing::error!("saving {} failed: {e:#}", path.display());
+                }
+            }
+            for ack in acks {
+                let _ = ack.send(());
+            }
+        }
+    })?;
+    // Another thread may have won the race; use whichever sender was stored.
+    Ok(WRITER.get_or_init(|| tx).clone())
+}
+
+/// Writes a server's data on the shared background thread, so disk I/O never
+/// happens while the server state is locked.
 #[derive(Clone)]
 pub struct Persister {
     tx: mpsc::Sender<PersistCmd>,
+    path: PathBuf,
 }
 
 impl Persister {
     pub fn start(path: PathBuf) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::channel::<PersistCmd>();
-        std::thread::Builder::new().name("persist".into()).spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let mut latest = None;
-                let mut acks = Vec::new();
-                for cmd in std::iter::once(first).chain(rx.try_iter()) {
-                    match cmd {
-                        PersistCmd::Save(db) => latest = Some(db),
-                        PersistCmd::WriteFile(path, data) => {
-                            // Temp file + rename: a crash never leaves a truncated file.
-                            let tmp = path.with_extension("tmp");
-                            let result = crate::tls::write_private(&tmp, &data)
-                                .and_then(|()| std::fs::rename(&tmp, &path));
-                            if let Err(e) = result {
-                                tracing::error!("writing {} failed: {e}", path.display());
-                            }
-                        }
-                        PersistCmd::RemoveFile(path) => {
-                            if let Err(e) = std::fs::remove_file(&path) {
-                                tracing::warn!("removing {} failed: {e}", path.display());
-                            }
-                        }
-                        PersistCmd::Flush(ack) => acks.push(ack),
-                    }
-                }
-                if let Some(db) = latest {
-                    if let Err(e) = db.save(&path) {
-                        tracing::error!("saving server data failed: {e:#}");
-                    }
-                }
-                for ack in acks {
-                    let _ = ack.send(());
-                }
-            }
-        })?;
-        Ok(Self { tx })
+        Ok(Self { tx: writer()?, path })
     }
 
     pub fn save(&self, db: &Persisted) {
-        let _ = self.tx.send(PersistCmd::Save(Box::new(db.clone())));
+        let _ = self.tx.send(PersistCmd::Save(self.path.clone(), Box::new(db.clone())));
     }
 
     /// Writes a file (e.g. an uploaded icon) on the background thread.
