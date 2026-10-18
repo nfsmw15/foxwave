@@ -1,4 +1,5 @@
-import { codecLabel } from "./api";
+import { codecLabel, parseSpacer } from "./api";
+import { SpacerLine } from "./Dialogs";
 import { IconView } from "./icons";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
 
@@ -36,6 +37,27 @@ export function ChannelTree(p: Props) {
   const renderChannel = (ch: ChannelInfo, depth: number) => {
     const clients = (clientsIn.get(ch.id) ?? []).sort((a, b) => a.nickname.localeCompare(b.nickname));
     const subs = (children.get(ch.id) ?? []).sort(byOrder);
+    const spacer = parseSpacer(ch.name);
+    if (spacer) {
+      return (
+        <li key={ch.id}>
+          <div
+            className={`row spacer${p.selected === ch.id ? " selected" : ""}`}
+            style={{ paddingLeft: 8 + depth * 16 }}
+            onClick={() => p.onSelect(ch.id)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              p.onSelect(ch.id);
+              p.onChannelMenu(ch, e.clientX, e.clientY);
+            }}
+          >
+            <SpacerLine align={spacer.align} text={spacer.text} />
+          </div>
+          {subs.length > 0 && <ul>{subs.map((s) => renderChannel(s, depth + 1))}</ul>}
+        </li>
+      );
+    }
     return (
       <li key={ch.id}>
         <div

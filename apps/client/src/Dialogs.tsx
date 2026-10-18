@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { codecKbps, DEFAULT_CODEC } from "./api";
+import { codecKbps, DEFAULT_CODEC, parseSpacer, spacerName, type SpacerAlign } from "./api";
 import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, Codec, Icon, PasswordChange, ServerSettings } from "./api";
 import { IconPicker } from "./icons";
 
@@ -52,6 +52,8 @@ export function ChannelDialog(p: {
   parent: number | null;
   parentName?: string;
   edit?: ChannelInfo;
+  /** Names of the other channels on the same level (spacers need unique names). */
+  siblingNames: string[];
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
@@ -61,8 +63,20 @@ export function ChannelDialog(p: {
   const [removePassword, setRemovePassword] = useState(false);
   const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
   const [icon, setIcon] = useState<Icon>(p.edit?.icon ?? "Default");
+  const existingSpacer = p.edit ? parseSpacer(p.edit.name) : null;
+  const [kind, setKind] = useState<"channel" | "spacer">(existingSpacer ? "spacer" : "channel");
+  const [align, setAlign] = useState<SpacerAlign>(existingSpacer?.align ?? "center");
+  const [spacerText, setSpacerText] = useState(existingSpacer?.text ?? "");
+  const unchangedSpacer = existingSpacer && existingSpacer.align === align && existingSpacer.text === spacerText;
+  const effectiveName =
+    kind === "channel"
+      ? name
+      : unchangedSpacer
+        ? p.edit!.name
+        : spacerName(align, align === "repeat" ? spacerText || "─" : spacerText || " ", p.siblingNames);
 
   const submit = () => {
+    const name = effectiveName;
     if (!name.trim()) return;
     if (p.edit) {
       p.onSubmit({
@@ -89,6 +103,45 @@ export function ChannelDialog(p: {
 
   return (
     <Modal title={title} onClose={p.onClose}>
+      <div className="radios">
+        <label className="check">
+          <input type="radio" checked={kind === "channel"} onChange={() => setKind("channel")} />
+          Kanal
+        </label>
+        <label className="check">
+          <input type="radio" checked={kind === "spacer"} onChange={() => setKind("spacer")} />
+          Trenner (Spacer)
+        </label>
+      </div>
+      {kind === "spacer" ? (
+        <>
+          <div className="grid">
+            <label>
+              Ausrichtung
+              <select value={align} onChange={(e) => setAlign(e.target.value as SpacerAlign)}>
+                <option value="left">Links</option>
+                <option value="center">Mitte</option>
+                <option value="right">Rechts</option>
+                <option value="repeat">Wiederholen (Linie)</option>
+              </select>
+            </label>
+            <label>
+              {align === "repeat" ? "Zeichen, z. B. ─ oder ·" : "Text"}
+              <input
+                autoFocus
+                maxLength={align === "repeat" ? 4 : 48}
+                value={spacerText}
+                onChange={(e) => setSpacerText(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="spacer-preview">
+            <SpacerLine align={align} text={align === "repeat" ? spacerText || "─" : spacerText} />
+          </div>
+          <p className="hint">Trenner gliedern die Kanalliste. Man kann sie nicht betreten.</p>
+        </>
+      ) : (
+        <>
       <label>
         Name
         <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
@@ -154,9 +207,11 @@ export function ChannelDialog(p: {
         <legend>Icon</legend>
         <IconPicker value={icon} fallback="channel" onChange={setIcon} />
       </fieldset>
+        </>
+      )}
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
-        <button className="primary" disabled={!name.trim()} onClick={submit}>
+        <button className="primary" disabled={!effectiveName.trim()} onClick={submit}>
           {p.edit ? "Speichern" : "Erstellen"}
         </button>
       </div>
@@ -430,4 +485,10 @@ export function ServerSettingsDialog(p: {
       </div>
     </Modal>
   );
+}
+
+/** A spacer row: aligned text, or the text repeated across the width. */
+export function SpacerLine({ align, text }: { align: SpacerAlign; text: string }) {
+  const shown = align === "repeat" ? (text || "─").repeat(Math.ceil(240 / Math.max(1, text.length || 1))) : text;
+  return <div className={`spacer-line ${align}`}>{shown}</div>;
 }

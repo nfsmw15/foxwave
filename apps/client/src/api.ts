@@ -27,6 +27,25 @@ export function codecLabel(c: Codec): string {
   return `${c.kind === "Music" ? "Musik" : "Sprache"}, Stufe ${c.quality} (${codecKbps(c)} kbit/s)`;
 }
 
+export type SpacerAlign = "left" | "center" | "right" | "repeat";
+
+/** Same rules as `parse_spacer` in the protocol crate (TeamSpeak syntax). */
+export function parseSpacer(name: string): { align: SpacerAlign; text: string } | null {
+  const m = /^\[(c|l|r|\*)?spacer(\d*)\](.*)$/.exec(name);
+  if (!m) return null;
+  const align: SpacerAlign = m[1] === "c" ? "center" : m[1] === "r" ? "right" : m[1] === "*" ? "repeat" : "left";
+  return { align, text: m[3] };
+}
+
+/** Builds a spacer name, numbered so it doesn't clash with its siblings. */
+export function spacerName(align: SpacerAlign, text: string, siblings: string[]): string {
+  const tag = { left: "l", center: "c", right: "r", repeat: "*" }[align];
+  for (let n = 0; ; n++) {
+    const name = `[${tag}spacer${n || ""}]${text}`;
+    if (!siblings.some((s) => s.toLowerCase() === name.toLowerCase())) return name;
+  }
+}
+
 export interface ChannelInfo {
   id: number;
   parent: number | null;

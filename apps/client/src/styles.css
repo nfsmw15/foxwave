@@ -699,3 +699,33 @@ textarea {
 .line.old {
   opacity: 0.6;
 }
+
+.row.spacer {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  color: var(--muted);
+}
+.spacer-line {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+.spacer-line.center {
+  text-align: center;
+}
+.spacer-line.right {
+  text-align: right;
+}
+.spacer-line.repeat {
+  letter-spacing: 0;
+  text-overflow: clip;
+}
+.spacer-preview {
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--muted);
+  display: flex;
+}

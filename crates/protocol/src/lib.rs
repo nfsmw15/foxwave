@@ -153,6 +153,39 @@ pub enum Icon {
     Custom(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpacerAlign {
+    Left,
+    Center,
+    Right,
+    /// The text is repeated across the full width (lines like "───").
+    Repeat,
+}
+
+/// A channel whose name uses TeamSpeak's spacer syntax is shown as a
+/// separator instead of a channel: `[spacer]`, `[lspacer]`, `[cspacer]`,
+/// `[rspacer]` or `[*spacer]`, optionally followed by a number to keep names
+/// unique (`[cspacer2]`), then the text. Spacers can't be joined.
+pub fn parse_spacer(name: &str) -> Option<(SpacerAlign, &str)> {
+    let rest = name.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let tag = &rest[..close];
+    let (align, suffix) = if let Some(s) = tag.strip_prefix("cspacer") {
+        (SpacerAlign::Center, s)
+    } else if let Some(s) = tag.strip_prefix("lspacer") {
+        (SpacerAlign::Left, s)
+    } else if let Some(s) = tag.strip_prefix("rspacer") {
+        (SpacerAlign::Right, s)
+    } else if let Some(s) = tag.strip_prefix("*spacer") {
+        (SpacerAlign::Repeat, s)
+    } else if let Some(s) = tag.strip_prefix("spacer") {
+        (SpacerAlign::Left, s)
+    } else {
+        return None;
+    };
+    suffix.bytes().all(|b| b.is_ascii_digit()).then_some((align, &rest[close + 1..]))
+}
+
 /// True for a 64-character lowercase hex string (a custom icon id).
 pub fn is_icon_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -832,6 +865,17 @@ mod tests {
         let bans = ServerMsg::BanList((0..500).map(ban).collect());
         let size = postcard::to_stdvec(&bans).unwrap().len();
         assert!(size < MAX_FRAME_LEN * 9 / 10, "ban list is {size} bytes");
+    }
+
+    #[test]
+    fn spacer_names_are_recognized() {
+        assert_eq!(parse_spacer("[cspacer]Gaming"), Some((SpacerAlign::Center, "Gaming")));
+        assert_eq!(parse_spacer("[*spacer3]─"), Some((SpacerAlign::Repeat, "─")));
+        assert_eq!(parse_spacer("[rspacer12]Ende"), Some((SpacerAlign::Right, "Ende")));
+        assert_eq!(parse_spacer("[spacer]"), Some((SpacerAlign::Left, "")));
+        assert_eq!(parse_spacer("[cspacerX]x"), None, "only digits may follow the tag");
+        assert_eq!(parse_spacer("Lobby"), None);
+        assert_eq!(parse_spacer("[AFK] Lounge"), None);
     }
 
     #[test]
