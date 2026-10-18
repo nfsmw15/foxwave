@@ -114,45 +114,33 @@ fn first_id() -> u32 {
     1
 }
 
-/// The server password: a shared access word, not a personal account, so a
-/// salted SHA-256 is enough and keeps the pre-authentication check cheap
-/// (an expensive hash there would let anonymous clients exhaust the CPU).
+/// The server password, stored as Argon2id so stolen server data doesn't
+/// make weak passwords easy to recover. Checked only after the client has
+/// authenticated, with few checks at once and a failure limit per network.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServerPassword {
+    Argon2(PasswordHash),
+    /// Salted SHA-256 written by versions 0.6–0.10; replaced by an Argon2
+    /// hash at the next successful login.
     Salted { salt: String, sha256: String },
-    /// Argon2 hash written by versions 0.4/0.5; still accepted until the
-    /// admin sets a new password.
-    Legacy(PasswordHash),
 }
 
 impl ServerPassword {
     pub fn new(password: &str) -> Self {
-        let salt = hex::encode(rand::random::<[u8; 16]>());
-        let sha256 = hex::encode(Self::digest(&salt, password));
-        Self::Salted { salt, sha256 }
+        Self::Argon2(PasswordHash::new(password))
     }
 
-    fn digest(salt: &str, password: &str) -> [u8; 32] {
+    /// Constant-time check of an old salted SHA-256 password.
+    pub fn verify_salted(salt: &str, sha256: &str, password: &str) -> bool {
         use sha2::{Digest, Sha256};
+        use subtle::ConstantTimeEq;
         let mut h = Sha256::new();
         h.update(salt.as_bytes());
         h.update([0]);
         h.update(password.as_bytes());
-        h.finalize().into()
-    }
-
-    /// Constant-time check. Legacy hashes need Argon2 (slow) and are verified
-    /// by the caller off the async threads.
-    pub fn verify_fast(&self, password: &str) -> Option<bool> {
-        use subtle::ConstantTimeEq;
-        match self {
-            Self::Salted { salt, sha256 } => {
-                let expected = hex::decode(sha256).unwrap_or_default();
-                Some(bool::from(Self::digest(salt, password).as_slice().ct_eq(&expected)))
-            }
-            Self::Legacy(_) => None,
-        }
+        let expected = hex::decode(sha256).unwrap_or_default();
+        bool::from(h.finalize().as_slice().ct_eq(&expected))
     }
 }
 
@@ -378,33 +366,53 @@ impl Persisted {
     }
 }
 
-enum PersistCmd {
-    Save(PathBuf, Box<Persisted>),
-    WriteFile(PathBuf, std::sync::Arc<Vec<u8>>),
-    RemoveFile(PathBuf),
-    Flush(mpsc::Sender<()>),
+enum Op {
+    Save(Box<Persisted>),
+    Write(std::sync::Arc<Vec<u8>>),
+    Remove,
 }
 
-/// One writer thread for all virtual servers (a thread per server would hit
-/// the service's task limit with many servers).
-fn writer() -> std::io::Result<mpsc::Sender<PersistCmd>> {
-    static WRITER: std::sync::OnceLock<mpsc::Sender<PersistCmd>> = std::sync::OnceLock::new();
-    if let Some(tx) = WRITER.get() {
-        return Ok(tx.clone());
+/// Pending disk work, at most one operation per file: a newer save or write
+/// replaces an older one that hasn't run yet. So the queue never holds more
+/// entries than there are files, however fast changes come in.
+#[derive(Default)]
+struct Queue {
+    ops: Vec<(PathBuf, Op)>,
+    acks: Vec<mpsc::Sender<()>>,
+}
+
+struct Writer {
+    queue: std::sync::Mutex<Queue>,
+    wake: std::sync::Condvar,
+}
+
+impl Writer {
+    fn push(&self, path: PathBuf, op: Op) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        match q.ops.iter_mut().find(|(p, _)| *p == path) {
+            Some(entry) => entry.1 = op,
+            None => q.ops.push((path, op)),
+        }
+        self.wake.notify_one();
     }
-    let (tx, rx) = mpsc::channel::<PersistCmd>();
-    std::thread::Builder::new().name("persist".into()).spawn(move || {
-        while let Ok(first) = rx.recv() {
-            // Bursts of saves coalesce into one write of each file's latest snapshot.
-            let mut latest: Vec<(PathBuf, Box<Persisted>)> = Vec::new();
-            let mut acks = Vec::new();
-            for cmd in std::iter::once(first).chain(rx.try_iter()) {
-                match cmd {
-                    PersistCmd::Save(path, db) => match latest.iter_mut().find(|(p, _)| *p == path) {
-                        Some(entry) => entry.1 = db,
-                        None => latest.push((path, db)),
-                    },
-                    PersistCmd::WriteFile(path, data) => {
+
+    fn run(&self) {
+        loop {
+            let (ops, acks) = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                while q.ops.is_empty() && q.acks.is_empty() {
+                    q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                (std::mem::take(&mut q.ops), std::mem::take(&mut q.acks))
+            };
+            for (path, op) in ops {
+                match op {
+                    Op::Save(db) => {
+                        if let Err(e) = db.save(&path) {
+                            tracing::error!("saving {} failed: {e:#}", path.display());
+                        }
+                    }
+                    Op::Write(data) => {
                         // Temp file + rename: a crash never leaves a truncated file.
                         let tmp = path.with_extension("tmp");
                         let result =
@@ -413,60 +421,73 @@ fn writer() -> std::io::Result<mpsc::Sender<PersistCmd>> {
                             tracing::error!("writing {} failed: {e}", path.display());
                         }
                     }
-                    PersistCmd::RemoveFile(path) => {
+                    Op::Remove => {
                         if let Err(e) = std::fs::remove_file(&path) {
                             tracing::warn!("removing {} failed: {e}", path.display());
                         }
                     }
-                    PersistCmd::Flush(ack) => acks.push(ack),
-                }
-            }
-            for (path, db) in latest {
-                if let Err(e) = db.save(&path) {
-                    tracing::error!("saving {} failed: {e:#}", path.display());
                 }
             }
             for ack in acks {
                 let _ = ack.send(());
             }
         }
-    })?;
-    // Another thread may have won the race; use whichever sender was stored.
-    Ok(WRITER.get_or_init(|| tx).clone())
+    }
+}
+
+/// One writer thread for all virtual servers (a thread per server would hit
+/// the service's task limit with many servers).
+fn writer() -> std::io::Result<&'static Writer> {
+    static WRITER: std::sync::OnceLock<&'static Writer> = std::sync::OnceLock::new();
+    static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        let w: &'static Writer = Box::leak(Box::new(Writer {
+            queue: Default::default(),
+            wake: std::sync::Condvar::new(),
+        }));
+        std::thread::Builder::new().name("persist".into()).spawn(move || w.run())?;
+        let _ = WRITER.set(w);
+        *started = true;
+    }
+    Ok(WRITER.get().expect("set above"))
 }
 
 /// Writes a server's data on the shared background thread, so disk I/O never
 /// happens while the server state is locked.
 #[derive(Clone)]
 pub struct Persister {
-    tx: mpsc::Sender<PersistCmd>,
+    writer: &'static Writer,
     path: PathBuf,
 }
 
 impl Persister {
     pub fn start(path: PathBuf) -> std::io::Result<Self> {
-        Ok(Self { tx: writer()?, path })
+        Ok(Self { writer: writer()?, path })
     }
 
     pub fn save(&self, db: &Persisted) {
-        let _ = self.tx.send(PersistCmd::Save(self.path.clone(), Box::new(db.clone())));
+        self.writer.push(self.path.clone(), Op::Save(Box::new(db.clone())));
     }
 
     /// Writes a file (e.g. an uploaded icon) on the background thread.
     pub fn write_file(&self, path: PathBuf, data: std::sync::Arc<Vec<u8>>) {
-        let _ = self.tx.send(PersistCmd::WriteFile(path, data));
+        self.writer.push(path, Op::Write(data));
     }
 
     pub fn remove_file(&self, path: PathBuf) {
-        let _ = self.tx.send(PersistCmd::RemoveFile(path));
+        self.writer.push(path, Op::Remove);
     }
 
     /// Blocks until everything queued so far is on disk.
     pub fn flush(&self) {
         let (ack, done) = mpsc::channel();
-        if self.tx.send(PersistCmd::Flush(ack)).is_ok() {
-            let _ = done.recv_timeout(Duration::from_secs(5));
+        {
+            let mut q = self.writer.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.acks.push(ack);
         }
+        self.writer.wake.notify_one();
+        let _ = done.recv_timeout(Duration::from_secs(5));
     }
 }
 
@@ -517,5 +538,28 @@ impl ChatHistory {
             }),
             Err(_) => Self::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_new_server_passwords_load() {
+        let new = ServerPassword::new("geheim");
+        let json = serde_json::to_string(&new).unwrap();
+        let back: ServerPassword = serde_json::from_str(&json).unwrap();
+        let ServerPassword::Argon2(hash) = back else { panic!("expected argon2") };
+        assert!(hash.verify("geheim") && !hash.verify("falsch"));
+
+        // Format of 0.6–0.10: salt + SHA-256("salt" 0 "password").
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(b"abc\0geheim"));
+        let json = format!(r#"{{"salt":"abc","sha256":"{digest}"}}"#);
+        let old: ServerPassword = serde_json::from_str(&json).unwrap();
+        let ServerPassword::Salted { salt, sha256 } = old else { panic!("expected salted") };
+        assert!(ServerPassword::verify_salted(&salt, &sha256, "geheim"));
+        assert!(!ServerPassword::verify_salted(&salt, &sha256, "falsch"));
     }
 }

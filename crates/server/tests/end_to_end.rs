@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 use voicechat_client_core::protocol::*;
-use voicechat_client_core::{connect, ConnectError, Connected, Event, Identity};
+use voicechat_client_core::{connect, fetch_fingerprint, ConnectError, Connected, Event, Identity};
 use voicechat_server::{Config, Limits, Server};
 
 /// Low proof-of-work level so tests don't spend time hashing.
@@ -98,7 +98,7 @@ async fn join(server: &TestServer, nick: &str) -> Connected {
         .unwrap()
 }
 
-async fn next_disconnect(events: &mut UnboundedReceiver<Event>) -> String {
+async fn next_disconnect(events: &mut Receiver<Event>) -> String {
     timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
@@ -113,7 +113,7 @@ async fn next_disconnect(events: &mut UnboundedReceiver<Event>) -> String {
 }
 
 /// Waits for the next control message matching `pred`, skipping others.
-async fn expect_msg(events: &mut UnboundedReceiver<Event>, pred: impl Fn(&ServerMsg) -> bool) -> ServerMsg {
+async fn expect_msg(events: &mut Receiver<Event>, pred: impl Fn(&ServerMsg) -> bool) -> ServerMsg {
     timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await.expect("event stream ended") {
@@ -492,13 +492,25 @@ async fn chat_spam_is_rate_limited() {
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::RateLimited, .. })).await;
 }
 
+/// Sends as fast as the client's bounded queue allows; stops once the
+/// connection is gone.
+async fn flood(c: &Connected, msgs: impl Iterator<Item = ClientMsg>) {
+    for msg in msgs {
+        loop {
+            match c.session.send(msg.clone()) {
+                Ok(()) => break,
+                Err(e) if e.to_string().contains("closed") => return,
+                Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn flooding_client_is_disconnected() {
     let server = start_server().await;
     let mut c = join(&server, "flood").await;
-    for nonce in 0..400 {
-        c.session.send(ClientMsg::Ping { nonce }).unwrap();
-    }
+    flood(&c, (0..400).map(|nonce| ClientMsg::Ping { nonce })).await;
     let reason = next_disconnect(&mut c.events).await;
     assert!(reason.contains("flooding"), "{reason}");
 }
@@ -1911,9 +1923,7 @@ async fn lowering_the_codec_quota_clamps_existing_channels() {
 async fn instance_request_floods_are_rate_limited() {
     let server = start_server().await;
     let mut c = join(&server, "flood").await;
-    for _ in 0..400 {
-        c.session.send(ClientMsg::ListVServers).unwrap();
-    }
+    flood(&c, (0..400).map(|_| ClientMsg::ListVServers)).await;
     let reason = next_disconnect(&mut c.events).await;
     assert!(reason.contains("flooding"), "{reason}");
 }
@@ -2305,4 +2315,13 @@ async fn uploads_need_permission_and_respect_the_size_limit() {
     )
     .await;
     assert!(posted.is_err() || stolen.is_err(), "upload with someone else's token was accepted");
+}
+
+#[tokio::test]
+async fn fingerprint_probe_sends_nothing() {
+    let server = start_server().await;
+    assert_eq!(fetch_fingerprint(&server.addr).await.unwrap(), server.fingerprint);
+    // The probe never registered as a client.
+    let c = join(&server, "x").await;
+    assert_eq!(c.welcome.clients.len(), 1);
 }

@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use voicechat_audio::{AudioEngine, FLAG_END};
 use voicechat_client_core::protocol::*;
-use voicechat_client_core::{connect, invite_link, parse_invite_link, ConnectError, Event, Identity, InviteLink, Session};
+use voicechat_client_core::{connect, fetch_fingerprint, invite_link, parse_invite_link, ConnectError, Event, Identity, InviteLink, Session};
 
 use settings::{load_json, save_json, Settings, TransmitMode};
 
@@ -194,6 +194,13 @@ struct Active {
 }
 
 impl Active {
+    /// Voice may only come from people in our channel (or from ourselves,
+    /// for the server echo test); a server can't invent speakers.
+    fn may_speak_to_us(&self, from: ClientId) -> bool {
+        let my_channel = self.clients.get(&self.my_id).map(|c| c.channel);
+        from == self.my_id || self.clients.get(&from).is_some_and(|c| Some(c.channel) == my_channel)
+    }
+
     /// Codec of the channel we're in.
     fn my_codec(&self) -> Codec {
         self.clients
@@ -506,6 +513,13 @@ impl App {
         let fingerprint = fingerprint
             .map(|f| f.trim().to_ascii_lowercase())
             .filter(|f| f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()));
+        // First contact without a fingerprint from an invite link: the user
+        // confirms the certificate before password or identity go out.
+        let known = self.known_servers.lock().unwrap().contains_key(&server_key(&address));
+        if !known && fingerprint.is_none() {
+            let seen = fetch_fingerprint(&address).await.map_err(|e| format!("{e:#}"))?;
+            return Err(format!("NEW_SERVER:{seen}"));
+        }
         self.connect_inner(address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
             .map_err(|f| f.message)?;
@@ -711,6 +725,15 @@ impl App {
     fn handle_event(self: &Arc<Self>, generation: u64, ev: Event) -> bool {
         match ev {
             Event::Voice(p) => {
+                let allowed = self
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|a| a.generation == generation && a.may_speak_to_us(p.from));
+                if !allowed {
+                    return true;
+                }
                 if let Some(audio) = self.audio.lock().unwrap().as_ref() {
                     audio.push_packet(p.from, p.seq, p.flags, &p.payload);
                 }

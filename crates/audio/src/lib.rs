@@ -32,6 +32,9 @@ const JITTER_MAX_FRAMES: usize = 8;
 /// Keep transmitting this long after voice activity drops below the threshold.
 const VAD_HANGOVER: Duration = Duration::from_millis(400);
 const MAX_OPUS_PACKET: usize = 1275;
+/// Speakers decoded at once; packets from further ones are dropped, so a
+/// misbehaving server can't make us allocate decoders without end.
+const MAX_SPEAKERS: usize = 64;
 const DEFAULT_BITRATE: u32 = 32_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +205,13 @@ struct Playback {
 impl Playback {
     fn push(&mut self, from: u32, seq: u16, flags: u8, opus: &[u8]) {
         if !self.speakers.contains_key(&from) {
+            if self.speakers.len() >= MAX_SPEAKERS {
+                // Make room only by dropping speakers that went quiet.
+                self.speakers.retain(|_, s| s.primed || !s.queue.is_empty());
+                if self.speakers.len() >= MAX_SPEAKERS {
+                    return;
+                }
+            }
             let volume = self.volumes.get(&from).copied().unwrap_or(1.0);
             match Speaker::new(volume) {
                 Ok(s) => {

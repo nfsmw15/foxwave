@@ -477,8 +477,6 @@ impl State {
         self.db.settings.as_ref().expect("checked in State::new")
     }
 
-    /// Replaces a legacy Argon2 server password with the cheap salted form
-    /// after a successful login, so the slow check stops running pre-auth.
     /// True if `uid` came in through an invite since the last password change.
     pub fn is_admitted(&self, uid: &str) -> bool {
         self.db.admitted.contains(uid)
@@ -560,10 +558,12 @@ impl State {
         Ok(())
     }
 
-    pub fn upgrade_legacy_password(&mut self, password: &str) {
+    /// Replaces an old SHA-256 server password with its Argon2 hash, unless
+    /// an admin changed the password meanwhile.
+    pub fn upgrade_salted_password(&mut self, hash: PasswordHash) {
         let settings = self.db.settings.as_mut().expect("checked in State::new");
-        if matches!(settings.password, Some(ServerPassword::Legacy(_))) {
-            settings.password = Some(ServerPassword::new(password));
+        if matches!(settings.password, Some(ServerPassword::Salted { .. })) {
+            settings.password = Some(ServerPassword::Argon2(hash));
             self.save();
         }
     }

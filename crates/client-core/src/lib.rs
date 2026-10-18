@@ -130,6 +130,11 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 pub use quinn::RecvStream;
 
+/// Events waiting for the application.
+const EVENT_QUEUE: usize = 1024;
+/// Messages waiting to be sent.
+const OUTGOING_QUEUE: usize = 256;
+
 #[derive(Debug)]
 pub enum Event {
     Message(ServerMsg),
@@ -148,14 +153,17 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Session {
     conn: quinn::Connection,
-    tx: mpsc::UnboundedSender<ClientMsg>,
+    tx: mpsc::Sender<ClientMsg>,
     _endpoint: quinn::Endpoint,
     pub fingerprint: String,
 }
 
 impl Session {
     pub fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
-        self.tx.send(msg).map_err(|_| anyhow!("connection closed"))
+        self.tx.try_send(msg).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => anyhow!("Zu viele Nachrichten auf einmal"),
+            mpsc::error::TrySendError::Closed(_) => anyhow!("connection closed"),
+        })
     }
 
     pub fn send_voice(&self, seq: u16, flags: u8, opus: &[u8]) -> anyhow::Result<()> {
@@ -205,7 +213,7 @@ impl Session {
 pub struct Connected {
     pub session: Session,
     pub welcome: Welcome,
-    pub events: mpsc::UnboundedReceiver<Event>,
+    pub events: mpsc::Receiver<Event>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +258,33 @@ pub async fn connect(
         }
         other => other,
     }
+}
+
+/// Opens a TLS connection only to learn the server's certificate
+/// fingerprint, so the user can confirm an unknown server before anything
+/// (password, identity) is sent to it.
+pub async fn fetch_fingerprint(address: &str) -> Result<String, ConnectError> {
+    let (host, _) = split_vserver(address);
+    let addr = resolve(host).await?;
+    let verifier = Arc::new(PinningVerifier::new(None));
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let mut endpoint = quinn::Endpoint::client(bind).context("opening UDP socket")?;
+    endpoint.set_default_client_config(client_config(verifier.clone())?);
+    let connecting = endpoint.connect(addr, SERVER_NAME).context("starting connection")?;
+    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Err(_) => return Err(anyhow!("Zeitüberschreitung beim Verbinden").into()),
+        Ok(Err(e)) => return Err(anyhow::Error::from(e).context("Verbindung fehlgeschlagen").into()),
+        Ok(Ok(c)) => c,
+    };
+    conn.close(0u32.into(), b"fingerprint only");
+    endpoint.wait_idle().await;
+    verifier
+        .seen()
+        .ok_or_else(|| ConnectError::from(anyhow!("Server hat kein Zertifikat gezeigt")))
 }
 
 async fn connect_once(
@@ -316,8 +351,10 @@ async fn connect_once(
         other => return Err(anyhow!("unexpected message: {other:?}").into()),
     };
 
-    let (event_tx, events) = mpsc::unbounded_channel();
-    let (tx, mut out_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    // Bounded: a server sending faster than we process is slowed down by QUIC
+    // flow control (messages) or loses packets (voice) instead of growing memory.
+    let (event_tx, events) = mpsc::channel(EVENT_QUEUE);
+    let (tx, mut out_rx) = mpsc::channel::<ClientMsg>(OUTGOING_QUEUE);
 
     tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -333,7 +370,7 @@ async fn connect_once(
         let reason = loop {
             match read_frame::<_, ServerMsg>(&mut recv).await {
                 Ok(msg) => {
-                    if reader_events.send(Event::Message(msg)).is_err() {
+                    if reader_events.send(Event::Message(msg)).await.is_err() {
                         return;
                     }
                 }
@@ -345,7 +382,7 @@ async fn connect_once(
                 }
             }
         };
-        let _ = reader_events.send(Event::Disconnected(reason));
+        let _ = reader_events.send(Event::Disconnected(reason)).await;
     });
 
     // Files we asked for arrive on streams the server opens.
@@ -364,7 +401,7 @@ async fn connect_once(
                 let _ = stream.stop(1u32.into());
                 continue;
             }
-            if file_events.send(Event::File { id, size, stream }).is_err() {
+            if file_events.send(Event::File { id, size, stream }).await.is_err() {
                 break;
             }
         }
@@ -374,7 +411,8 @@ async fn connect_once(
     tokio::spawn(async move {
         while let Ok(data) = voice_conn.read_datagram().await {
             if let Some(packet) = decode_server_voice(&data) {
-                if event_tx.send(Event::Voice(packet)).is_err() {
+                // Late voice is useless: drop it when we're behind.
+                if let Err(mpsc::error::TrySendError::Closed(_)) = event_tx.try_send(Event::Voice(packet)) {
                     break;
                 }
             }

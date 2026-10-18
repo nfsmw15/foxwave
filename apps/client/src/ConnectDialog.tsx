@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, errorText, FINGERPRINT_MISMATCH, type Bookmark, type InviteLink, type Settings } from "./api";
+import { api, errorText, FINGERPRINT_MISMATCH, NEW_SERVER, type Bookmark, type InviteLink, type Settings } from "./api";
 import { Modal } from "./Dialogs";
 
 const isLink = (text: string) => text.trim().toLowerCase().startsWith("voicechat://");
@@ -7,18 +7,23 @@ const isLink = (text: string) => text.trim().toLowerCase().startsWith("voicechat
 export function ConnectDialog(p: {
   /** An invite link to fill in (opened from outside the app). */
   link: InviteLink | null;
+  /** Favorite whose connection needs confirming a new server's fingerprint. */
+  bookmark?: { bookmark: Bookmark; fingerprint: string };
   settings: Settings;
   onSettings: (s: Settings) => Promise<void>;
   /** The favorite used to connect, if the address matches one. */
   onConnected: (bookmark: Bookmark | null) => void;
   onClose: () => void;
 }) {
-  const [address, setAddress] = useState(p.link?.address ?? (p.settings.last_address || "localhost"));
-  const [nickname, setNickname] = useState(p.settings.nickname);
-  const [password, setPassword] = useState("");
+  const [address, setAddress] = useState(
+    p.bookmark?.bookmark.address ?? p.link?.address ?? (p.settings.last_address || "localhost"),
+  );
+  const [nickname, setNickname] = useState(p.bookmark?.bookmark.nickname || p.settings.nickname);
+  const [password, setPassword] = useState(p.bookmark?.bookmark.password ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
+  const [unknown, setUnknown] = useState<string | null>(p.bookmark?.fingerprint ?? null);
   const [link, setLink] = useState<InviteLink | null>(p.link);
 
   /** Pasted or opened invite links fill in the address and remember the rest. */
@@ -44,12 +49,14 @@ export function ConnectDialog(p: {
     setBusy(true);
     setError(null);
     setMismatch(null);
+    setUnknown(null);
     try {
       await api.connect(address, nickname, password || null, activeLink);
       p.onConnected(p.settings.bookmarks.find((b) => b.address === address) ?? null);
     } catch (e) {
       const text = errorText(e);
       if (text.startsWith(FINGERPRINT_MISMATCH)) setMismatch(text.slice(FINGERPRINT_MISMATCH.length));
+      else if (text.startsWith(NEW_SERVER)) setUnknown(text.slice(NEW_SERVER.length));
       else setError(text);
     } finally {
       setBusy(false);
@@ -57,8 +64,9 @@ export function ConnectDialog(p: {
   };
 
   const trustAndConnect = async () => {
-    if (!mismatch) return;
-    await api.trustFingerprint(address, mismatch);
+    const fingerprint = mismatch ?? unknown;
+    if (!fingerprint) return;
+    await api.trustFingerprint(address, fingerprint);
     await connect();
   };
 
@@ -143,6 +151,19 @@ export function ConnectDialog(p: {
           <p className="mono">{mismatch}</p>
           <button className="danger" onClick={trustAndConnect} disabled={busy}>
             Neuem Zertifikat vertrauen und verbinden
+          </button>
+        </div>
+      )}
+      {unknown && (
+        <div className="info-box">
+          <p>
+            <strong>Erste Verbindung zu diesem Server.</strong> Er weist sich mit diesem Fingerabdruck aus. Wenn du ihn
+            vom Betreiber hast, vergleiche ihn – am einfachsten verbindest du über einen Einladungslink, der ihn schon
+            enthält.
+          </p>
+          <p className="mono">{unknown.match(/.{1,8}/g)?.join(" ")}</p>
+          <button className="primary" onClick={trustAndConnect} disabled={busy}>
+            Vertrauen und verbinden
           </button>
         </div>
       )}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   errorText,
+  NEW_SERVER,
   subscribe,
   type BanInfo,
   type Bookmark,
@@ -76,7 +77,7 @@ const EMPTY: Snapshot = {
 };
 
 type Dialog =
-  | { kind: "connect"; link?: InviteLink }
+  | { kind: "connect"; link?: InviteLink; bookmark?: { bookmark: Bookmark; fingerprint: string } }
   | { kind: "settings" }
   | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
   | { kind: "spacer"; parent: number | null; edit?: ChannelInfo }
@@ -513,7 +514,12 @@ export default function App() {
       await api.connect(b.address, b.nickname, b.password ?? null);
       afterConnect(b);
     } catch (e) {
-      toast({ level: "error", text: errorText(e) });
+      const text = errorText(e);
+      if (text.startsWith(NEW_SERVER)) {
+        setDialog({ kind: "connect", bookmark: { bookmark: b, fingerprint: text.slice(NEW_SERVER.length) } });
+        return;
+      }
+      toast({ level: "error", text });
       setDialog({ kind: "connect" });
     }
   };
@@ -722,8 +728,9 @@ export default function App() {
 
       {dialog?.kind === "connect" && settings && (
         <ConnectDialog
-          key={dialog.link ? JSON.stringify(dialog.link) : ""}
+          key={JSON.stringify([dialog.link, dialog.bookmark?.fingerprint])}
           link={dialog.link ?? null}
+          bookmark={dialog.bookmark}
           settings={settings}
           onSettings={saveSettings}
           onClose={() => setDialog(null)}

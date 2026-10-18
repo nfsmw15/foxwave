@@ -360,6 +360,8 @@ export interface BanInfo {
 }
 
 export const FINGERPRINT_MISMATCH = "FINGERPRINT_MISMATCH:";
+/** First contact: the server's fingerprint, for the user to confirm. */
+export const NEW_SERVER = "NEW_SERVER:";
 
 export const api = {
   bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot }>("bootstrap"),

@@ -919,3 +919,11 @@ textarea {
 .upload-progress .meter-fill {
   background: var(--accent);
 }
+.info-box {
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.info-box p {
+  margin: 0 0 8px;
+}

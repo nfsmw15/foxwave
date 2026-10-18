@@ -894,16 +894,18 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
                 .collect::<String>();
             let plausible = !given.is_empty() && given.chars().count() <= MAX_PASSWORD_LEN;
             let ok = plausible
-                && match (expected.verify_fast(&given), expected) {
-                    (Some(ok), _) => ok,
-                    (None, ServerPassword::Legacy(hash)) => {
-                        let ok = verify_password(shared, hash, given.clone()).await;
+                && match expected {
+                    ServerPassword::Argon2(hash) => verify_password(shared, hash, given).await,
+                    ServerPassword::Salted { salt, sha256 } => {
+                        let ok = ServerPassword::verify_salted(&salt, &sha256, &given);
                         if ok {
-                            vs.state.lock().upgrade_legacy_password(&given);
+                            // Hashed off the async threads, stored under the lock.
+                            if let Ok(hash) = tokio::task::spawn_blocking(move || PasswordHash::new(&given)).await {
+                                vs.state.lock().upgrade_salted_password(hash);
+                            }
                         }
                         ok
                     }
-                    (None, _) => false,
                 };
             if !ok {
                 reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
