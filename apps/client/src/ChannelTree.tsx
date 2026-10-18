@@ -38,30 +38,10 @@ export function ChannelTree(p: Props) {
     const clients = (clientsIn.get(ch.id) ?? []).sort((a, b) => a.nickname.localeCompare(b.nickname));
     const subs = (children.get(ch.id) ?? []).sort(byOrder);
     const spacer = parseSpacer(ch.name);
-    if (spacer) {
-      return (
-        <li key={ch.id}>
-          <div
-            className={`row spacer${p.selected === ch.id ? " selected" : ""}`}
-            style={{ paddingLeft: 8 + depth * 16 }}
-            onClick={() => p.onSelect(ch.id)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              p.onSelect(ch.id);
-              p.onChannelMenu(ch, e.clientX, e.clientY);
-            }}
-          >
-            <SpacerLine align={spacer.align} text={spacer.text} />
-          </div>
-          {subs.length > 0 && <ul>{subs.map((s) => renderChannel(s, depth + 1))}</ul>}
-        </li>
-      );
-    }
     return (
       <li key={ch.id}>
         <div
-          className={`row channel${p.selected === ch.id ? " selected" : ""}`}
+          className={`row channel${spacer ? " spacer" : ""}${p.selected === ch.id ? " selected" : ""}`}
           style={{ paddingLeft: 8 + depth * 16 }}
           title={[ch.topic, codecLabel(ch.codec)].filter(Boolean).join("\n")}
           onClick={() => p.onSelect(ch.id)}
@@ -80,18 +60,27 @@ export function ChannelTree(p: Props) {
             if (c && c.channel !== ch.id) p.onMove(c, ch);
           }}
         >
-          <span className="icon">
-            <IconView
-              icon={ch.icon}
-              fallback={ch.has_password ? "lock" : ch.codec.kind === "Music" ? "music" : "channel"}
-            />
-          </span>
-          {ch.has_password && ch.icon !== "Default" && (
-            <span className="badge" title="Passwortgeschützt">🔒</span>
+          {spacer ? (
+            <>
+              <SpacerLine align={spacer.align} text={spacer.text} />
+              {ch.has_password && <span className="badge" title="Passwortgeschützt">🔒</span>}
+            </>
+          ) : (
+            <>
+              <span className="icon">
+                <IconView
+                  icon={ch.icon}
+                  fallback={ch.has_password ? "lock" : ch.codec.kind === "Music" ? "music" : "channel"}
+                />
+              </span>
+              {ch.has_password && ch.icon !== "Default" && (
+                <span className="badge" title="Passwortgeschützt">🔒</span>
+              )}
+              <span className="name">{ch.name}</span>
+              {ch.topic && <span className="topic">{ch.topic}</span>}
+            </>
           )}
-          <span className="name">{ch.name}</span>
           {ch.id === p.snap.default_channel && <span className="badge" title="Standardkanal für neue Nutzer">★</span>}
-          {ch.topic && <span className="topic">{ch.topic}</span>}
         </div>
         {clients.length > 0 && (
           <ul>

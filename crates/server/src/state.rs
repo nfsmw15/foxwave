@@ -682,9 +682,6 @@ impl State {
         let Some(ch) = self.db.channels.get(&channel) else {
             return Err((ErrorCode::NotFound, "Kanal existiert nicht".into()));
         };
-        if parse_spacer(&ch.name).is_some() {
-            return Err((ErrorCode::InvalidRequest, "Trenner kann man nicht betreten".into()));
-        }
         if self.sessions[&id].info.channel == channel {
             return Ok(None); // already there; nothing to check
         }
@@ -732,11 +729,8 @@ impl State {
     }
 
     fn move_client(&mut self, client: ClientId, channel: ChannelId) -> Reply {
-        let Some(ch) = self.db.channels.get(&channel) else {
+        if !self.db.channels.contains_key(&channel) {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
-        };
-        if parse_spacer(&ch.name).is_some() {
-            return deny(ErrorCode::InvalidRequest, "Trenner kann man nicht betreten");
         }
         if !self.sessions.contains_key(&client) {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
@@ -900,13 +894,6 @@ impl State {
                 };
                 if self.sibling_name_taken(parent, &n, Some(channel)) {
                     return deny(ErrorCode::NameInUse, "Kanalname existiert bereits");
-                }
-                let occupied = self.sessions.values().any(|s| s.info.channel == channel);
-                if parse_spacer(&n).is_some() && (occupied || channel == self.db.default_channel) {
-                    return deny(
-                        ErrorCode::InvalidRequest,
-                        "Der Standardkanal oder ein besetzter Kanal kann kein Trenner werden",
-                    );
                 }
                 Some(n)
             }
@@ -1142,12 +1129,8 @@ impl State {
         if !self.valid_icon(&u.icon) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
         }
-        match self.db.channels.get(&u.default_channel) {
-            None => return deny(ErrorCode::NotFound, "Standardkanal existiert nicht"),
-            Some(c) if parse_spacer(&c.name).is_some() => {
-                return deny(ErrorCode::InvalidRequest, "Ein Trenner kann nicht Standardkanal sein")
-            }
-            Some(_) => {}
+        if !self.db.channels.contains_key(&u.default_channel) {
+            return deny(ErrorCode::NotFound, "Standardkanal existiert nicht");
         }
         let password = match u.password {
             PasswordChange::Keep => self.settings().password.clone(),

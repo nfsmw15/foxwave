@@ -1548,7 +1548,8 @@ async fn admin_sets_default_channel_for_new_clients() {
 }
 
 #[tokio::test]
-async fn spacers_cannot_be_joined_or_made_default() {
+async fn spacers_are_ordinary_channels() {
+    // Like in TeamSpeak: shown as separators, but joinable like any channel.
     let server = start_server().await;
     let mut admin = join_admin(&server, "admin", &test_identity()).await;
     admin
@@ -1567,33 +1568,9 @@ async fn spacers_cannot_be_joined_or_made_default() {
     else {
         unreachable!()
     };
-    let invalid = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. });
+    let me = admin.welcome.your_id;
     admin.session.send(ClientMsg::JoinChannel { channel: spacer.id, password: None }).unwrap();
-    expect_msg(&mut admin.events, invalid).await;
-    let user = join(&server, "user").await;
-    admin
-        .session
-        .send(ClientMsg::MoveClient { client: user.welcome.your_id, channel: spacer.id })
-        .unwrap();
-    expect_msg(&mut admin.events, invalid).await;
-    admin
-        .session
-        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { default_channel: spacer.id, ..base_update() }))
-        .unwrap();
-    expect_msg(&mut admin.events, invalid).await;
-    // The occupied lobby can't be renamed into a spacer either.
-    admin
-        .session
-        .send(ClientMsg::EditChannel {
-            channel: admin.welcome.default_channel,
-            name: Some("[cspacer]Lobby".into()),
-            topic: None,
-            password: None,
-            codec: None,
-            icon: None,
-        })
-        .unwrap();
-    expect_msg(&mut admin.events, invalid).await;
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == me && c.channel == spacer.id)).await;
 }
 
 // ---- virtual servers ----

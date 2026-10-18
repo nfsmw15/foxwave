@@ -165,9 +165,10 @@ pub enum SpacerAlign {
 }
 
 /// A channel whose name uses TeamSpeak's spacer syntax is shown as a
-/// separator instead of a channel: `[spacer]`, `[lspacer]`, `[cspacer]`,
-/// `[rspacer]` or `[*spacer]`, optionally followed by a number to keep names
-/// unique (`[cspacer2]`), then the text. Spacers can't be joined.
+/// separator line: `[spacer]`, `[lspacer]`, `[cspacer]`, `[rspacer]` or
+/// `[*spacer]`, optionally followed by a number to keep names unique
+/// (`[cspacer2]`), then the text. Like in TeamSpeak, spacers are ordinary
+/// channels otherwise (they can be joined; a password keeps people out).
 pub fn parse_spacer(name: &str) -> Option<(SpacerAlign, &str)> {
     let rest = name.strip_prefix('[')?;
     let close = rest.find(']')?;

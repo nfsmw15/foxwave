@@ -96,7 +96,9 @@ export function ChannelDialog(p: {
   };
 
   const title = p.edit
-    ? `Kanal „${p.edit.name}“ bearbeiten`
+    ? existingSpacer
+      ? `Trenner „${existingSpacer.text.trim() || "Linie"}“ bearbeiten`
+      : `Kanal „${p.edit.name}“ bearbeiten`
     : p.parentName
       ? `Unterkanal in „${p.parentName}“`
       : "Kanal erstellen";
@@ -138,18 +140,23 @@ export function ChannelDialog(p: {
           <div className="spacer-preview">
             <SpacerLine align={align} text={align === "repeat" ? spacerText || "─" : spacerText} />
           </div>
-          <p className="hint">Trenner gliedern die Kanalliste. Man kann sie nicht betreten.</p>
+          <p className="hint">
+            Trenner gliedern die Kanalliste und funktionieren sonst wie normale Kanäle. Wer niemanden hineinlassen
+            will, setzt ein Passwort.
+          </p>
         </>
       ) : (
-        <>
-      <label>
-        Name
-        <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
-      </label>
-      <label>
-        Thema
-        <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
-      </label>
+        <label>
+          Name
+          <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+      )}
+      {kind === "channel" && (
+        <label>
+          Thema
+          <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
+        </label>
+      )}
       <label>
         {p.edit?.has_password ? "Neues Passwort (leer = unverändert)" : "Passwort (optional)"}
         <input
@@ -203,11 +210,11 @@ export function ChannelDialog(p: {
             : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
         </p>
       </fieldset>
-      <fieldset>
-        <legend>Icon</legend>
-        <IconPicker value={icon} fallback="channel" onChange={setIcon} />
-      </fieldset>
-        </>
+      {kind === "channel" && (
+        <fieldset>
+          <legend>Icon</legend>
+          <IconPicker value={icon} fallback="channel" onChange={setIcon} />
+        </fieldset>
       )}
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>

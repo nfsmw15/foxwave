@@ -16,7 +16,6 @@ import {
   type Snapshot,
 } from "./api";
 import { ChannelTree } from "./ChannelTree";
-import { parseSpacer } from "./api";
 import { Chat, chatKey, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
@@ -247,7 +246,7 @@ export default function App() {
   const run = (p: Promise<unknown>) => p.catch((e) => toast({ level: "error", text: errorText(e) }));
 
   const joinChannel = (ch: ChannelInfo) => {
-    if (!me || me.channel === ch.id || parseSpacer(ch.name)) return;
+    if (!me || me.channel === ch.id) return;
     if (ch.has_password && !snap.perms.join_without_password) {
       setDialog({
         kind: "prompt",
@@ -267,11 +266,8 @@ export default function App() {
   };
 
   const channelMenu = (ch: ChannelInfo, x: number, y: number) => {
-    const isSpacer = parseSpacer(ch.name) !== null;
-    const items: MenuItem[] = isSpacer
-      ? []
-      : [{ label: "Betreten", action: () => joinChannel(ch), disabled: me?.channel === ch.id }];
-    if (activeBookmark && settings && !isSpacer)
+    const items: MenuItem[] = [{ label: "Betreten", action: () => joinChannel(ch), disabled: me?.channel === ch.id }];
+    if (activeBookmark && settings)
       items.push({
         label: "Als meinen Standardkanal setzen",
         action: () => {
@@ -283,7 +279,7 @@ export default function App() {
           toast({ level: "info", text: `„${path}“ ist jetzt dein Standardkanal für ${activeBookmark.name}` });
         },
       });
-    if (snap.perms.create_channel && !isSpacer)
+    if (snap.perms.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => setDialog({ kind: "channel", parent: ch.id }) });
     if (snap.perms.edit_channel)
       items.push({ label: "Bearbeiten …", action: () => setDialog({ kind: "channel", parent: ch.parent, edit: ch }) });
