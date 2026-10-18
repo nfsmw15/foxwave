@@ -156,13 +156,17 @@ fn open_vserver(
                 .filter(|p| !p.is_empty())
                 .map(|p| ServerPassword::new(&p)),
             icon: Icon::Default,
+            chat_history: true,
         });
     }
     db.save(&db_path)?;
     let persister = Persister::start(db_path)?;
     let icons_dir = dir.join("icons");
     let icons = load_icons(&icons_dir)?;
+    let history_path = dir.join("history.json");
+    let history = persist::ChatHistory::load(&history_path);
     let mut state = State::new(db, persister.clone(), icons_dir, icons);
+    state.set_history(history, history_path);
     state.set_quota(quota);
     Ok((
         Arc::new(VServer {
@@ -328,11 +332,25 @@ impl Server {
 
     /// Writes all virtual servers' pending data, e.g. before shutting down.
     pub fn flush_all(&self) -> impl FnOnce() + Send + 'static {
-        let persisters: Vec<Persister> = self.shared.vservers.read().values().map(|v| v.persister.clone()).collect();
-        move || persisters.iter().for_each(Persister::flush)
+        let shared = self.shared.clone();
+        move || {
+            save_histories(&shared);
+            let persisters: Vec<Persister> = shared.vservers.read().values().map(|v| v.persister.clone()).collect();
+            persisters.iter().for_each(Persister::flush);
+        }
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
+        // Chat history is saved in the background, at most every 10 s.
+        let saver = self.shared.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                let shared = saver.clone();
+                let _ = tokio::task::spawn_blocking(move || save_histories(&shared)).await;
+            }
+        });
         while let Some(incoming) = self.endpoint.accept().await {
             // Make the client prove it owns its source address before it
             // occupies a slot; otherwise spoofed packets could use up the
@@ -369,6 +387,21 @@ impl Server {
             });
         }
         Ok(())
+    }
+}
+
+/// Writes every virtual server's changed chat history. Snapshots are taken
+/// under the state lock; serializing happens outside it.
+fn save_histories(shared: &Shared) {
+    let servers: Vec<Arc<VServer>> = shared.vservers.read().values().cloned().collect();
+    for vs in servers {
+        let snapshot = vs.state.lock().take_history_snapshot();
+        if let Some((path, history)) = snapshot {
+            match serde_json::to_vec(&history) {
+                Ok(data) => vs.persister.write_file(path, Arc::new(data)),
+                Err(e) => tracing::error!("serializing chat history failed: {e}"),
+            }
+        }
     }
 }
 

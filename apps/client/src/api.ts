@@ -141,6 +141,13 @@ export interface VServerInfo {
   quota: VServerQuota;
 }
 
+export interface HistoryEntry {
+  from_name: string;
+  from_uid: string;
+  text: string;
+  time_ms: number;
+}
+
 export interface InstanceAdminInfo {
   uid: string;
   name: string;
@@ -159,6 +166,7 @@ export interface ServerSettings {
   has_password: boolean;
   icon: Icon;
   default_channel: number;
+  chat_history: boolean;
   quota: VServerQuota;
 }
 
@@ -349,6 +357,7 @@ export interface Handlers {
   poke: (p: { from: number; from_name: string; message: string }) => void;
   vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }) => void;
   instanceKey: (key: string) => void;
+  history: (h: { channel: number | null; entries: HistoryEntry[] }) => void;
   vserverKey: (k: { id: number; key: string }) => void;
 }
 
@@ -373,6 +382,7 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
       h.vservers(e.payload),
     ),
     listen<string>("instance-key", (e) => h.instanceKey(e.payload)),
+    listen<{ channel: number | null; entries: HistoryEntry[] }>("history", (e) => h.history(e.payload)),
     listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
   ]);
   return () => offs.forEach((off) => off());

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, errorText, type ChatEvent, type ClientInfo, type Snapshot, type TextTarget } from "./api";
 
-export type ChatLine = ChatEvent;
+/** `old`: from the history (shown dimmed). */
+export type ChatLine = ChatEvent & { old?: boolean };
 
 /** Tab key for a message: "server", "channel" or "pm:<peer id>". */
 export function chatKey(target: TextTarget, from: number, myId: number): string {
@@ -107,7 +108,7 @@ export function Chat(p: Props) {
       </div>
       <div className="lines" ref={listRef}>
         {lines.map((l, i) => (
-          <div key={i} className={`line${l.system ? " system" : ""}${(l as { old?: boolean }).old ? " old" : ""}`}>
+          <div key={i} className={`line${l.system ? " system" : ""}${l.old ? " old" : ""}`}>
             <span className="time">{time(l.time_ms)}</span>
             {!l.system && <span className={l.from === p.snap.my_id ? "author me" : "author"}>{l.from_name}:</span>}
             <span className="text">{l.system ? l.text : linkify(l.text)}</span>

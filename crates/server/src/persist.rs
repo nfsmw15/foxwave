@@ -168,6 +168,12 @@ pub struct StoredSettings {
     pub password: Option<ServerPassword>,
     #[serde(default)]
     pub icon: Icon,
+    #[serde(default = "enabled")]
+    pub chat_history: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl StoredSettings {
@@ -191,6 +197,7 @@ impl StoredSettings {
             has_password: self.password.is_some(),
             icon: self.icon.clone(),
             default_channel,
+            chat_history: self.chat_history,
             quota,
         }
     }
@@ -465,4 +472,23 @@ pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<V
         }
     }
     Ok(icons)
+}
+
+/// Server and channel chat kept for people who join later (`history.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChatHistory {
+    pub server: std::collections::VecDeque<voicechat_protocol::HistoryEntry>,
+    pub channels: HashMap<ChannelId, std::collections::VecDeque<voicechat_protocol::HistoryEntry>>,
+}
+
+impl ChatHistory {
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
+                tracing::warn!("ignoring unreadable {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
 }

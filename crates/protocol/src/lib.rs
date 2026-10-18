@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -31,6 +31,10 @@ pub const MAX_AWAY_MESSAGE_LEN: usize = 80;
 pub const MAX_VSERVER_SLUG_LEN: usize = 32;
 pub const MAX_VSERVERS: usize = 100;
 pub const MAX_POKE_LEN: usize = 100;
+/// Chat history kept per server or channel.
+pub const MAX_HISTORY_PER_TARGET: usize = 100;
+/// History entries sent when joining a server or channel.
+pub const HISTORY_SEND_COUNT: usize = 50;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
 /// Upper bounds for admin-configurable limits.
@@ -415,6 +419,15 @@ pub enum ClientMsg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub from_name: String,
+    pub from_uid: String,
+    pub text: String,
+    /// Unix milliseconds.
+    pub time_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceAdminInfo {
     pub uid: String,
     /// Nickname when the rights were claimed.
@@ -506,6 +519,8 @@ pub struct ServerSettings {
     pub icon: Icon,
     /// Where new clients start.
     pub default_channel: ChannelId,
+    /// Server and channel chat is stored and shown to people who join later.
+    pub chat_history: bool,
     /// Limits set by the instance admin; the values above can't exceed them.
     pub quota: VServerQuota,
 }
@@ -527,6 +542,7 @@ pub struct ServerSettingsUpdate {
     pub password: PasswordChange,
     pub icon: Icon,
     pub default_channel: ChannelId,
+    pub chat_history: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +676,12 @@ pub enum ServerMsg {
     /// Reply to `CreateInstanceKey`.
     InstanceKey {
         key: String,
+    },
+    /// Earlier messages, oldest first: the server chat after connecting, a
+    /// channel's chat after joining it. `channel: None` is the server chat.
+    History {
+        channel: Option<ChannelId>,
+        entries: Vec<HistoryEntry>,
     },
     VServerAdminKey {
         id: u32,
@@ -992,6 +1014,22 @@ mod tests {
         assert_eq!(parse_spacer("[cspacerX]x"), None, "only digits may follow the tag");
         assert_eq!(parse_spacer("Lobby"), None);
         assert_eq!(parse_spacer("[AFK] Lounge"), None);
+    }
+
+    #[test]
+    fn history_batch_fits_in_a_frame() {
+        let entry = HistoryEntry {
+            from_name: "😀".repeat(MAX_NICKNAME_LEN),
+            from_uid: "a".repeat(64),
+            text: "😀".repeat(MAX_TEXT_LEN),
+            time_ms: u64::MAX,
+        };
+        let msg = ServerMsg::History {
+            channel: Some(1),
+            entries: vec![entry; HISTORY_SEND_COUNT],
+        };
+        let size = postcard::to_stdvec(&msg).unwrap().len();
+        assert!(size < MAX_FRAME_LEN, "{size}");
     }
 
     #[test]

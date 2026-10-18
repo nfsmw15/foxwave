@@ -463,6 +463,10 @@ export function ServerSettingsDialog(p: {
           Passwort entfernen (Server wird öffentlich)
         </label>
       )}
+      <label className="check">
+        <input type="checkbox" checked={s.chat_history} onChange={(e) => set("chat_history", e.target.checked)} />
+        Chatverlauf speichern (Server- und Kanal-Chat, die letzten 100 Nachrichten je Kanal; Abschalten löscht ihn)
+      </label>
       <fieldset>
         <legend>Server-Icon</legend>
         <IconPicker value={s.icon} fallback="server" onChange={(icon) => set("icon", icon)} />

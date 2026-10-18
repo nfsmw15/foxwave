@@ -12,7 +12,7 @@ use voicechat_protocol::*;
 
 use crate::limits::{ban_key, Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
 use crate::persist::{
-    Ban, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
+    Ban, ChatHistory, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
     StoredUser, GROUP_ADMIN,
 };
 
@@ -37,6 +37,15 @@ const MAX_QUEUED_BYTES: usize = 256 * 1024;
 /// Stored bans at most; keeps the ban list well within one frame.
 const MAX_BANS: usize = 500;
 
+/// Stored chat per virtual server; the oldest messages go first beyond this.
+const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+/// One history batch, well inside the per-client outbox budget.
+const HISTORY_SEND_BYTES: usize = 96 * 1024;
+
+fn entry_size(e: &HistoryEntry) -> usize {
+    e.text.len() + e.from_name.len() + e.from_uid.len() + 16
+}
+
 /// A queued message and its approximate size, released by the writer.
 pub type Outgoing = (ServerMsg, usize);
 
@@ -47,6 +56,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::Text { text, from_name, .. } => text.len() + from_name.len() + 32,
         ServerMsg::BanList(list) => list.len() * 512 + 16,
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
+        ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
         ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
         ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => c.name.len() + c.topic.len() + 256,
@@ -95,6 +105,10 @@ pub enum Deferred {
 pub struct State {
     pub db: Persisted,
     persister: Persister,
+    history: ChatHistory,
+    history_bytes: usize,
+    history_dirty: bool,
+    history_path: std::path::PathBuf,
     /// Limits from the instance admin for this virtual server.
     quota: VServerQuota,
     icons: HashMap<String, Arc<Vec<u8>>>,
@@ -209,6 +223,10 @@ impl State {
         Self {
             db,
             persister,
+            history: ChatHistory::default(),
+            history_bytes: 0,
+            history_dirty: false,
+            history_path: std::path::PathBuf::new(),
             quota: VServerQuota::default(),
             icons,
             icons_dir,
@@ -216,6 +234,94 @@ impl State {
             next_id: 1,
             failures: FailureLimiter::new(),
         }
+    }
+
+    pub fn set_history(&mut self, history: ChatHistory, path: std::path::PathBuf) {
+        // Channels deleted while the history wasn't saved yet: drop their part.
+        let mut history = history;
+        history.channels.retain(|id, _| self.db.channels.contains_key(id));
+        self.history_bytes = history
+            .server
+            .iter()
+            .chain(history.channels.values().flatten())
+            .map(entry_size)
+            .sum();
+        self.history = history;
+        self.history_path = path;
+        self.trim_history();
+    }
+
+    /// The history to write, if it changed since last time.
+    pub fn take_history_snapshot(&mut self) -> Option<(std::path::PathBuf, ChatHistory)> {
+        if !self.history_dirty {
+            return None;
+        }
+        self.history_dirty = false;
+        Some((self.history_path.clone(), self.history.clone()))
+    }
+
+    fn record_history(&mut self, channel: Option<ChannelId>, entry: HistoryEntry) {
+        if !self.settings().chat_history {
+            return;
+        }
+        self.history_bytes += entry_size(&entry);
+        let queue = match channel {
+            None => &mut self.history.server,
+            Some(id) => self.history.channels.entry(id).or_default(),
+        };
+        queue.push_back(entry);
+        if queue.len() > MAX_HISTORY_PER_TARGET {
+            if let Some(old) = queue.pop_front() {
+                self.history_bytes -= entry_size(&old);
+            }
+        }
+        self.trim_history();
+        self.history_dirty = true;
+    }
+
+    /// Evicts the oldest messages across all targets beyond the byte cap.
+    fn trim_history(&mut self) {
+        while self.history_bytes > MAX_HISTORY_BYTES {
+            let oldest = std::iter::once((None, self.history.server.front()))
+                .chain(self.history.channels.iter().map(|(id, q)| (Some(*id), q.front())))
+                .filter_map(|(k, e)| e.map(|e| (k, e.time_ms)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k);
+            let Some(key) = oldest else { break };
+            let queue = match key {
+                None => &mut self.history.server,
+                Some(id) => self.history.channels.get_mut(&id).expect("found above"),
+            };
+            if let Some(old) = queue.pop_front() {
+                self.history_bytes -= entry_size(&old);
+            }
+        }
+        self.history.channels.retain(|_, q| !q.is_empty());
+    }
+
+    /// Sends the newest messages of the server chat (`None`) or a channel.
+    fn send_history(&self, id: ClientId, channel: Option<ChannelId>) {
+        let queue = match channel {
+            None => Some(&self.history.server),
+            Some(c) => self.history.channels.get(&c),
+        };
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for e in queue.into_iter().flatten().rev().take(HISTORY_SEND_COUNT) {
+            bytes += entry_size(e);
+            if bytes > HISTORY_SEND_BYTES {
+                break;
+            }
+            entries.push(e.clone());
+        }
+        entries.reverse();
+        self.send_to(id, ServerMsg::History { channel, entries });
+    }
+
+    fn clear_history(&mut self) {
+        self.history = ChatHistory::default();
+        self.history_bytes = 0;
+        self.history_dirty = true;
     }
 
     pub fn settings(&self) -> &StoredSettings {
@@ -498,6 +604,11 @@ impl State {
             },
         );
 
+        // Queued behind the Welcome, which the writer sends first.
+        let start_channel = self.db.default_channel;
+        self.send_history(id, None);
+        self.send_history(id, Some(start_channel));
+
         let welcome = Welcome {
             your_id: id,
             server: self.settings().info(),
@@ -764,7 +875,11 @@ impl State {
         if !self.sessions.contains_key(&client) {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
         }
+        let moved = self.sessions.get(&client).is_some_and(|s| s.info.channel != channel);
         self.update_client(client, |c| c.channel = channel);
+        if moved {
+            self.send_history(client, Some(channel));
+        }
         Ok(())
     }
 
@@ -776,6 +891,17 @@ impl State {
             return deny(ErrorCode::InvalidRequest, "Nachricht leer oder zu lang");
         }
         let sender = &self.sessions[&id].info;
+        let entry = HistoryEntry {
+            from_name: sender.nickname.clone(),
+            from_uid: sender.uid.clone(),
+            text: text.clone(),
+            time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+        };
+        let history_target = match target {
+            TextTarget::Server => Some(None),
+            TextTarget::Channel => Some(Some(sender.channel)),
+            TextTarget::Client(_) => None, // private messages stay with the clients
+        };
         let msg = ServerMsg::Text {
             from: id,
             from_name: sender.nickname.clone(),
@@ -803,6 +929,9 @@ impl State {
         };
         for r in recipients {
             self.send_to(r, msg.clone());
+        }
+        if let Some(channel) = history_target {
+            self.record_history(channel, entry);
         }
         Ok(())
     }
@@ -983,6 +1112,10 @@ impl State {
             return deny(ErrorCode::ChannelNotEmpty, "Kanal ist nicht leer");
         }
         self.db.channels.remove(&channel);
+        if let Some(q) = self.history.channels.remove(&channel) {
+            self.history_bytes -= q.iter().map(entry_size).sum::<usize>();
+            self.history_dirty = true;
+        }
         self.save();
         self.broadcast(&ServerMsg::ChannelDeleted { id: channel });
         Ok(())
@@ -1182,7 +1315,11 @@ impl State {
             min_security_level: u.min_security_level,
             password,
             icon: u.icon,
+            chat_history: u.chat_history,
         });
+        if !u.chat_history {
+            self.clear_history();
+        }
         self.save();
         let (info, view) = (self.settings().info(), self.settings().admin_view(self.db.default_channel, self.quota));
         self.broadcast(&ServerMsg::ServerUpdated(info));

@@ -134,13 +134,10 @@ export default function App() {
     if (key !== tabRef.current) setUnread((u) => ({ ...u, [key]: (u[key] ?? 0) + 1 }));
   }, []);
 
-  /** Stable history scope: channel by id, private chats by the peer's identity. */
+  /** Local history only for private chats (by the peer's identity); server
+   * and channel chat history comes from the server. */
   const historyScope = (key: string, s: Snapshot): string | null => {
-    if (key === "server") return "server";
-    if (key === "channel") {
-      const ch = s.clients.find((c) => c.id === s.my_id)?.channel;
-      return ch === undefined ? null : `channel:${ch}`;
-    }
+    if (!key.startsWith("pm:")) return null;
     const peer = s.clients.find((c) => c.id === Number(key.slice(3)));
     return peer ? `pm:${peer.uid}` : null;
   };
@@ -183,6 +180,26 @@ export default function App() {
         setInstanceAdmins(v.admins);
       },
       instanceKey: setInstanceKey,
+      history: ({ channel, entries }) => {
+        const s = snapRef.current;
+        const myUid = s.clients.find((c) => c.id === s.my_id)?.uid;
+        const key = channel === null ? "server" : "channel";
+        const lines: ChatLine[] = entries.map((e) => ({
+          target: channel === null ? "Server" : "Channel",
+          from: e.from_uid === myUid ? s.my_id : -1,
+          from_name: e.from_name,
+          text: e.text,
+          time_ms: e.time_ms,
+          system: false,
+          old: true,
+        }));
+        // The server chat keeps lines that arrived meanwhile (e.g. the welcome
+        // text); a channel's tab starts fresh with that channel's history.
+        setChats((c) => ({
+          ...c,
+          [key]: channel === null ? [...lines, ...(c.server ?? []).filter((l) => !l.old)] : lines,
+        }));
+      },
       vserverKey: setVserverKey,
       poke: (p) => {
         sounds.poke();
@@ -226,16 +243,7 @@ export default function App() {
     else if ([...before].some((id) => !now.has(id))) sounds.leave();
   }, [snap]);
 
-  // Chat history: server tab on connect, channel tab whenever our channel changes.
   const myChannelId = snap.clients.find((c) => c.id === snap.my_id)?.channel;
-  useEffect(() => {
-    if (!snap.connected) return;
-    setChats((c) => ({ ...c, server: [...loadHistory(snap.address, "server"), ...(c.server ?? []).filter((l) => l.system)] }));
-  }, [snap.connected, snap.address]);
-  useEffect(() => {
-    if (!snap.connected || myChannelId === undefined) return;
-    setChats((c) => ({ ...c, channel: loadHistory(snap.address, `channel:${myChannelId}`) }));
-  }, [snap.connected, snap.address, myChannelId]);
 
   // After connecting through a favorite, go to its default channel.
   useEffect(() => {

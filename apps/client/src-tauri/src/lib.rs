@@ -122,6 +122,12 @@ struct Notice {
 }
 
 #[derive(Clone, Serialize)]
+struct HistoryEvent {
+    channel: Option<ChannelId>,
+    entries: Vec<HistoryEntry>,
+}
+
+#[derive(Clone, Serialize)]
 struct VServerListEvent {
     vservers: Vec<VServerInfo>,
     settings: InstanceSettings,
@@ -796,6 +802,10 @@ impl App {
             ServerMsg::InstanceKey { key } => {
                 changed = false;
                 self.emit("instance-key", key);
+            }
+            ServerMsg::History { channel, entries } => {
+                changed = false;
+                self.emit("history", HistoryEvent { channel, entries });
             }
             ServerMsg::VServerAdminKey { id, key } => {
                 changed = false;

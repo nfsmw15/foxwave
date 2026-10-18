@@ -889,6 +889,7 @@ fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
         password,
         icon: Icon::Default,
         default_channel: 1,
+        chat_history: true,
     })
 }
 
@@ -997,6 +998,7 @@ fn base_update() -> ServerSettingsUpdate {
         password: PasswordChange::Keep,
         icon: Icon::Default,
         default_channel: 1,
+        chat_history: true,
     }
 }
 
@@ -1965,4 +1967,126 @@ async fn instance_admins_can_be_added_and_removed() {
     let mut third = join(&server, "dritter").await;
     third.session.send(ClientMsg::UseInstanceKey { key }).unwrap();
     expect_msg(&mut third.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+}
+
+// ---- chat history ----
+
+async fn history(c: &mut Connected, channel: Option<ChannelId>) -> Vec<HistoryEntry> {
+    let ServerMsg::History { entries, .. } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::History { channel: ch, .. } if *ch == channel)).await
+    else {
+        unreachable!()
+    };
+    entries
+}
+
+#[tokio::test]
+async fn server_and_channel_history_reach_later_joiners() {
+    let server = start_server().await;
+    let mut a = join(&server, "anna").await;
+    let lobby = a.welcome.default_channel;
+    a.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "an alle".into() }).unwrap();
+    a.session.send(ClientMsg::SendText { target: TextTarget::Channel, text: "in der lobby".into() }).unwrap();
+    a.session
+        .send(ClientMsg::SendText { target: TextTarget::Client(a.welcome.your_id), text: "privat".into() })
+        .unwrap();
+    for _ in 0..3 {
+        expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+    }
+
+    let mut b = join(&server, "bert").await;
+    let server_history = history(&mut b, None).await;
+    assert_eq!(server_history.len(), 1);
+    assert_eq!((server_history[0].from_name.as_str(), server_history[0].text.as_str()), ("anna", "an alle"));
+    assert_eq!(server_history[0].from_uid, a.welcome.clients.iter().find(|c| c.id == a.welcome.your_id).unwrap().uid);
+    let channel_history = history(&mut b, Some(lobby)).await;
+    assert_eq!(channel_history.len(), 1, "private messages are not stored");
+    assert_eq!(channel_history[0].text, "in der lobby");
+}
+
+#[tokio::test]
+async fn joining_a_channel_sends_its_history() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: None,
+            name: "Raum".into(),
+            topic: String::new(),
+            password: None,
+            codec: Codec::DEFAULT,
+            icon: Icon::Default,
+        })
+        .unwrap();
+    let ServerMsg::ChannelCreated(raum) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await
+    else {
+        unreachable!()
+    };
+    admin.session.send(ClientMsg::JoinChannel { channel: raum.id, password: None }).unwrap();
+    history(&mut admin, Some(raum.id)).await;
+    admin.session.send(ClientMsg::SendText { target: TextTarget::Channel, text: "nur im raum".into() }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+
+    let mut user = join(&server, "user").await;
+    let lobby = user.welcome.default_channel;
+    let lobby_history = history(&mut user, Some(lobby)).await;
+    assert!(lobby_history.is_empty(), "the lobby doesn't get the room's chat");
+    user.session.send(ClientMsg::JoinChannel { channel: raum.id, password: None }).unwrap();
+    let raum_history = history(&mut user, Some(raum.id)).await;
+    assert_eq!(raum_history.len(), 1);
+    assert_eq!(raum_history[0].text, "nur im raum");
+}
+
+#[tokio::test]
+async fn chat_history_can_be_disabled_and_is_cleared() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "alt".into() }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+    admin
+        .session
+        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { chat_history: false, ..base_update() }))
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
+    admin.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "neu".into() }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+    let mut later = join(&server, "later").await;
+    assert!(history(&mut later, None).await.is_empty());
+}
+
+#[tokio::test]
+async fn chat_history_survives_restart() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    let config = || Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "x".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+        reset_settings: false,
+    };
+    let server = Server::bind(config()).unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    let fp = server.fingerprint.clone();
+    let flush = server.flush_all();
+    let task = tokio::spawn(server.run());
+    let mut a = connect(&addr, "anna", &test_identity(), Some(&fp), None).await.unwrap();
+    a.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "bleibt".into() }).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+    tokio::task::spawn_blocking(flush).await.unwrap();
+    task.abort();
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let again = Server::bind(config()).unwrap();
+    let addr = again.local_addr().unwrap().to_string();
+    tokio::spawn(again.run());
+    let mut b = connect(&addr, "bert", &test_identity(), Some(&fp), None).await.unwrap();
+    let entries = history(&mut b, None).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "bleibt");
 }
