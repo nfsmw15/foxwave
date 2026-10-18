@@ -405,14 +405,15 @@ input[type="range"] {
   z-index: 20;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 16px;
+  /* The backdrop scrolls, not the dialog: a dialog taller than the window
+     keeps its natural height and is scrolled as a whole. */
+  overflow-y: auto;
 }
 .modal {
+  /* Centered when it fits, starts at the top when it doesn't. */
+  margin: auto;
   width: min(440px, 100%);
-  max-height: 100%;
-  overflow-y: auto;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -423,6 +424,10 @@ input[type="range"] {
 }
 .modal.wide {
   width: min(620px, 100%);
+}
+.modal > * {
+  /* Never squeeze the dialog's sections to fit; that made them overlap. */
+  flex-shrink: 0;
 }
 .modal h2 {
   margin: 0 0 4px;
@@ -470,10 +475,14 @@ input[type="range"] {
 }
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   justify-content: flex-end;
   align-items: center;
   margin-top: 4px;
+}
+.actions button {
+  white-space: nowrap;
 }
 .error {
   color: var(--danger);
@@ -606,7 +615,7 @@ textarea {
 }
 .groups {
   display: grid;
-  grid-template-columns: 170px 1fr;
+  grid-template-columns: 170px minmax(0, 1fr);
   gap: 14px;
   min-height: 260px;
 }

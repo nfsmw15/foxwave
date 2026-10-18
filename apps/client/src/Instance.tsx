@@ -189,6 +189,14 @@ function VServerEditor(p: {
           </button>
         </div>
       )}
+      {v && (
+        <div className="actions" style={{ justifyContent: "flex-start" }}>
+          <button onClick={() => p.onSend({ CreateVServerAdminKey: { id: v.id } })}>Admin-Schlüssel erzeugen</button>
+        </div>
+      )}
+      {confirmDelete && v && (
+        <p className="hint">Wirklich löschen? Alle Nutzer werden getrennt; die Daten werden aufbewahrt.</p>
+      )}
       <div className="actions">
         {v && !isDefault && !confirmDelete && (
           <button className="danger" onClick={() => setConfirmDelete(true)}>
@@ -197,14 +205,11 @@ function VServerEditor(p: {
         )}
         {confirmDelete && v && (
           <>
-            <span className="hint">Wirklich löschen? Alle Nutzer werden getrennt.</span>
+            <button onClick={() => setConfirmDelete(false)}>Abbrechen</button>
             <button className="danger" onClick={() => p.onSend({ DeleteVServer: { id: v.id } })}>
               Endgültig löschen
             </button>
           </>
-        )}
-        {v && (
-          <button onClick={() => p.onSend({ CreateVServerAdminKey: { id: v.id } })}>Admin-Schlüssel erzeugen</button>
         )}
         <span className="grow" />
         <button className="primary" disabled={!name.trim() || (!v && !slug)} onClick={save}>
@@ -220,7 +225,7 @@ function InstanceSettingsForm(p: { settings: InstanceSettings; onSend: (msg: Cli
   return (
     <fieldset>
       <legend>Instanz</legend>
-      <div className="key-create">
+      <div className="key-create" style={{ alignItems: "center", flexWrap: "wrap" }}>
         <label className="check">
           Verbindungen pro IP-Adresse (alle VServer zusammen)
           <input
