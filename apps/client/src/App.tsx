@@ -16,7 +16,7 @@ import {
   type Snapshot,
 } from "./api";
 import { ChannelTree } from "./ChannelTree";
-import { Chat, chatKey, type ChatLine } from "./Chat";
+import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import {
@@ -96,6 +96,7 @@ export default function App() {
   const [pttDown, setPttDown] = useState(false);
   const [chats, setChats] = useState<Record<string, ChatLine[]>>({});
   const [unread, setUnread] = useState<Record<string, number>>({});
+  const [mentioned, setMentioned] = useState<Set<string>>(new Set());
   const [tab, setTab] = useState("server");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -149,8 +150,16 @@ export default function App() {
       snapshot: setSnap,
       chat: (c: ChatEvent) => {
         const s = snapRef.current;
-        if (!c.system && c.from !== s.my_id) sounds.message();
         const key = chatKey(c.target, c.from, s.my_id);
+        if (!c.system && c.from !== s.my_id) {
+          const myName = s.clients.find((x) => x.id === s.my_id)?.nickname ?? "";
+          if (mentions(c.text, myName)) {
+            sounds.mention();
+            if (key !== tabRef.current) setMentioned((m) => new Set(m).add(key));
+          } else {
+            sounds.message();
+          }
+        }
         const scope = historyScope(key, s);
         if (scope && !c.system && s.address) appendHistory(s.address, scope, c);
         addChat(key, { ...c });
@@ -436,6 +445,12 @@ export default function App() {
   const openTab = (key: string) => {
     setTab(key);
     setUnread((u) => ({ ...u, [key]: 0 }));
+    setMentioned((m) => {
+      if (!m.has(key)) return m;
+      const next = new Set(m);
+      next.delete(key);
+      return next;
+    });
   };
 
   const openPrivate = (c: ClientInfo) => {
@@ -621,6 +636,7 @@ export default function App() {
               setChats(({ [key]: _, ...rest }) => rest);
             }}
             clientsById={clientsById}
+            mentioned={mentioned}
             onError={(e) => toast({ level: "error", text: e })}
           />
         </section>

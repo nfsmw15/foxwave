@@ -772,3 +772,46 @@ textarea {
   gap: 8px;
   min-height: 30px;
 }
+
+.composer {
+  position: relative;
+}
+.suggestions {
+  position: absolute;
+  left: 8px;
+  bottom: calc(100% + 4px);
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  min-width: 200px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 5;
+}
+.suggestions button {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 5px 10px;
+}
+.suggestions button.active,
+.suggestions button:hover {
+  background: #263453;
+}
+.mention-tag {
+  color: #9db9ff;
+  font-weight: 600;
+}
+.line.mention {
+  background: rgba(255, 159, 28, 0.12);
+  border-left: 3px solid #ff9f1c;
+  padding-left: 6px;
+  margin-left: -9px;
+}
+.tab .unread.mention {
+  background: #ff9f1c;
+  color: #1a1a1a;
+}

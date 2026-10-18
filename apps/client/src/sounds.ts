@@ -42,6 +42,7 @@ export const sounds = {
   connectionLost: () => notes([440, 330, 247], 0.12),
   connected: () => notes([523, 659, 784], 0.08),
   poke: () => notes([988, 1319, 988, 1319], 0.07, "square"),
+  mention: () => notes([784, 1047, 1319], 0.08, "triangle"),
 };
 
 export type SoundName = keyof typeof sounds;

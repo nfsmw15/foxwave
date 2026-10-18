@@ -313,6 +313,25 @@ const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 /// Cached custom icons at most (each up to ~22 KB as data URL).
 const MAX_CACHED_ICONS: usize = 512;
 
+/// True if `text` mentions `nickname` as "@nickname" (case-insensitive) and
+/// the name isn't just the start of a longer word ("@Max" doesn't match "@Maxi").
+fn mentions(text: &str, nickname: &str) -> bool {
+    if nickname.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let needle = format!("@{}", nickname.to_lowercase());
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(&needle) {
+        let end = from + pos + needle.len();
+        if text[end..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_') {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -760,6 +779,10 @@ impl App {
                 changed = false;
                 if from != a.my_id {
                     self.notify_unread();
+                    let me = a.clients.get(&a.my_id).map(|c| c.nickname.clone()).unwrap_or_default();
+                    if mentions(&text, &me) && !self.window_focused.load(Ordering::Relaxed) {
+                        self.desktop_notification(&format!("{from_name} hat dich erwähnt"), &text);
+                    }
                 }
                 self.emit(
                     "chat",
@@ -818,6 +841,9 @@ impl App {
             } => {
                 changed = false;
                 self.notify_unread();
+                if !self.window_focused.load(Ordering::Relaxed) {
+                    self.desktop_notification(&format!("{from_name} stupst dich an"), &message);
+                }
                 self.emit("poke", PokeEvent { from, from_name, message });
             }
             ServerMsg::DefaultChannelChanged { channel } => {
@@ -949,6 +975,14 @@ impl App {
             let image = tauri::image::Image::new_owned(tray::draw_rgba(size, new), size, size);
             let _ = icon.set_icon(Some(image));
             let _ = icon.set_tooltip(Some(tray::tooltip(new)));
+        }
+    }
+
+    fn desktop_notification(&self, title: &str, body: &str) {
+        use tauri_plugin_notification::NotificationExt;
+        let body: String = body.chars().take(200).collect();
+        if let Err(e) = self.handle.notification().builder().title(title).body(body).show() {
+            tracing::debug!("desktop notification failed: {e}");
         }
     }
 
@@ -1333,6 +1367,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|tauri_app| {
             let app = Arc::new(App::new(tauri_app.handle().clone())?);
             tauri_app.manage(app.clone());
@@ -1406,4 +1441,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mentions;
+
+    #[test]
+    fn mentions_match_whole_names_case_insensitively() {
+        assert!(mentions("hey @Max, kommst du?", "max"));
+        assert!(mentions("@Max Mustermann bitte", "Max Mustermann"));
+        assert!(mentions("ende @max", "Max"));
+        assert!(!mentions("hey @Maxi", "Max"));
+        assert!(!mentions("max ohne at", "Max"));
+        assert!(!mentions("@max_power", "max"));
+        assert!(!mentions("irgendwas", ""));
+    }
 }
