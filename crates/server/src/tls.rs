@@ -53,10 +53,11 @@ impl ServerIdentity {
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
         transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
-        // A client needs exactly one control stream; deny anything else and
-        // keep per-connection buffers small so connections stay cheap.
+        // A client needs exactly one control stream plus one stream for an
+        // upload at a time; keep per-connection buffers small so connections
+        // stay cheap.
         transport.max_concurrent_bidi_streams(1u32.into());
-        transport.max_concurrent_uni_streams(0u32.into());
+        transport.max_concurrent_uni_streams(1u32.into());
         transport.stream_receive_window((64 * 1024u32).into());
         transport.receive_window((128 * 1024u32).into());
         transport.datagram_receive_buffer_size(Some(64 * 1024));

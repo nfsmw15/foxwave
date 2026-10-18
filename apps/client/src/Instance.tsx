@@ -4,6 +4,8 @@ import type { ClientMsg, InstanceAdminInfo, InstanceSettings, VServerInfo, VServ
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
+const MIB = 1024 * 1024;
+
 const DEFAULT_QUOTA: VServerQuota = {
   max_clients: 32,
   max_channels: 100,
@@ -11,6 +13,8 @@ const DEFAULT_QUOTA: VServerQuota = {
   custom_icons: true,
   server_password: true,
   rename: true,
+  max_upload_bytes: 8 * MIB,
+  file_storage_bytes: 256 * MIB,
 };
 
 export function InstanceDialog(p: {
@@ -105,6 +109,16 @@ function VServerEditor(p: {
       onChange={(e) => q(k, Math.max(min, Math.min(max, Number(e.target.value) || min)))}
     />
   );
+  /** Byte quotas edited in MB. */
+  const mib = (k: "max_upload_bytes" | "file_storage_bytes", max: number) => (
+    <input
+      type="number"
+      min={0}
+      max={max}
+      value={Math.round(quota[k] / MIB)}
+      onChange={(e) => q(k, Math.max(0, Math.min(max, Math.round(Number(e.target.value) || 0))) * MIB)}
+    />
+  );
   const address = v ? (v.slug ? `${p.host}/${v.slug}` : p.host) : slug ? `${p.host}/${slug}` : p.host + "/…";
 
   const save = () => {
@@ -170,7 +184,16 @@ function VServerEditor(p: {
             Höchste Audioqualität (0–10)
             {num("max_codec_quality", 0, 10)}
           </label>
+          <label>
+            Größte Datei im Chat (MB, 0 = aus)
+            {mib("max_upload_bytes", 100)}
+          </label>
+          <label>
+            Speicher für Dateien (MB)
+            {mib("file_storage_bytes", 10240)}
+          </label>
         </div>
+        <p className="hint">Ist der Speicher voll, werden die ältesten geteilten Dateien gelöscht.</p>
         <label className="check">
           <input type="checkbox" checked={quota.rename} onChange={(e) => q("rename", e.target.checked)} />
           Admins dürfen den Server umbenennen

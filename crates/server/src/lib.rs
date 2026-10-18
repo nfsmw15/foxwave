@@ -1,6 +1,7 @@
 //! Voice chat server: channels, groups with permissions, text chat and
 //! voice forwarding over QUIC.
 
+mod files;
 mod instance;
 mod limits;
 mod persist;
@@ -37,6 +38,12 @@ const MAX_HANDSHAKES: usize = 32;
 const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 /// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
 const PASSWORD_CHECKS_IN_FLIGHT: usize = 2;
+/// Uploads in progress server-wide; each holds a stream and a temp file.
+const UPLOADS_IN_FLIGHT: usize = 8;
+/// Downloads in progress per client.
+const DOWNLOADS_PER_CLIENT: usize = 2;
+/// Slowest transfer we wait for; slower uploads and downloads are cut off.
+const MIN_TRANSFER_RATE: u64 = 32 * 1024;
 
 /// Startup configuration. Name, description, password and limits are only
 /// the initial values for a new server; afterwards admins change them from
@@ -70,6 +77,7 @@ struct Shared {
     connections: Mutex<ConnectionCounter>,
     /// Bounds concurrent Argon2 verifications (server and channel passwords).
     password_checks: tokio::sync::Semaphore,
+    uploads: tokio::sync::Semaphore,
     /// Initial settings for newly created virtual servers.
     defaults: Config,
 }
@@ -168,6 +176,7 @@ fn open_vserver(
     let mut state = State::new(db, persister.clone(), icons_dir, icons);
     state.set_history(history, history_path);
     state.set_quota(quota);
+    state.set_files(files::FileStore::open(dir.join("files"))?);
     Ok((
         Arc::new(VServer {
             id,
@@ -304,6 +313,7 @@ impl Server {
                 vservers: RwLock::new(vservers),
                 connections: Mutex::new(ConnectionCounter::default()),
                 password_checks: tokio::sync::Semaphore::new(PASSWORD_CHECKS_IN_FLIGHT),
+                uploads: tokio::sync::Semaphore::new(UPLOADS_IN_FLIGHT),
                 defaults: config,
             }),
             fingerprint: identity.fingerprint(),
@@ -472,6 +482,8 @@ async fn handle_connection(
         }
     });
     let voice = tokio::spawn(forward_voice(conn.clone(), id, vs.clone()));
+    let uploads = tokio::spawn(receive_uploads(conn.clone(), id, vs.clone(), shared.clone()));
+    let downloads = Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_PER_CLIENT));
 
     let result = loop {
         let msg = match read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await {
@@ -493,18 +505,37 @@ async fn handle_connection(
             continue;
         }
         let deferred = vs.state.lock().handle(id, msg);
-        if let Some(Deferred::CheckChannelPassword {
-            channel,
-            hash,
-            password,
-        }) = deferred
-        {
-            let ok = verify_password(&shared, hash.clone(), password).await;
-            vs.state.lock().finish_join(id, channel, &hash, ok);
+        match deferred {
+            Some(Deferred::CheckChannelPassword {
+                channel,
+                hash,
+                password,
+            }) => {
+                let ok = verify_password(&shared, hash.clone(), password).await;
+                vs.state.lock().finish_join(id, channel, &hash, ok);
+            }
+            Some(Deferred::SendFile { id: file, path, size }) => match downloads.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        let limit = Duration::from_secs(30 + size / MIN_TRANSFER_RATE);
+                        if let Err(e) = timeout(limit, send_file(&conn, &file, &path, size)).await {
+                            tracing::debug!(id, "download timed out: {e}");
+                        }
+                        drop(permit);
+                    });
+                }
+                Err(_) => {
+                    let message = "Bitte warten, bis die laufenden Downloads fertig sind".to_string();
+                    vs.state.lock().reply(id, ServerMsg::Error { code: ErrorCode::RateLimited, message });
+                }
+            },
+            None => {}
         }
     };
 
     voice.abort();
+    uploads.abort();
     writer.abort();
     vs.state.lock().unregister(id, LeaveReason::Disconnected);
     conn.close(0u32.into(), b"bye");
@@ -872,6 +903,95 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         }
     }
     Ok(Some((conn, send, recv, Verified { uid, nickname }, vs)))
+}
+
+/// Receives the client's uploads, one at a time (the transport allows one
+/// unidirectional stream per client).
+async fn receive_uploads(conn: quinn::Connection, id: ClientId, vs: Arc<VServer>, shared: Arc<Shared>) {
+    while let Ok(mut recv) = conn.accept_uni().await {
+        if let Err(e) = receive_upload(&mut recv, id, &vs, &shared).await {
+            tracing::debug!(id, "upload failed: {e:#}");
+            let _ = recv.stop(1u32.into());
+        }
+    }
+}
+
+async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer, shared: &Shared) -> anyhow::Result<()> {
+    let mut token = [0u8; 8];
+    timeout(Duration::from_secs(10), recv.read_exact(&mut token)).await??;
+    let claimed = vs.state.lock().claim_upload(id, u64::from_le_bytes(token));
+    let Some((upload, temp)) = claimed else {
+        bail!("unknown upload token");
+    };
+    let fail = |message: &str| {
+        let message = message.to_string();
+        vs.state.lock().reply(id, ServerMsg::Error { code: ErrorCode::InvalidRequest, message });
+    };
+    let Ok(_permit) = shared.uploads.try_acquire() else {
+        fail("Der Server nimmt gerade zu viele Dateien an, bitte gleich noch einmal versuchen");
+        bail!("too many uploads");
+    };
+    let limit = Duration::from_secs(30 + upload.size / MIN_TRANSFER_RATE);
+    let head = match timeout(limit, write_upload(recv, &temp, upload.size)).await {
+        Ok(Ok(head)) => head,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            fail("Hochladen fehlgeschlagen");
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            fail("Hochladen abgebrochen: Verbindung zu langsam");
+            bail!("upload timed out");
+        }
+    };
+    let file_id = hex::encode(rand::random::<[u8; 16]>());
+    let path = vs.state.lock().file_path(&file_id);
+    if let Err(e) = tokio::fs::rename(&temp, &path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e.into());
+    }
+    let image = is_inline_image(&head);
+    if !vs.state.lock().finish_upload(id, upload, file_id, image) {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    Ok(())
+}
+
+/// Writes exactly `size` bytes from the stream to `path`; returns the first
+/// bytes, which tell whether the file is an image.
+async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size: u64) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(path).await?;
+    let mut head = Vec::with_capacity(16);
+    let mut received = 0u64;
+    while let Some(chunk) = recv.read_chunk(64 * 1024, true).await? {
+        received += chunk.bytes.len() as u64;
+        if received > size {
+            bail!("upload larger than announced");
+        }
+        let need = 16usize.saturating_sub(head.len()).min(chunk.bytes.len());
+        head.extend_from_slice(&chunk.bytes[..need]);
+        file.write_all(&chunk.bytes).await?;
+    }
+    if received != size {
+        bail!("upload incomplete: {received} of {size} bytes");
+    }
+    file.flush().await?;
+    Ok(head)
+}
+
+async fn send_file(conn: &quinn::Connection, id: &str, path: &std::path::Path, size: u64) -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let mut send = conn.open_uni().await?;
+    send.write_all(id.as_bytes()).await?;
+    send.write_all(&size.to_le_bytes()).await?;
+    tokio::io::copy(&mut file.take(size), &mut send).await?;
+    send.finish()?;
+    // Keep the stream alive until the client has everything.
+    let _ = send.stopped().await;
+    Ok(())
 }
 
 /// Relays a client's voice datagrams to everyone listening in the same channel.

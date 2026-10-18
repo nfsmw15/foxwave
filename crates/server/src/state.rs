@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use voicechat_protocol::*;
 
+use crate::files::{FileStore, StoredFile};
 use crate::limits::{ban_key, Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
 use crate::persist::{
     Ban, ChatHistory, Invite, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
@@ -23,6 +24,13 @@ const ICON_FETCH_RATE: (f64, f64) = (5.0, 40.0);
 
 /// Longest temporary ban; anything longer should be permanent.
 const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
+
+/// Upload announcements per client: sustained rate and burst.
+const UPLOAD_RATE: (f64, f64) = (0.2, 3.0);
+/// File downloads per client: sustained rate and burst.
+const DOWNLOAD_RATE: (f64, f64) = (2.0, 20.0);
+/// An announced upload must start within this time.
+const UPLOAD_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Identities remembered as admitted through invites.
 const MAX_ADMITTED: usize = 10_000;
@@ -48,7 +56,7 @@ const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const HISTORY_SEND_BYTES: usize = 96 * 1024;
 
 fn entry_size(e: &HistoryEntry) -> usize {
-    e.text.len() + e.from_name.len() + e.from_uid.len() + 16
+    e.text.len() + e.from_name.len() + e.from_uid.len() + e.attachment.as_ref().map_or(0, |a| a.name.len() + 64) + 16
 }
 
 /// A queued message and its approximate size, released by the writer.
@@ -58,7 +66,9 @@ pub type Outgoing = (ServerMsg, usize);
 fn approx_size(msg: &ServerMsg) -> usize {
     match msg {
         ServerMsg::IconData { data, .. } => data.len() + 96,
-        ServerMsg::Text { text, from_name, .. } => text.len() + from_name.len() + 32,
+        ServerMsg::Text { text, from_name, attachment, .. } => {
+            text.len() + from_name.len() + attachment.as_ref().map_or(0, |a| a.name.len() + 64) + 32
+        }
         ServerMsg::BanList(list) => list.len() * 512 + 16,
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
         ServerMsg::Invites(list) => list.len() * 256 + 16,
@@ -94,6 +104,8 @@ pub struct Session {
     channel_ops: Bucket,
     password_checks: Bucket,
     icon_fetches: Bucket,
+    uploads: Bucket,
+    downloads: Bucket,
     dropped: u32,
     last_rate_notice: Option<Instant>,
 }
@@ -106,6 +118,17 @@ pub enum Deferred {
         hash: PasswordHash,
         password: String,
     },
+    /// Send a stored file to the client on a new stream.
+    SendFile { id: String, path: PathBuf, size: u64 },
+}
+
+/// An upload the client announced and may now send.
+pub struct PendingUpload {
+    pub client: ClientId,
+    pub target: TextTarget,
+    pub name: String,
+    pub size: u64,
+    created: Instant,
 }
 
 pub struct State {
@@ -122,6 +145,8 @@ pub struct State {
     sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
     pub failures: FailureLimiter,
+    files: FileStore,
+    uploads: HashMap<u64, PendingUpload>,
 }
 
 type Reply = Result<(), (ErrorCode, String)>;
@@ -165,6 +190,18 @@ pub fn clean_name(name: &str, max: usize) -> Option<String> {
 fn valid_topic(topic: &str) -> bool {
     topic.chars().count() <= MAX_TOPIC_LEN
         && !topic.chars().any(|c| (c.is_control() && c != '\n') || is_deceptive(c))
+}
+
+/// A file name safe to show and to suggest when saving: no paths, no
+/// control or direction-changing characters, no leading dots.
+pub fn clean_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && !is_deceptive(c) && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(MAX_FILE_NAME_LEN)
+        .collect();
+    cleaned.trim().trim_start_matches('.').trim().to_string()
 }
 
 fn sanitize_reason(reason: &str) -> String {
@@ -239,7 +276,113 @@ impl State {
             sessions: HashMap::new(),
             next_id: 1,
             failures: FailureLimiter::new(),
+            files: FileStore::default(),
+            uploads: HashMap::new(),
         }
+    }
+
+    pub fn set_files(&mut self, files: FileStore) {
+        self.files = files;
+        self.shrink_files();
+    }
+
+    fn shrink_files(&mut self) {
+        let evicted = self.files.shrink(self.quota.file_storage_bytes);
+        if !evicted.is_empty() {
+            evicted.into_iter().for_each(|p| self.persister.remove_file(p));
+            self.persister
+                .write_file(self.files.index_path(), Arc::new(self.files.index_json()));
+        }
+    }
+
+    fn start_upload(&mut self, id: ClientId, target: TextTarget, name: String, size: u64) -> Reply {
+        self.require(id, Permissions::UPLOAD_FILES)?;
+        self.require(id, Permissions::SEND_TEXT)?;
+        self.rate(id, |s| &mut s.uploads)?;
+        let limit = self.quota.max_upload_bytes.min(self.quota.file_storage_bytes);
+        if size == 0 || size > limit {
+            let mib = limit as f64 / (1024.0 * 1024.0);
+            return deny(ErrorCode::LimitReached, format!("Dateien dürfen höchstens {mib:.1} MiB groß sein"));
+        }
+        if let TextTarget::Client(other) = target {
+            if !self.sessions.contains_key(&other) {
+                return deny(ErrorCode::NotFound, "Client existiert nicht");
+            }
+        }
+        let name = clean_file_name(&name);
+        if name.is_empty() {
+            return deny(ErrorCode::InvalidRequest, "Ungültiger Dateiname");
+        }
+        // One announced upload per client; a new one replaces the old.
+        let now = Instant::now();
+        self.uploads
+            .retain(|_, u| u.client != id && now.duration_since(u.created) < UPLOAD_START_TIMEOUT);
+        let token = rand::random::<u64>();
+        self.uploads.insert(
+            token,
+            PendingUpload {
+                client: id,
+                target,
+                name,
+                size,
+                created: now,
+            },
+        );
+        self.send_to(id, ServerMsg::UploadReady { upload: token });
+        Ok(())
+    }
+
+    /// The announced upload for this token, if it belongs to `id` and is recent.
+    pub fn claim_upload(&mut self, id: ClientId, token: u64) -> Option<(PendingUpload, PathBuf)> {
+        let upload = self.uploads.remove(&token)?;
+        if upload.client != id || upload.created.elapsed() >= UPLOAD_START_TIMEOUT {
+            return None;
+        }
+        Some((upload, self.files.temp_path()))
+    }
+
+    /// Where a finished upload goes.
+    pub fn file_path(&self, file_id: &str) -> PathBuf {
+        self.files.path(file_id)
+    }
+
+    /// Stores a received file (already at `file_path(file_id)`) and posts it
+    /// to the chat. False if the sender is gone or lost the right meanwhile;
+    /// the caller then deletes the file.
+    pub fn finish_upload(&mut self, id: ClientId, upload: PendingUpload, file_id: String, image: bool) -> bool {
+        let allowed = self.sessions.contains_key(&id)
+            && self.permissions(id).contains(Permissions::UPLOAD_FILES.union(Permissions::SEND_TEXT));
+        if !allowed {
+            return false;
+        }
+        let file = StoredFile {
+            id: file_id,
+            name: upload.name,
+            size: upload.size,
+            image,
+            uploaded_at: unix_now(),
+        };
+        let attachment = file.attachment();
+        let evicted = self.files.insert(file, self.quota.file_storage_bytes);
+        evicted.into_iter().for_each(|p| self.persister.remove_file(p));
+        self.persister
+            .write_file(self.files.index_path(), Arc::new(self.files.index_json()));
+        if let Err((code, message)) = self.post(id, upload.target, String::new(), Some(attachment)) {
+            self.send_to(id, ServerMsg::Error { code, message });
+        }
+        true
+    }
+
+    fn download(&mut self, id: ClientId, file: &str) -> Result<Deferred, (ErrorCode, String)> {
+        self.rate(id, |s| &mut s.downloads)?;
+        let Some(f) = self.files.get(file) else {
+            return Err((ErrorCode::NotFound, "Die Datei ist nicht mehr verfügbar".into()));
+        };
+        Ok(Deferred::SendFile {
+            id: f.id.clone(),
+            path: self.files.path(&f.id),
+            size: f.size,
+        })
     }
 
     pub fn set_history(&mut self, history: ChatHistory, path: std::path::PathBuf) {
@@ -491,6 +634,7 @@ impl State {
                 self.broadcast(&ServerMsg::ChannelUpdated(info));
             }
         }
+        self.shrink_files();
     }
 
     pub fn online(&self) -> usize {
@@ -685,6 +829,8 @@ impl State {
                 channel_ops: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
                 password_checks: Bucket::new(PASSWORD_CHECK_RATE.0, PASSWORD_CHECK_RATE.1),
                 icon_fetches: Bucket::new(ICON_FETCH_RATE.0, ICON_FETCH_RATE.1),
+                uploads: Bucket::new(UPLOAD_RATE.0, UPLOAD_RATE.1),
+                downloads: Bucket::new(DOWNLOAD_RATE.0, DOWNLOAD_RATE.1),
                 dropped: 0,
                 last_rate_notice: None,
             },
@@ -709,6 +855,7 @@ impl State {
 
     /// Removes a session. Safe to call twice (kick, then connection teardown).
     pub fn unregister(&mut self, id: ClientId, reason: LeaveReason) {
+        self.uploads.retain(|_, u| u.client != id);
         if self.sessions.remove(&id).is_some() {
             self.broadcast(&ServerMsg::ClientLeft { id, reason });
         }
@@ -757,6 +904,10 @@ impl State {
                 Ok(deferred) => return deferred,
                 Err(e) => Err(e),
             },
+            ClientMsg::Download { id: file } => match self.download(id, &file) {
+                Ok(deferred) => return Some(deferred),
+                Err(e) => Err(e),
+            },
             msg => self.dispatch(id, msg),
         };
         if let Err((code, message)) = result {
@@ -774,7 +925,8 @@ impl State {
                 self.send_to(id, ServerMsg::Pong { nonce });
                 Ok(())
             }
-            ClientMsg::JoinChannel { .. } => unreachable!("handled in handle()"),
+            ClientMsg::JoinChannel { .. } | ClientMsg::Download { .. } => unreachable!("handled in handle()"),
+            ClientMsg::StartUpload { target, name, size } => self.start_upload(id, target, name, size),
             // Routed to the instance by the connection task before reaching here.
             ClientMsg::UseInstanceKey { .. }
             | ClientMsg::ListVServers
@@ -998,12 +1150,18 @@ impl State {
         if text.is_empty() || text.chars().count() > MAX_TEXT_LEN {
             return deny(ErrorCode::InvalidRequest, "Nachricht leer oder zu lang");
         }
+        self.post(id, target, text, None)
+    }
+
+    /// Delivers a chat message (checked by the caller) and records it.
+    fn post(&mut self, id: ClientId, target: TextTarget, text: String, attachment: Option<Attachment>) -> Reply {
         let sender = &self.sessions[&id].info;
         let entry = HistoryEntry {
             from_name: sender.nickname.clone(),
             from_uid: sender.uid.clone(),
             text: text.clone(),
             time_ms: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            attachment: attachment.clone(),
         };
         let history_target = match target {
             TextTarget::Server => Some(None),
@@ -1015,6 +1173,7 @@ impl State {
             from_name: sender.nickname.clone(),
             target,
             text,
+            attachment,
         };
         let recipients: Vec<ClientId> = match target {
             TextTarget::Server => self.sessions.keys().copied().collect(),

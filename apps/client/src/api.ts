@@ -83,6 +83,7 @@ export interface Perms {
   edit_server: boolean;
   manage_groups: boolean;
   create_invites: boolean;
+  upload_files: boolean;
 }
 
 export interface GroupView {
@@ -109,6 +110,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "assign_groups", bit: 1 << 7, label: "Gruppen zuweisen", description: "Auch Berechtigungsschlüssel erzeugen" },
   { name: "manage_groups", bit: 1 << 11, label: "Gruppen verwalten", description: "Gruppen anlegen, ändern, löschen" },
   { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
+  { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
 ];
 
@@ -149,6 +151,8 @@ export interface VServerQuota {
   custom_icons: boolean;
   server_password: boolean;
   rename: boolean;
+  max_upload_bytes: number;
+  file_storage_bytes: number;
 }
 
 export interface VServerInfo {
@@ -165,6 +169,25 @@ export interface HistoryEntry {
   from_uid: string;
   text: string;
   time_ms: number;
+  attachment: Attachment | null;
+}
+
+/** A file shared in the chat; `image` is judged by the server from the content. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  image: boolean;
+}
+
+/** Same as `MAX_INLINE_IMAGE` in the Rust client. */
+export const MAX_INLINE_IMAGE = 16 * 1024 * 1024;
+
+export interface UploadProgress {
+  name: string;
+  sent: number;
+  size: number;
+  done: boolean;
 }
 
 export interface InstanceAdminInfo {
@@ -255,6 +278,7 @@ export interface ChatEvent {
   text: string;
   time_ms: number;
   system: boolean;
+  attachment: Attachment | null;
 }
 
 export interface Notice {
@@ -357,6 +381,9 @@ export const api = {
   parseLink: (text: string) => invoke<InviteLink | null>("parse_link", { text }),
   takeInviteLink: () => invoke<string | null>("take_invite_link"),
   makeInviteLink: (token: string | null) => invoke<string>("make_invite_link", { token }),
+  shareFile: (target: TextTarget, path: string | null) => invoke<void>("share_file", { target, path }),
+  fetchImage: (id: string) => invoke<string | null>("fetch_image", { id }),
+  saveAttachment: (id: string, name: string) => invoke<void>("save_attachment", { id, name }),
   trustFingerprint: (address: string, fingerprint: string) =>
     invoke<void>("trust_fingerprint", { address, fingerprint }),
   disconnect: () => invoke<void>("disconnect"),
@@ -398,6 +425,8 @@ export interface Handlers {
   invites: (list: InviteInfo[]) => void;
   inviteCreated: (token: string) => void;
   inviteLink: () => void;
+  fileImage: (e: { id: string; url: string | null }) => void;
+  uploadProgress: (p: UploadProgress) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -426,6 +455,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<InviteInfo[]>("invites", (e) => h.invites(e.payload)),
     listen<string>("invite-created", (e) => h.inviteCreated(e.payload)),
     listen<null>("invite-link", () => h.inviteLink()),
+    listen<{ id: string; url: string | null }>("file-image", (e) => h.fileImage(e.payload)),
+    listen<UploadProgress>("upload-progress", (e) => h.uploadProgress(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

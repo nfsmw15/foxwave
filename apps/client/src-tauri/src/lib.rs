@@ -1,6 +1,7 @@
 //! Tauri client: owns the server connection and audio engine and mirrors the
 //! server state to the web UI through events.
 
+mod files;
 mod settings;
 mod tray;
 
@@ -34,7 +35,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 13] = [
+const PERMISSION_NAMES: [(Permissions, &str); 14] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -47,6 +48,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 13] = [
     (Permissions::ASSIGN_GROUPS, "assign_groups"),
     (Permissions::MANAGE_GROUPS, "manage_groups"),
     (Permissions::CREATE_INVITES, "create_invites"),
+    (Permissions::UPLOAD_FILES, "upload_files"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -65,6 +67,7 @@ struct PermView {
     edit_server: bool,
     manage_groups: bool,
     create_invites: bool,
+    upload_files: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -83,6 +86,7 @@ impl From<Permissions> for PermView {
             edit_server: p.contains(Permissions::EDIT_SERVER),
             manage_groups: p.contains(Permissions::MANAGE_GROUPS),
             create_invites: p.contains(Permissions::CREATE_INVITES),
+            upload_files: p.contains(Permissions::UPLOAD_FILES),
         }
     }
 }
@@ -116,6 +120,7 @@ struct ChatEvent {
     text: String,
     time_ms: u64,
     system: bool,
+    attachment: Option<Attachment>,
 }
 
 #[derive(Clone, Serialize)]
@@ -279,6 +284,7 @@ pub struct App {
     window_focused: AtomicBool,
     /// An invite link that opened the app, until the UI picks it up.
     pending_link: Mutex<Option<String>>,
+    transfers: files::Transfers,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -381,6 +387,7 @@ impl App {
             sni: Mutex::new(None),
             window_focused: AtomicBool::new(true),
             pending_link: Mutex::new(None),
+            transfers: files::Transfers::default(),
         })
     }
 
@@ -418,6 +425,7 @@ impl App {
                 text,
                 time_ms: now_ms(),
                 system: true,
+                attachment: None,
             },
         );
     }
@@ -745,6 +753,10 @@ impl App {
                 false
             }
             Event::Message(msg) => self.handle_message(generation, msg),
+            Event::File { id, size, stream } => {
+                files::receive(self.clone(), id, size, stream);
+                true
+            }
         }
     }
 
@@ -811,6 +823,7 @@ impl App {
                 from_name,
                 target,
                 text,
+                attachment,
             } => {
                 changed = false;
                 if from != a.my_id {
@@ -829,8 +842,13 @@ impl App {
                         text,
                         time_ms: now_ms(),
                         system: false,
+                        attachment,
                     },
                 );
+            }
+            ServerMsg::UploadReady { upload } => {
+                changed = false;
+                files::start_upload(files::app_arc(self), a.session.clone(), upload);
             }
             ServerMsg::Error { message, .. } => {
                 changed = false;
@@ -1439,6 +1457,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|tauri_app| {
             let app = Arc::new(App::new(tauri_app.handle().clone())?);
             tauri_app.manage(app.clone());
@@ -1514,6 +1533,9 @@ pub fn run() {
             parse_link,
             take_invite_link,
             make_invite_link,
+            files::share_file,
+            files::fetch_image,
+            files::save_attachment,
             trust_fingerprint,
             disconnect,
             send,

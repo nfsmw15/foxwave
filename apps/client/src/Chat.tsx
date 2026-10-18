@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorText, type ChatEvent, type ClientInfo, type Snapshot, type TextTarget } from "./api";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  api,
+  errorText,
+  MAX_INLINE_IMAGE,
+  type Attachment,
+  type ChatEvent,
+  type ClientInfo,
+  type Snapshot,
+  type TextTarget,
+  type UploadProgress,
+} from "./api";
+import { StatusIcon } from "./icons";
 
 /** `old`: from the history (shown dimmed). */
 export type ChatLine = ChatEvent & { old?: boolean };
@@ -28,6 +40,58 @@ interface Props {
   onError: (e: string) => void;
   /** Tabs with an unread message that mentions us. */
   mentioned: Set<string>;
+  /** Loaded images by file id; `null` if one couldn't be shown. */
+  images: Record<string, string | null>;
+  upload: UploadProgress | null;
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+}
+
+function save(a: Attachment, onError: (e: string) => void) {
+  api.saveAttachment(a.id, a.name).catch((e) => onError(errorText(e)));
+}
+
+function FileCard({ a, onError, note }: { a: Attachment; onError: (e: string) => void; note?: string }) {
+  return (
+    <div className="file-card">
+      <StatusIcon name="file" title="Datei" size={20} />
+      <div className="file-info">
+        <span className="file-name" title={a.name}>
+          {a.name}
+        </span>
+        <span className="hint">{note ?? formatSize(a.size)}</span>
+      </div>
+      <button className="small" onClick={() => save(a, onError)}>
+        Speichern …
+      </button>
+    </div>
+  );
+}
+
+/** Images show inline (loaded on demand); everything else is a card to save. */
+function AttachmentView(p: {
+  a: Attachment;
+  url: string | null | undefined;
+  onOpen: (a: Attachment, url: string) => void;
+  onError: (e: string) => void;
+}) {
+  const inline = p.a.image && p.a.size <= MAX_INLINE_IMAGE;
+  useEffect(() => {
+    if (inline && p.url === undefined) api.fetchImage(p.a.id).catch(() => {});
+  }, [inline, p.a.id, p.url]);
+  if (!inline) return <FileCard a={p.a} onError={p.onError} />;
+  if (p.url === null) return <FileCard a={p.a} onError={p.onError} note="Bild nicht verfügbar" />;
+  if (p.url === undefined) return <div className="image-placeholder">Bild wird geladen …</div>;
+  const url = p.url;
+  return (
+    <button className="image-button" title={p.a.name} onClick={() => p.onOpen(p.a, url)}>
+      <img className="chat-image" src={url} alt={p.a.name} />
+    </button>
+  );
 }
 
 const time = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -103,6 +167,8 @@ function renderText(text: string, nicknames: string[]) {
 
 export function Chat(p: Props) {
   const [draft, setDraft] = useState("");
+  const [viewer, setViewer] = useState<{ a: Attachment; url: string } | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [suggestIndex, setSuggestIndex] = useState(0);
   const [caret, setCaret] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -157,9 +223,37 @@ export function Chat(p: Props) {
   };
 
   const peerOffline = p.tab.startsWith("pm:") && !p.clientsById.has(Number(p.tab.slice(3)));
+  const canShare = p.snap.connected && p.snap.perms.upload_files && p.snap.perms.send_text && !peerOffline;
+  const share = (path: string | null) =>
+    api.shareFile(targetOf(p.tab), path).catch((e) => p.onError(errorText(e)));
+
+  // Files dropped onto the window go to the open chat tab.
+  const shareRef = useRef({ canShare, share });
+  shareRef.current = { canShare, share };
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWebview()
+      .onDragDropEvent((e) => {
+        const t = e.payload.type;
+        if (t === "enter" || t === "over") setDragging(shareRef.current.canShare);
+        else setDragging(false);
+        if (t === "drop" && shareRef.current.canShare && e.payload.paths.length > 0) {
+          if (e.payload.paths.length > 1) p.onError("Bitte nur eine Datei auf einmal");
+          shareRef.current.share(e.payload.paths[0]);
+        }
+      })
+      .then((u) => (cancelled ? u() : (off = u)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
-    <div className="chat">
+    <div className={dragging ? "chat dragging" : "chat"}>
       <div className="tabs">
         {["server", "channel", ...pmKeys].map((key) => (
           <button key={key} className={key === p.tab ? "tab active" : "tab"} onClick={() => p.onTab(key)}>
@@ -194,10 +288,43 @@ export function Chat(p: Props) {
           >
             <span className="time">{time(l.time_ms)}</span>
             {!l.system && <span className={l.from === p.snap.my_id ? "author me" : "author"}>{l.from_name}:</span>}
-            <span className="text">{l.system ? l.text : renderText(l.text, nicknames)}</span>
+            <span className="text">
+              {l.system ? l.text : renderText(l.text, nicknames)}
+              {l.attachment && (
+                <AttachmentView
+                  a={l.attachment}
+                  url={p.images[l.attachment.id]}
+                  onOpen={(a, url) => setViewer({ a, url })}
+                  onError={p.onError}
+                />
+              )}
+            </span>
           </div>
         ))}
       </div>
+      {p.upload && !p.upload.done && (
+        <div className="upload-progress" title={p.upload.name}>
+          <span>Sende {p.upload.name} …</span>
+          <div className="meter">
+            <div className="meter-fill" style={{ width: `${(100 * p.upload.sent) / p.upload.size}%` }} />
+          </div>
+        </div>
+      )}
+      {viewer && (
+        <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && setViewer(null)}>
+          <div className="image-viewer" onKeyDown={(e) => e.key === "Escape" && setViewer(null)}>
+            <img src={viewer.url} alt={viewer.a.name} onClick={() => setViewer(null)} />
+            <div className="actions">
+              <span className="file-name">{viewer.a.name}</span>
+              <span className="grow" />
+              <button onClick={() => save(viewer.a, p.onError)}>Speichern …</button>
+              <button className="primary" autoFocus onClick={() => setViewer(null)}>
+                Schließen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <div className="composer">
         {suggestions.length > 0 && (
           <ul className="suggestions">
@@ -215,6 +342,16 @@ export function Chat(p: Props) {
               </li>
             ))}
           </ul>
+        )}
+        {p.snap.perms.upload_files && (
+          <button
+            className="attach"
+            title="Bild oder Datei teilen (oder ins Fenster ziehen)"
+            disabled={!canShare}
+            onClick={() => share(null)}
+          >
+            <StatusIcon name="clip" title="Datei teilen" size={16} />
+          </button>
         )}
         <input
           ref={inputRef}

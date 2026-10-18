@@ -128,11 +128,20 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)
 }
 
+pub use quinn::RecvStream;
+
 #[derive(Debug)]
 pub enum Event {
     Message(ServerMsg),
     Voice(VoicePacket),
     Disconnected(String),
+    /// A file we asked for with `ClientMsg::Download`; read `size` bytes
+    /// from the stream.
+    File {
+        id: String,
+        size: u64,
+        stream: quinn::RecvStream,
+    },
 }
 
 /// A live connection. Dropping it does not close the connection; call [`Session::close`].
@@ -151,6 +160,36 @@ impl Session {
 
     pub fn send_voice(&self, seq: u16, flags: u8, opus: &[u8]) -> anyhow::Result<()> {
         self.conn.send_datagram(encode_client_voice(seq, flags, opus))?;
+        Ok(())
+    }
+
+    /// Sends a file announced with `ClientMsg::StartUpload` once the server
+    /// answered with `UploadReady`. `progress` gets the bytes sent so far.
+    pub async fn upload(
+        &self,
+        token: u64,
+        mut file: impl tokio::io::AsyncRead + Unpin,
+        size: u64,
+        mut progress: impl FnMut(u64),
+    ) -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut send = self.conn.open_uni().await?;
+        send.write_all(&token.to_le_bytes()).await?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut sent = 0u64;
+        while sent < size {
+            let want = buf.len().min((size - sent) as usize);
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                bail!("Datei ist kürzer als angekündigt");
+            }
+            send.write_all(&buf[..n]).await?;
+            sent += n as u64;
+            progress(sent);
+        }
+        send.finish()?;
+        // Done once the server has read everything.
+        let _ = send.stopped().await;
         Ok(())
     }
 
@@ -309,6 +348,28 @@ async fn connect_once(
         let _ = reader_events.send(Event::Disconnected(reason));
     });
 
+    // Files we asked for arrive on streams the server opens.
+    let file_events = event_tx.clone();
+    let file_conn = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(mut stream) = file_conn.accept_uni().await {
+            let mut header = [0u8; FILE_ID_LEN + 8];
+            let read = tokio::time::timeout(CONNECT_TIMEOUT, stream.read_exact(&mut header)).await;
+            if !matches!(read, Ok(Ok(()))) {
+                continue;
+            }
+            let id = String::from_utf8_lossy(&header[..FILE_ID_LEN]).into_owned();
+            let size = u64::from_le_bytes(header[FILE_ID_LEN..].try_into().expect("8 bytes"));
+            if !is_file_id(&id) {
+                let _ = stream.stop(1u32.into());
+                continue;
+            }
+            if file_events.send(Event::File { id, size, stream }).is_err() {
+                break;
+            }
+        }
+    });
+
     let voice_conn = conn.clone();
     tokio::spawn(async move {
         while let Ok(data) = voice_conn.read_datagram().await {
@@ -461,6 +522,8 @@ fn client_config(verifier: Arc<PinningVerifier>) -> anyhow::Result<quinn::Client
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+    // Downloads come on server-opened streams.
+    transport.max_concurrent_uni_streams(4u32.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

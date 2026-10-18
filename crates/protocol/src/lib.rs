@@ -28,6 +28,13 @@ pub const MAX_GROUPS: usize = 32;
 pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
 pub const MAX_PRIVILEGE_KEYS: usize = 100;
 pub const MAX_INVITES: usize = 100;
+pub const MAX_FILE_NAME_LEN: usize = 128;
+/// Largest per-file limit an instance admin can allow.
+pub const MAX_CONFIGURABLE_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest file storage an instance admin can give one virtual server.
+pub const MAX_CONFIGURABLE_FILE_STORAGE: u64 = 10 * 1024 * 1024 * 1024;
+/// Length of a file id (hex) at the start of a download stream.
+pub const FILE_ID_LEN: usize = 32;
 /// Longest validity of an invite with an expiry (30 days).
 pub const MAX_INVITE_LIFETIME_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_AWAY_MESSAGE_LEN: usize = 80;
@@ -77,8 +84,10 @@ impl Permissions {
     pub const MANAGE_GROUPS: Self = Self(1 << 11);
     /// Create and revoke invites that let people past the server password.
     pub const CREATE_INVITES: Self = Self(1 << 12);
+    /// Share images and files in the chat.
+    pub const UPLOAD_FILES: Self = Self(1 << 13);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 13) - 1);
+    pub const KNOWN: Self = Self((1 << 14) - 1);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -394,6 +403,19 @@ pub enum ClientMsg {
     DeleteInvite {
         token: String,
     },
+    /// Requires UPLOAD_FILES. Answered with `UploadReady`; the file then goes
+    /// on a new unidirectional stream: the 8-byte token (little endian),
+    /// followed by exactly `size` bytes.
+    StartUpload {
+        target: TextTarget,
+        name: String,
+        size: u64,
+    },
+    /// The server answers on a new unidirectional stream: the file id
+    /// ([`FILE_ID_LEN`] bytes), the size (8 bytes, little endian), the content.
+    Download {
+        id: String,
+    },
     /// `None` returns from away.
     SetAway {
         message: Option<String>,
@@ -443,6 +465,47 @@ pub struct HistoryEntry {
     pub text: String,
     /// Unix milliseconds.
     pub time_ms: u64,
+    #[serde(default)]
+    pub attachment: Option<Attachment>,
+}
+
+/// A file shared in the chat. Fetched with `ClientMsg::Download`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Random, [`FILE_ID_LEN`] hex characters.
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    /// PNG, JPEG, GIF or WebP, recognised by its content (never SVG).
+    pub image: bool,
+}
+
+/// True for images the client may display inline, judged by the first bytes.
+pub fn is_inline_image(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+}
+
+/// MIME type of an inline image, by content.
+pub fn image_mime(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if is_inline_image(head) {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn is_file_id(id: &str) -> bool {
+    id.len() == FILE_ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +527,20 @@ pub struct VServerQuota {
     pub server_password: bool,
     /// VServer admins may rename their server.
     pub rename: bool,
+    /// Largest file that may be shared in the chat (0: no uploads).
+    #[serde(default = "default_upload_bytes")]
+    pub max_upload_bytes: u64,
+    /// Space for shared files; the oldest are deleted beyond this.
+    #[serde(default = "default_file_storage")]
+    pub file_storage_bytes: u64,
+}
+
+fn default_upload_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
+fn default_file_storage() -> u64 {
+    256 * 1024 * 1024
 }
 
 impl Default for VServerQuota {
@@ -475,6 +552,8 @@ impl Default for VServerQuota {
             custom_icons: true,
             server_password: true,
             rename: true,
+            max_upload_bytes: default_upload_bytes(),
+            file_storage_bytes: default_file_storage(),
         }
     }
 }
@@ -657,6 +736,7 @@ pub enum ServerMsg {
         from_name: String,
         target: TextTarget,
         text: String,
+        attachment: Option<Attachment>,
     },
     Kicked {
         reason: String,
@@ -695,6 +775,10 @@ pub enum ServerMsg {
     },
     /// Reply to `ListInvites` and after creating/deleting an invite.
     Invites(Vec<InviteInfo>),
+    /// Reply to `StartUpload`: send the file with this token now.
+    UploadReady {
+        upload: u64,
+    },
     Poked {
         from: ClientId,
         from_name: String,
@@ -1063,6 +1147,12 @@ mod tests {
             from_uid: "a".repeat(64),
             text: "😀".repeat(MAX_TEXT_LEN),
             time_ms: u64::MAX,
+            attachment: Some(Attachment {
+                id: "0".repeat(FILE_ID_LEN),
+                name: "😀".repeat(MAX_FILE_NAME_LEN),
+                size: u64::MAX,
+                image: true,
+            }),
         };
         let msg = ServerMsg::History {
             channel: Some(1),
@@ -1070,6 +1160,18 @@ mod tests {
         };
         let size = postcard::to_stdvec(&msg).unwrap().len();
         assert!(size < MAX_FRAME_LEN, "{size}");
+    }
+
+    #[test]
+    fn images_are_recognised_by_content() {
+        assert!(is_inline_image(b"\x89PNG\r\n\x1a\n...."));
+        assert!(is_inline_image(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(is_inline_image(b"GIF89a.."));
+        assert!(is_inline_image(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(!is_inline_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"));
+        assert!(!is_inline_image(b"RIFF\0\0\0\0WAVE"));
+        assert_eq!(image_mime(b"GIF87a"), Some("image/gif"));
+        assert_eq!(image_mime(b"%PDF-1.7"), None);
     }
 
     #[test]

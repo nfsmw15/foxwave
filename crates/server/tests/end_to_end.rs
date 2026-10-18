@@ -1665,6 +1665,7 @@ async fn quotas_limit_virtual_server_admins() {
         custom_icons: false,
         server_password: false,
         rename: false,
+        ..VServerQuota::default()
     };
     let (_, key) = create_vserver(&mut boss, "klein", quota).await;
     let mut a = connect(&at(&server, "klein"), "a", &test_identity(), Some(&server.fingerprint), None, None)
@@ -2192,4 +2193,103 @@ async fn invites_are_ignored_without_server_password() {
     let server = start_server().await;
     let fp = Some(server.fingerprint.as_str());
     connect(&server.addr, "x", &test_identity(), fp, None, Some("ffff")).await.unwrap();
+}
+
+// ---- files in chat ----
+
+async fn share_file(c: &mut Connected, target: TextTarget, name: &str, data: &[u8]) -> u64 {
+    c.session
+        .send(ClientMsg::StartUpload { target, name: name.into(), size: data.len() as u64 })
+        .unwrap();
+    let ServerMsg::UploadReady { upload } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::UploadReady { .. })).await
+    else {
+        unreachable!()
+    };
+    upload
+}
+
+async fn download(c: &mut Connected, id: &str) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    c.session.send(ClientMsg::Download { id: id.into() }).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match c.events.recv().await.expect("event stream ended") {
+                Event::File { id: got, size, mut stream } if got == id => {
+                    let mut data = Vec::new();
+                    (&mut stream).take(size).read_to_end(&mut data).await.unwrap();
+                    return data;
+                }
+                Event::Message(ServerMsg::Error { message, .. }) => panic!("download refused: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the file")
+}
+
+fn attachment_of(msg: ServerMsg) -> Attachment {
+    let ServerMsg::Text { attachment: Some(a), .. } = msg else {
+        panic!("expected a message with attachment, got {msg:?}")
+    };
+    a
+}
+
+#[tokio::test]
+async fn shared_files_reach_the_chat_and_can_be_downloaded() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut viewer = join(&server, "viewer").await;
+
+    let mut image = test_png(1);
+    image.resize(200_000, 7);
+    let token = share_file(&mut admin, TextTarget::Server, "../../etc/Urlaub.png", &image).await;
+    admin.session.upload(token, &image[..], image.len() as u64, |_| {}).await.unwrap();
+    let got = attachment_of(expect_msg(&mut viewer.events, |m| matches!(m, ServerMsg::Text { .. })).await);
+    // Paths are stripped from names; the content decides what counts as image.
+    assert_eq!((got.name.as_str(), got.size, got.image), ("Urlaub.png", 200_000, true));
+    assert_eq!(download(&mut viewer, &got.id).await, image);
+
+    let doc = b"#!/bin/sh\necho hallo\n".to_vec();
+    let token = share_file(&mut admin, TextTarget::Channel, "bild.png", &doc).await;
+    admin.session.upload(token, &doc[..], doc.len() as u64, |_| {}).await.unwrap();
+    let got = attachment_of(expect_msg(&mut viewer.events, |m| matches!(m, ServerMsg::Text { .. })).await);
+    assert!(!got.image, "a script named .png is not an image");
+
+    // Later joiners see the server chat's files in the history.
+    let mut late = join(&server, "late").await;
+    let entries = history(&mut late, None).await;
+    assert_eq!(entries.last().and_then(|e| e.attachment.as_ref()).map(|a| a.name.as_str()), Some("Urlaub.png"));
+
+    // Unknown files are refused.
+    viewer.session.send(ClientMsg::Download { id: "0".repeat(32) }).unwrap();
+    expect_msg(&mut viewer.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+}
+
+#[tokio::test]
+async fn uploads_need_permission_and_respect_the_size_limit() {
+    let server = start_server().await;
+    let mut user = join(&server, "user").await;
+    user.session
+        .send(ClientMsg::StartUpload { target: TextTarget::Server, name: "a.txt".into(), size: 10 })
+        .unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::StartUpload { target: TextTarget::Server, name: "big.bin".into(), size: 9 * 1024 * 1024 })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::LimitReached, .. })).await;
+
+    // A token is only good for its own client.
+    let token = share_file(&mut admin, TextTarget::Server, "a.txt", b"hallo").await;
+    let stolen = user.session.upload(token, &b"boese"[..], 5, |_| {}).await;
+    let posted = timeout(
+        Duration::from_millis(500),
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Text { .. })),
+    )
+    .await;
+    assert!(posted.is_err() || stolen.is_err(), "upload with someone else's token was accepted");
 }

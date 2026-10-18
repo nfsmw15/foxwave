@@ -9,6 +9,7 @@ import {
   type PrivilegeKeyInfo,
   type InviteInfo,
   type InviteLink,
+  type UploadProgress,
   type ChannelInfo,
   type ChatEvent,
   type ClientInfo,
@@ -70,6 +71,7 @@ const EMPTY: Snapshot = {
     edit_server: false,
     manage_groups: false,
     create_invites: false,
+    upload_files: false,
   },
 };
 
@@ -119,6 +121,8 @@ export default function App() {
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
+  const [images, setImages] = useState<Record<string, string | null>>({});
+  const [upload, setUpload] = useState<UploadProgress | null>(null);
   const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
@@ -214,6 +218,7 @@ export default function App() {
           time_ms: e.time_ms,
           system: false,
           old: true,
+          attachment: e.attachment,
         }));
         // The server chat keeps lines that arrived meanwhile (e.g. the welcome
         // text); a channel's tab starts fresh with that channel's history.
@@ -224,6 +229,8 @@ export default function App() {
       },
       vserverKey: setVserverKey,
       invites: setInvites,
+      fileImage: ({ id, url }) => setImages((m) => ({ ...m, [id]: url })),
+      uploadProgress: setUpload,
       inviteCreated: setCreatedInvite,
       inviteLink: () =>
         takeLink().then((link) => link && setDialog({ kind: "connect", link })),
@@ -664,6 +671,8 @@ export default function App() {
             }}
             clientsById={clientsById}
             mentioned={mentioned}
+            images={images}
+            upload={upload}
             onError={(e) => toast({ level: "error", text: e })}
           />
         </section>

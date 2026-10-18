@@ -99,4 +99,6 @@ pub fn valid_quota(q: &VServerQuota) -> bool {
     (1..=MAX_CONFIGURABLE_CLIENTS).contains(&q.max_clients)
         && (1..=MAX_CONFIGURABLE_CHANNELS).contains(&q.max_channels)
         && q.max_codec_quality <= MAX_CODEC_QUALITY
+        && q.max_upload_bytes <= MAX_CONFIGURABLE_UPLOAD_BYTES
+        && q.file_storage_bytes <= MAX_CONFIGURABLE_FILE_STORAGE
 }

@@ -268,7 +268,8 @@ impl Persisted {
             .union(Permissions::KICK_CLIENTS)
             .union(Permissions::BAN_CLIENTS)
             .union(Permissions::JOIN_WITHOUT_PASSWORD)
-            .union(Permissions::CREATE_INVITES);
+            .union(Permissions::CREATE_INVITES)
+            .union(Permissions::UPLOAD_FILES);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL),
