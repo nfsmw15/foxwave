@@ -2,6 +2,7 @@
 //! server state to the web UI through events.
 
 mod settings;
+mod tray;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -262,6 +263,10 @@ pub struct App {
     reconnect_streak: AtomicU32,
     /// The tray icon exists, so hiding the window on close is safe.
     tray_ok: AtomicBool,
+    tray_state: Mutex<tray::TrayState>,
+    #[cfg(target_os = "linux")]
+    sni: Mutex<Option<ksni::Handle<tray::sni::SniTray>>>,
+    window_focused: AtomicBool,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -340,6 +345,10 @@ impl App {
             connected_since: Mutex::new(None),
             reconnect_streak: AtomicU32::new(0),
             tray_ok: AtomicBool::new(false),
+            tray_state: Mutex::new(tray::TrayState::default()),
+            #[cfg(target_os = "linux")]
+            sni: Mutex::new(None),
+            window_focused: AtomicBool::new(true),
         })
     }
 
@@ -742,6 +751,9 @@ impl App {
                 text,
             } => {
                 changed = false;
+                if from != a.my_id {
+                    self.notify_unread();
+                }
                 self.emit(
                     "chat",
                     ChatEvent {
@@ -784,6 +796,7 @@ impl App {
                 message,
             } => {
                 changed = false;
+                self.notify_unread();
                 self.emit("poke", PokeEvent { from, from_name, message });
             }
             ServerMsg::DefaultChannelChanged { channel } => {
@@ -891,6 +904,40 @@ impl App {
         self.send(ClientMsg::SetVoiceState { muted, deafened })
     }
 
+    /// Changes the tray icon's state and redraws it if anything changed.
+    fn update_tray(&self, f: impl FnOnce(&mut tray::TrayState)) {
+        let new = {
+            let mut st = self.tray_state.lock().unwrap();
+            let before = *st;
+            f(&mut st);
+            if *st == before {
+                return;
+            }
+            *st
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(handle) = self.sni.lock().unwrap().clone() {
+            tauri::async_runtime::spawn(async move {
+                handle.update(move |t| t.state = new).await;
+            });
+            return;
+        }
+        #[cfg(desktop)]
+        if let Some(icon) = self.handle.tray_by_id("main") {
+            let size = 32;
+            let image = tauri::image::Image::new_owned(tray::draw_rgba(size, new), size, size);
+            let _ = icon.set_icon(Some(image));
+            let _ = icon.set_tooltip(Some(tray::tooltip(new)));
+        }
+    }
+
+    /// Unread marker in the tray while the window isn't in front.
+    fn notify_unread(&self) {
+        if !self.window_focused.load(Ordering::Relaxed) {
+            self.update_tray(|s| s.unread = true);
+        }
+    }
+
     /// Mute/deafen toggles for the tray menu, based on our current state.
     fn toggle_voice(&self, mute: bool) {
         let me = self
@@ -974,6 +1021,17 @@ impl App {
                 Some(a) => (a.is_transmitting(), Some(a.input_level_db())),
                 None => (false, None),
             };
+            let muted = self
+                .conn
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|a| a.clients.get(&a.my_id).map(|c| c.muted));
+            self.update_tray(|s| {
+                s.connected = muted.is_some();
+                s.muted = muted.unwrap_or(false);
+                s.transmitting = transmitting;
+            });
             let mut now: Vec<ClientId> = {
                 let mut speaking = self.speaking.lock().unwrap();
                 speaking.retain(|_, t| t.elapsed() < SPEAKING_TIMEOUT);
@@ -1163,7 +1221,7 @@ fn audio_preview(app: AppState, on: bool) {
     }
 }
 
-fn show_main_window(handle: &AppHandle) {
+pub(crate) fn show_main_window(handle: &AppHandle) {
     if let Some(w) = handle.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -1218,9 +1276,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
-    }
+    let size = 32;
+    tray = tray.icon(tauri::image::Image::new_owned(
+        tray::draw_rgba(size, tray::TrayState::default()),
+        size,
+        size,
+    ));
     tray.build(app)?;
     Ok(())
 }
@@ -1257,17 +1318,43 @@ pub fn run() {
             if let Err(e) = app.register_ptt() {
                 tracing::warn!("{e}");
             }
+            // Linux: StatusNotifierItem (left click opens, right click menu);
+            // falls back to Tauri's tray if the desktop has no SNI host.
+            #[cfg(target_os = "linux")]
+            {
+                use ksni::TrayMethods;
+                let sni = tray::sni::SniTray {
+                    handle: tauri_app.handle().clone(),
+                    state: tray::TrayState::default(),
+                };
+                match tauri::async_runtime::block_on(sni.spawn()) {
+                    Ok(handle) => {
+                        *app.sni.lock().unwrap() = Some(handle);
+                        app.tray_ok.store(true, Ordering::Relaxed);
+                    }
+                    Err(e) => tracing::warn!("StatusNotifierItem unavailable, using fallback tray: {e}"),
+                }
+            }
             #[cfg(desktop)]
-            match setup_tray(tauri_app) {
-                Ok(()) => app.tray_ok.store(true, Ordering::Relaxed),
-                // Not every desktop has a tray; the app works without it.
-                Err(e) => tracing::warn!("tray icon unavailable: {e}"),
+            if !app.tray_ok.load(Ordering::Relaxed) {
+                match setup_tray(tauri_app) {
+                    Ok(()) => app.tray_ok.store(true, Ordering::Relaxed),
+                    // Not every desktop has a tray; the app works without it.
+                    Err(e) => tracing::warn!("tray icon unavailable: {e}"),
+                }
             }
             tauri::async_runtime::spawn(app.ticker());
             Ok(())
         })
         .on_window_event(|window, event| {
             // Keep running in the tray instead of quitting, if enabled.
+            if let tauri::WindowEvent::Focused(focused) = event {
+                let app = window.state::<Arc<App>>();
+                app.window_focused.store(*focused, Ordering::Relaxed);
+                if *focused {
+                    app.update_tray(|s| s.unread = false);
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.state::<Arc<App>>();
                 let to_tray = app.tray_ok.load(Ordering::Relaxed) && app.settings.lock().unwrap().close_to_tray;
