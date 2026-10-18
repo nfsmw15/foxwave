@@ -191,6 +191,8 @@ async fn normal_user_cannot_create_channel_but_admin_can() {
         password: Some("geheim".into()),
         codec: Codec::DEFAULT,
         icon: Icon::Default,
+        needed_talk_power: 0,
+        access: ChannelAccess::default(),
     };
     c.session.send(create()).unwrap();
     let err = expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { .. })).await;
@@ -231,6 +233,8 @@ async fn channel_password_is_enforced() {
             password: Some("pw".into()),
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -557,6 +561,8 @@ async fn channel_count_is_capped() {
         password: None,
         codec: Codec::DEFAULT,
         icon: Icon::Default,
+        needed_talk_power: 0,
+        access: ChannelAccess::default(),
     };
     admin.session.send(create("eins")).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
@@ -871,6 +877,8 @@ async fn correct_password_spam_is_rate_limited() {
             password: Some("pw".into()),
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1088,6 +1096,8 @@ async fn channel_codec_can_be_set_and_is_validated() {
             password: None,
             codec: music,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1105,6 +1115,8 @@ async fn channel_codec_can_be_set_and_is_validated() {
         password: None,
         codec: Some(codec),
         icon: None,
+        needed_talk_power: None,
+        access: None,
     };
     admin.session.send(edit(voice)).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.codec == voice)).await;
@@ -1146,6 +1158,8 @@ fn edit_icon(channel: ChannelId, icon: Icon) -> ClientMsg {
         password: None,
         codec: None,
         icon: Some(icon),
+        needed_talk_power: None,
+        access: None,
     }
 }
 
@@ -1271,6 +1285,7 @@ async fn new_group(admin: &mut Connected, name: &str, permissions: Permissions) 
         .send(ClientMsg::CreateGroup {
             name: name.into(),
             permissions,
+            talk_power: 0,
         })
         .unwrap();
     let ServerMsg::GroupCreated(g) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::GroupCreated(_))).await
@@ -1298,6 +1313,7 @@ async fn admin_manages_groups() {
             group: g.id,
             name: Some("VIP".into()),
             permissions: Some(more),
+            talk_power: None,
         })
         .unwrap();
     let ServerMsg::GroupUpdated(updated) =
@@ -1334,18 +1350,18 @@ async fn group_management_cannot_escalate() {
     let denied = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
     // Create a group with rights the manager doesn't have.
     m.session
-        .send(ClientMsg::CreateGroup { name: "Bann".into(), permissions: Permissions::BAN_CLIENTS })
+        .send(ClientMsg::CreateGroup { name: "Bann".into(), permissions: Permissions::BAN_CLIENTS, talk_power: 0 })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // Edit their own group, the admin group, or lift a group to their own level.
     for group in [managers.id, 1] {
         m.session
-            .send(ClientMsg::EditGroup { group, name: Some("x".into()), permissions: None })
+            .send(ClientMsg::EditGroup { group, name: Some("x".into()), permissions: None, talk_power: None })
             .unwrap();
         expect_msg(&mut m.events, denied).await;
     }
     m.session
-        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(manager_perms) })
+        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(manager_perms), talk_power: None })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // Group changes are rate limited (burst 5); continue in a fresh session.
@@ -1360,7 +1376,7 @@ async fn group_management_cannot_escalate() {
     expect_msg(&mut m.events, denied).await;
     // But lower groups are fine.
     m.session
-        .send(ClientMsg::EditGroup { group: 3, name: Some("Mitglied".into()), permissions: None })
+        .send(ClientMsg::EditGroup { group: 3, name: Some("Mitglied".into()), permissions: None, talk_power: None })
         .unwrap();
     expect_msg(&mut m.events, |x| matches!(x, ServerMsg::GroupUpdated(g) if g.name == "Mitglied")).await;
 }
@@ -1428,7 +1444,7 @@ async fn managers_cannot_mint_peers_but_full_admins_can_make_co_admins() {
     let denied = |x: &ServerMsg| matches!(x, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
     // A group equal to the manager's own rights...
     m.session
-        .send(ClientMsg::CreateGroup { name: "Klon".into(), permissions: manager_perms })
+        .send(ClientMsg::CreateGroup { name: "Klon".into(), permissions: manager_perms, talk_power: 0 })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // ...keys for the manager's own group...
@@ -1540,6 +1556,8 @@ async fn admin_sets_default_channel_for_new_clients() {
             password: None,
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1575,6 +1593,8 @@ async fn spacers_are_ordinary_channels() {
             password: None,
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(spacer) =
@@ -1723,6 +1743,8 @@ async fn codec_quality_is_capped_by_quota() {
         password: None,
         codec: Codec { kind: CodecKind::Voice, quality: q },
         icon: Icon::Default,
+        needed_talk_power: 0,
+        access: ChannelAccess::default(),
     };
     a.session.send(create(5)).unwrap();
     expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
@@ -2038,6 +2060,8 @@ async fn joining_a_channel_sends_its_history() {
             password: None,
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(raum) =
@@ -2324,4 +2348,187 @@ async fn fingerprint_probe_sends_nothing() {
     // The probe never registered as a client.
     let c = join(&server, "x").await;
     assert_eq!(c.welcome.clients.len(), 1);
+}
+
+// ---- talk power, channel access, profiles ----
+
+async fn voice_within(c: &mut Connected, wait: Duration) -> bool {
+    timeout(wait, async {
+        loop {
+            if let Event::Voice(_) = c.events.recv().await.unwrap() {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn new_channel(admin: &mut Connected, name: &str, needed_talk_power: u32, access: ChannelAccess) -> ChannelId {
+    admin
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: None,
+            name: name.into(),
+            topic: String::new(),
+            password: None,
+            codec: Codec::DEFAULT,
+            icon: Icon::Default,
+            needed_talk_power,
+            access,
+        })
+        .unwrap();
+    let ServerMsg::ChannelCreated(info) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == name)).await
+    else {
+        unreachable!()
+    };
+    info.id
+}
+
+async fn enter(c: &mut Connected, channel: ChannelId) {
+    let me = c.welcome.your_id;
+    c.session.send(ClientMsg::JoinChannel { channel, password: None }).unwrap();
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == me && x.channel == channel)).await;
+}
+
+#[tokio::test]
+async fn talk_power_and_talk_requests() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let stage = new_channel(&mut admin, "Bühne", 50, ChannelAccess::default()).await;
+    let mut speaker = join(&server, "sprecher").await;
+    let mut listener = join(&server, "hoerer").await;
+    let speaker_id = speaker.welcome.your_id;
+    enter(&mut speaker, stage).await;
+    enter(&mut listener, stage).await;
+
+    // Normal users have talk power 0: not heard in a channel that needs 50.
+    speaker.session.send_voice(1, 0, b"x").unwrap();
+    assert!(!voice_within(&mut listener, Duration::from_millis(400)).await);
+
+    speaker.session.send(ClientMsg::RequestTalk { message: Some("darf ich?".into()) }).unwrap();
+    expect_msg(&mut admin.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == speaker_id && c.talk_request.as_deref() == Some("darf ich?"))
+    })
+    .await;
+    // Normal users can't grant it.
+    listener.session.send(ClientMsg::SetTalker { client: speaker_id, talker: true }).unwrap();
+    expect_msg(&mut listener.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    admin.session.send(ClientMsg::SetTalker { client: speaker_id, talker: true }).unwrap();
+    expect_msg(&mut speaker.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == speaker_id && c.talker && c.talk_request.is_none())
+    })
+    .await;
+    speaker.session.send_voice(2, 0, b"y").unwrap();
+    assert!(voice_within(&mut listener, Duration::from_secs(5)).await);
+
+    // The permission ends when leaving the channel.
+    let lobby = speaker.welcome.default_channel;
+    enter(&mut speaker, lobby).await;
+    speaker.session.send(ClientMsg::JoinChannel { channel: stage, password: None }).unwrap();
+    expect_msg(&mut speaker.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == speaker_id && c.channel == stage && !c.talker)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn channel_access_by_group() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let only_mods = ChannelAccess { join: Some(vec![2]), ..ChannelAccess::default() };
+    let intern = new_channel(&mut admin, "Intern", 0, only_mods).await;
+    let read_only = ChannelAccess { text: Some(vec![]), ..ChannelAccess::default() };
+    let news = new_channel(&mut admin, "News", 0, read_only).await;
+
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::JoinChannel { channel: intern, password: None }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    // Admins are never restricted.
+    enter(&mut admin, intern).await;
+
+    enter(&mut user, news).await;
+    user.session.send(ClientMsg::SendText { target: TextTarget::Channel, text: "hallo".into() }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // The default channel must stay open to everyone.
+    let lobby = admin.welcome.default_channel;
+    admin
+        .session
+        .send(ClientMsg::EditChannel {
+            channel: lobby,
+            name: None,
+            topic: None,
+            password: None,
+            codec: None,
+            icon: None,
+            needed_talk_power: None,
+            access: Some(ChannelAccess { join: Some(vec![1]), ..ChannelAccess::default() }),
+        })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // Deleting a group removes it from access lists.
+    admin.session.send(ClientMsg::DeleteGroup { group: 2 }).unwrap();
+    expect_msg(&mut admin.events, |m| {
+        matches!(m, ServerMsg::ChannelUpdated(c) if c.id == intern && c.access.join.as_deref() == Some(&[][..]))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn profiles_with_status_text_and_picture() {
+    let server = start_server().await;
+    let mut a = join(&server, "anna").await;
+    let mut b = join(&server, "bernd").await;
+    let a_id = a.welcome.your_id;
+    let picture = test_png(3);
+    a.session
+        .send(ClientMsg::SetProfile {
+            status: "Zocke gerade".into(),
+            about: "Hallo!\nIch bin Anna.".into(),
+            avatar: Some(picture.clone()),
+        })
+        .unwrap();
+    let ServerMsg::ClientUpdated(info) = expect_msg(&mut b.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == a_id && c.avatar.is_some())
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(info.status, "Zocke gerade");
+    let avatar = info.avatar.unwrap();
+
+    b.session.send(ClientMsg::GetAvatar { id: avatar.clone() }).unwrap();
+    let ServerMsg::AvatarData { data, .. } =
+        expect_msg(&mut b.events, |m| matches!(m, ServerMsg::AvatarData { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(data, picture);
+    b.session.send(ClientMsg::GetProfile { client: a_id }).unwrap();
+    let ServerMsg::Profile { about, .. } = expect_msg(&mut b.events, |m| matches!(m, ServerMsg::Profile { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(about, "Hallo!\nIch bin Anna.");
+
+    // Only small PNG/JPEG pictures.
+    a.session
+        .send(ClientMsg::SetProfile {
+            status: String::new(),
+            about: String::new(),
+            avatar: Some(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec()),
+        })
+        .unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // Pictures of clients who left are gone.
+    drop(a);
+    expect_msg(&mut b.events, |m| matches!(m, ServerMsg::ClientLeft { .. })).await;
+    b.session.send(ClientMsg::GetAvatar { id: avatar }).unwrap();
+    expect_msg(&mut b.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
 }

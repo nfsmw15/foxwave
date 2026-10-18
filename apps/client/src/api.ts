@@ -55,6 +55,25 @@ export interface ChannelInfo {
   order: number;
   codec: Codec;
   icon: Icon;
+  /** Talk power needed to speak here; 0 = everyone who may talk. */
+  needed_talk_power: number;
+  access: ChannelAccess;
+}
+
+/** Group ids per action; null = everyone. Admins are never restricted. */
+export interface ChannelAccess {
+  join: number[] | null;
+  text: number[] | null;
+  subchannels: number[] | null;
+}
+
+export const OPEN_ACCESS: ChannelAccess = { join: null, text: null, subchannels: null };
+
+export interface Profile {
+  status: string;
+  about: string;
+  /** PNG or JPEG, base64. */
+  avatar: string | null;
 }
 
 export interface ClientInfo {
@@ -67,6 +86,13 @@ export interface ClientInfo {
   deafened: boolean;
   /** Away message while away (may be empty), null when present. */
   away: string | null;
+  /** May speak here regardless of talk power (granted by a moderator). */
+  talker: boolean;
+  /** Asking to speak (message may be empty). */
+  talk_request: string | null;
+  status: string;
+  /** Profile picture id (SHA-256), fetched with requestAvatar. */
+  avatar: string | null;
 }
 
 export interface Perms {
@@ -84,6 +110,7 @@ export interface Perms {
   manage_groups: boolean;
   create_invites: boolean;
   upload_files: boolean;
+  grant_talk: boolean;
 }
 
 export interface GroupView {
@@ -94,6 +121,9 @@ export interface GroupView {
   editable: boolean;
   /** Within our own rights: may be assigned or get keys. */
   assignable: boolean;
+  talk_power: number;
+  /** All rights (Admin): never restricted by channel rules. */
+  full: boolean;
 }
 
 /** Same bits as `Permissions` in the protocol crate. */
@@ -110,6 +140,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "assign_groups", bit: 1 << 7, label: "Gruppen zuweisen", description: "Auch Berechtigungsschlüssel erzeugen" },
   { name: "manage_groups", bit: 1 << 11, label: "Gruppen verwalten", description: "Gruppen anlegen, ändern, löschen" },
   { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
+  { name: "grant_talk", bit: 1 << 14, label: "Sprecherlaubnis erteilen", description: "Auch wer zu wenig Sprechkraft hat, darf dann im Kanal sprechen" },
   { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
 ];
@@ -232,6 +263,8 @@ export interface Snapshot {
   clients: ClientInfo[];
   groups: GroupView[];
   perms: Perms;
+  /** Enough talk power (or permission) to be heard in our channel. */
+  can_talk_here: boolean;
 }
 
 export type TransmitMode = "voice_activation" | "push_to_talk" | "continuous";
@@ -264,6 +297,7 @@ export interface Settings {
   sounds_volume: number;
   close_to_tray: boolean;
   local_mutes: string[];
+  profile: Profile;
 }
 
 export type ConnectionState =
@@ -303,6 +337,8 @@ export type ClientMsg =
         password: string | null;
         codec: Codec;
         icon: Icon;
+        needed_talk_power: number;
+        access: ChannelAccess;
       };
     }
   | {
@@ -314,6 +350,8 @@ export type ClientMsg =
         password: string | null;
         codec: Codec | null;
         icon: Icon | null;
+        needed_talk_power: number | null;
+        access: ChannelAccess | null;
       };
     }
   | { DeleteChannel: { channel: number } }
@@ -327,8 +365,11 @@ export type ClientMsg =
   | "GetServerSettings"
   | { SetServerSettings: ServerSettingsUpdate }
   | { UploadIcon: { data: number[] } }
-  | { CreateGroup: { name: string; permissions: number } }
-  | { EditGroup: { group: number; name: string | null; permissions: number | null } }
+  | { CreateGroup: { name: string; permissions: number; talk_power: number } }
+  | { EditGroup: { group: number; name: string | null; permissions: number | null; talk_power: number | null } }
+  | { RequestTalk: { message: string | null } }
+  | { SetTalker: { client: number; talker: boolean } }
+  | { GetProfile: { client: number } }
   | { DeleteGroup: { group: number } }
   | { CreatePrivilegeKey: { group: number; description: string } }
   | "ListPrivilegeKeys"
@@ -396,6 +437,7 @@ export const api = {
     invoke<void>("set_user_volume", { client, uid, volume }),
   audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
   requestIcon: (id: string) => invoke<string | null>("request_icon", { id }),
+  requestAvatar: (id: string) => invoke<string | null>("request_avatar", { id }),
   setLocalMute: (client: number, uid: string, muted: boolean) =>
     invoke<void>("set_local_mute", { client, uid, muted }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
@@ -427,6 +469,8 @@ export interface Handlers {
   invites: (list: InviteInfo[]) => void;
   inviteCreated: (token: string) => void;
   inviteLink: () => void;
+  avatar: (id: string, url: string) => void;
+  profile: (p: { client: number; about: string; connected_secs: number }) => void;
   fileImage: (e: { id: string; url: string | null }) => void;
   uploadProgress: (p: UploadProgress) => void;
 }
@@ -457,6 +501,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<InviteInfo[]>("invites", (e) => h.invites(e.payload)),
     listen<string>("invite-created", (e) => h.inviteCreated(e.payload)),
     listen<null>("invite-link", () => h.inviteLink()),
+    listen<{ id: string; url: string }>("avatar", (e) => h.avatar(e.payload.id, e.payload.url)),
+    listen<{ client: number; about: string; connected_secs: number }>("profile", (e) => h.profile(e.payload)),
     listen<{ id: string; url: string | null }>("file-image", (e) => h.fileImage(e.payload)),
     listen<UploadProgress>("upload-progress", (e) => h.uploadProgress(e.payload)),
   ]);

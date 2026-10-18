@@ -1,6 +1,6 @@
 import { codecLabel, parseSpacer } from "./api";
 import { SpacerLine } from "./Dialogs";
-import { IconView, StatusIcon } from "./icons";
+import { AvatarView, IconView, StatusIcon } from "./icons";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
 
 interface Props {
@@ -16,6 +16,10 @@ interface Props {
   groupName: (id: number) => string;
   /** uids muted locally by us */
   localMutes: string[];
+  /** Talk power of a group, for marking who can't be heard. */
+  groupTalkPower: (id: number) => number;
+  groupFull: (id: number) => boolean;
+  onClientOpen: (c: ClientInfo) => void;
 }
 
 const byOrder = (a: ChannelInfo, b: ChannelInfo) => a.order - b.order || a.name.localeCompare(b.name);
@@ -80,6 +84,10 @@ export function ChannelTree(p: Props) {
               {ch.topic && <span className="topic">{ch.topic}</span>}
             </>
           )}
+          {ch.needed_talk_power > 0 && (
+            <StatusIcon name="talker" title={`Moderiert: Sprechkraft ${ch.needed_talk_power} nötig`} tone="warn" />
+          )}
+          {ch.access.join !== null && <StatusIcon name="shieldSmall" title="Nur für bestimmte Gruppen" tone="muted" />}
           {ch.id === p.snap.default_channel && <StatusIcon name="star" title="Standardkanal für neue Nutzer" tone="warn" />}
         </div>
         {clients.length > 0 && (
@@ -96,11 +104,27 @@ export function ChannelTree(p: Props) {
                     e.stopPropagation();
                     p.onClientMenu(c, e.clientX, e.clientY);
                   }}
+                  onDoubleClick={() => p.onClientOpen(c)}
                 >
                   <span className={`voice${p.speaking.has(c.id) ? " talking" : ""}`} />
+                  <AvatarView id={c.avatar} name={c.nickname} />
                   <span className={c.away !== null ? "name away" : "name"} title={c.away ? `Abwesend: ${c.away}` : undefined}>
                     {c.nickname}
                   </span>
+                  {c.status && <span className="client-status">{c.status}</span>}
+                  {c.talk_request !== null && (
+                    <StatusIcon
+                      name="hand"
+                      title={c.talk_request ? `Bittet ums Wort: ${c.talk_request}` : "Bittet ums Wort"}
+                      tone="warn"
+                    />
+                  )}
+                  {c.talker && <StatusIcon name="talker" title="Hat Sprecherlaubnis" />}
+                  {!c.talker &&
+                    !p.groupFull(c.group) &&
+                    p.groupTalkPower(c.group) < ch.needed_talk_power && (
+                      <StatusIcon name="noTalk" title="Zu wenig Sprechkraft für diesen Kanal" tone="muted" />
+                    )}
                   {c.away !== null && <StatusIcon name="away" title={c.away ? `Abwesend: ${c.away}` : "Abwesend"} tone="muted" />}
                   {p.localMutes.includes(c.uid) && <StatusIcon name="localMute" title="Von dir lokal stummgeschaltet" tone="muted" />}
                   {c.muted && <StatusIcon name="micOff" title="Mikrofon aus" tone="danger" />}

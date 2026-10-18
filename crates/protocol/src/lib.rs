@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -17,7 +17,7 @@ pub const DEFAULT_PORT: u16 = 7744;
 /// TLS server name the client always uses; certificates are pinned by fingerprint instead.
 pub const SERVER_NAME: &str = "voicechat";
 /// Largest frame a client accepts (server state snapshots can be large).
-pub const MAX_FRAME_LEN: usize = 1 << 20;
+pub const MAX_FRAME_LEN: usize = 2 << 20;
 /// Largest frame the server accepts from a client; a max-length text message fits easily.
 pub const MAX_CLIENT_FRAME_LEN: usize = 24 * 1024;
 /// Largest Opus frame (RFC 6716).
@@ -29,6 +29,15 @@ pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
 pub const MAX_PRIVILEGE_KEYS: usize = 100;
 pub const MAX_INVITES: usize = 100;
 pub const MAX_FILE_NAME_LEN: usize = 128;
+pub const MAX_TALK_POWER: u32 = 10_000;
+pub const MAX_TALK_REQUEST_LEN: usize = 100;
+/// Groups named in one of a channel's access lists.
+pub const MAX_ACCESS_GROUPS: usize = 32;
+pub const MAX_STATUS_LEN: usize = 80;
+pub const MAX_ABOUT_LEN: usize = 500;
+/// Profile pictures: PNG or JPEG, small enough for one control frame.
+pub const MAX_AVATAR_BYTES: usize = 16 * 1024;
+pub const MAX_AVATAR_SIZE_PX: u32 = 128;
 /// Largest per-file limit an instance admin can allow.
 pub const MAX_CONFIGURABLE_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest file storage an instance admin can give one virtual server.
@@ -86,8 +95,10 @@ impl Permissions {
     pub const CREATE_INVITES: Self = Self(1 << 12);
     /// Share images and files in the chat.
     pub const UPLOAD_FILES: Self = Self(1 << 13);
+    /// Let people speak in channels whose talk power they don't reach.
+    pub const GRANT_TALK: Self = Self(1 << 14);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 14) - 1);
+    pub const KNOWN: Self = Self((1 << 15) - 1);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -212,6 +223,21 @@ pub fn is_icon_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Accepts a profile picture: PNG or JPEG (by content), at most
+/// [`MAX_AVATAR_BYTES`] and [`MAX_AVATAR_SIZE_PX`] on each side.
+pub fn validate_avatar(data: &[u8]) -> Result<(), &'static str> {
+    if data.len() > MAX_AVATAR_BYTES {
+        return Err("Profilbild ist zu groß");
+    }
+    if !matches!(image_mime(data), Some("image/png" | "image/jpeg")) {
+        return Err("Profilbild muss PNG oder JPEG sein");
+    }
+    match image_dimensions(data) {
+        Some((w, h)) if w > 0 && h > 0 && w <= MAX_AVATAR_SIZE_PX && h <= MAX_AVATAR_SIZE_PX => Ok(()),
+        _ => Err("Profilbild darf höchstens 128×128 Pixel groß sein"),
+    }
+}
+
 /// Accepts only small PNG images: correct signature, an IHDR chunk first and
 /// dimensions within [`MAX_ICON_SIZE_PX`]. Everything else is rejected, in
 /// particular SVG (which can carry scripts).
@@ -241,6 +267,32 @@ pub struct ChannelInfo {
     pub order: i32,
     pub codec: Codec,
     pub icon: Icon,
+    /// Talk power needed to speak here (0: everyone who may talk at all).
+    pub needed_talk_power: u32,
+    pub access: ChannelAccess,
+}
+
+/// Which groups may do what in a channel. `None` means everyone; admins
+/// (and instance admins) are never restricted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAccess {
+    pub join: Option<Vec<GroupId>>,
+    /// Writing in the channel chat.
+    pub text: Option<Vec<GroupId>>,
+    /// Creating subchannels (also needs CREATE_CHANNEL).
+    pub subchannels: Option<Vec<GroupId>>,
+}
+
+impl ChannelAccess {
+    pub fn allows(list: &Option<Vec<GroupId>>, group: GroupId) -> bool {
+        list.as_ref().is_none_or(|groups| groups.contains(&group))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        [&self.join, &self.text, &self.subchannels]
+            .iter()
+            .all(|l| l.as_ref().is_none_or(|g| g.len() <= MAX_ACCESS_GROUPS))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +307,15 @@ pub struct ClientInfo {
     pub deafened: bool,
     /// `Some(message)` while away; the message may be empty.
     pub away: Option<String>,
+    /// May speak in the current channel regardless of talk power (granted
+    /// by a moderator; ends when leaving the channel).
+    pub talker: bool,
+    /// Asking to speak, with an optional message.
+    pub talk_request: Option<String>,
+    /// Short status from the profile.
+    pub status: String,
+    /// Profile picture: SHA-256 hex, fetched with `ClientMsg::GetAvatar`.
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +323,9 @@ pub struct GroupInfo {
     pub id: GroupId,
     pub name: String,
     pub permissions: Permissions,
+    /// Compared with a channel's `needed_talk_power`.
+    #[serde(default)]
+    pub talk_power: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +369,8 @@ pub enum ClientMsg {
         password: Option<String>,
         codec: Codec,
         icon: Icon,
+        needed_talk_power: u32,
+        access: ChannelAccess,
     },
     EditChannel {
         channel: ChannelId,
@@ -314,6 +380,8 @@ pub enum ClientMsg {
         password: Option<Option<String>>,
         codec: Option<Codec>,
         icon: Option<Icon>,
+        needed_talk_power: Option<u32>,
+        access: Option<ChannelAccess>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -373,11 +441,13 @@ pub enum ClientMsg {
     CreateGroup {
         name: String,
         permissions: Permissions,
+        talk_power: u32,
     },
     EditGroup {
         group: GroupId,
         name: Option<String>,
         permissions: Option<Permissions>,
+        talk_power: Option<u32>,
     },
     /// Members fall back to the default group.
     DeleteGroup {
@@ -410,6 +480,30 @@ pub enum ClientMsg {
         target: TextTarget,
         name: String,
         size: u64,
+    },
+    /// Ask to speak in the current channel (`None` withdraws the request).
+    RequestTalk {
+        message: Option<String>,
+    },
+    /// Requires GRANT_TALK and a lower rank than the target.
+    SetTalker {
+        client: ClientId,
+        talker: bool,
+    },
+    /// The profile shown to others; sent by the client after connecting.
+    SetProfile {
+        status: String,
+        about: String,
+        /// PNG or JPEG, see [`validate_avatar`].
+        avatar: Option<Vec<u8>>,
+    },
+    /// Answered with `ServerMsg::Profile`.
+    GetProfile {
+        client: ClientId,
+    },
+    /// Answered with `ServerMsg::AvatarData`.
+    GetAvatar {
+        id: String,
     },
     /// The server answers on a new unidirectional stream: the file id
     /// ([`FILE_ID_LEN`] bytes), the size (8 bytes, little endian), the content.
@@ -848,6 +942,17 @@ pub enum ServerMsg {
     },
     /// Reply to `ListInvites` and after creating/deleting an invite.
     Invites(Vec<InviteInfo>),
+    /// Reply to `GetProfile`.
+    Profile {
+        client: ClientId,
+        about: String,
+        /// Seconds since the client connected.
+        connected_secs: u64,
+    },
+    AvatarData {
+        id: String,
+        data: Vec<u8>,
+    },
     /// Reply to `StartUpload`: send the file with this token now.
     UploadReady {
         upload: u64,
@@ -1155,6 +1260,12 @@ mod tests {
             order: i32::MAX,
             codec: Codec::DEFAULT,
             icon: Icon::Custom("a".repeat(64)),
+            needed_talk_power: u32::MAX,
+            access: ChannelAccess {
+                join: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),
+                text: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),
+                subchannels: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),
+            },
         };
         let client = |id| ClientInfo {
             id,
@@ -1165,6 +1276,10 @@ mod tests {
             muted: true,
             deafened: true,
             away: Some(wide(MAX_AWAY_MESSAGE_LEN)),
+            talker: true,
+            talk_request: Some(wide(MAX_TALK_REQUEST_LEN)),
+            status: wide(MAX_STATUS_LEN),
+            avatar: Some("a".repeat(64)),
         };
         let welcome = ServerMsg::Welcome(Welcome {
             your_id: 1,
@@ -1180,7 +1295,12 @@ mod tests {
             channels: (0..MAX_CONFIGURABLE_CHANNELS as u32).map(channel).collect(),
             clients: (0..MAX_CONFIGURABLE_CLIENTS as u32).map(client).collect(),
             groups: (0..16)
-                .map(|id| GroupInfo { id, name: wide(MAX_CHANNEL_NAME_LEN), permissions: Permissions::ALL })
+                .map(|id| GroupInfo {
+                    id,
+                    name: wide(MAX_CHANNEL_NAME_LEN),
+                    permissions: Permissions::ALL,
+                    talk_power: u32::MAX,
+                })
                 .collect(),
         });
         let size = postcard::to_stdvec(&welcome).unwrap().len();

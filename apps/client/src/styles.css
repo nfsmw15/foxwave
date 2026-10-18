@@ -927,3 +927,114 @@ textarea {
 .info-box p {
   margin: 0 0 8px;
 }
+
+/* Profiles */
+.avatar {
+  flex-shrink: 0;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.avatar.letter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 600;
+  line-height: 1;
+}
+.avatar.large {
+  width: 96px;
+  height: 96px;
+}
+.row.client .avatar {
+  margin-right: 2px;
+}
+.client-status {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.profile-avatar-edit {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.profile-avatar-buttons {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.profile-head h3 {
+  margin: 0;
+  font-size: 18px;
+}
+.profile-status {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+.profile-about {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.profile-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  margin: 0;
+  font-size: 13px;
+}
+.profile-facts dt {
+  color: var(--muted);
+}
+.profile-facts dd {
+  margin: 0;
+}
+.profile-uid {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.modal textarea {
+  resize: vertical;
+  font: inherit;
+  padding: 7px 9px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.talk-request {
+  border-color: var(--warn);
+}
+.talk-request.active {
+  background: var(--warn);
+  color: #1a1a1a;
+}
+
+/* Channel access */
+.access {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.access-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding-left: 24px;
+}
+.chat-avatar {
+  display: inline-flex;
+  vertical-align: -4px;
+  margin-right: 6px;
+}

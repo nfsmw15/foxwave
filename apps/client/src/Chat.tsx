@@ -11,7 +11,7 @@ import {
   type TextTarget,
   type UploadProgress,
 } from "./api";
-import { StatusIcon } from "./icons";
+import { AvatarView, StatusIcon } from "./icons";
 
 /** `old`: from the history (shown dimmed). */
 export type ChatLine = ChatEvent & { old?: boolean };
@@ -287,6 +287,11 @@ export function Chat(p: Props) {
             }`}
           >
             <span className="time">{time(l.time_ms)}</span>
+            {!l.system && (
+              <span className="chat-avatar">
+                <AvatarView id={p.clientsById.get(l.from)?.avatar ?? null} name={l.from_name} size={18} />
+              </span>
+            )}
             {!l.system && <span className={l.from === p.snap.my_id ? "author me" : "author"}>{l.from_name}:</span>}
             <span className="text">
               {l.system ? l.text : renderText(l.text, nicknames)}

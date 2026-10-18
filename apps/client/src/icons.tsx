@@ -109,6 +109,38 @@ export function IconView({ icon, fallback, size = 16 }: { icon: Icon; fallback: 
   return <Svg d={DEFAULTS[fallback] ?? PATHS[fallback]} size={size} />;
 }
 
+// --- profile pictures (also cached by content hash) ---
+
+const avatarRequested = new Set<string>();
+
+export function avatarArrived(id: string, url: string) {
+  iconArrived(id, url);
+}
+
+/** A user's picture, or the first letter of the name on a coloured disc. */
+export function AvatarView({ id, name, size = 18 }: { id: string | null; name: string; size?: number }) {
+  const url = useSyncExternalStore(subscribe, () => (id ? urls.get(id) : undefined));
+  useEffect(() => {
+    if (!id || urls.has(id) || avatarRequested.has(id)) return;
+    avatarRequested.add(id);
+    api
+      .requestAvatar(id)
+      .then((u) => u && avatarArrived(id, u))
+      .catch(() => avatarRequested.delete(id));
+  }, [id]);
+  if (url) return <img className="avatar" src={url} width={size} height={size} alt="" />;
+  let hue = 0;
+  for (const ch of name) hue = (hue * 31 + ch.codePointAt(0)!) % 360;
+  return (
+    <span
+      className="avatar letter"
+      style={{ width: size, height: size, fontSize: size * 0.55, background: `hsl(${hue} 45% 40%)` }}
+    >
+      {[...name][0]?.toUpperCase() ?? "?"}
+    </span>
+  );
+}
+
 // --- upload ---
 
 let pendingUpload: ((id: string) => void) | null = null;
@@ -219,7 +251,11 @@ const STATUS: Record<string, string> = {
   away: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z",
   localMute: "M13.7 21a2 2 0 0 1-3.4 0 M18.6 13A17.9 17.9 0 0 1 18 8 M6.3 6.3A5.9 5.9 0 0 0 6 8c0 7-3 9-3 9h14 M18 8a6 6 0 0 0-9.3-5 M2 2l20 20",
   lock: "M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4",
+  shieldSmall: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
   star: "M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z",
+  hand: "M18 11V6a2 2 0 0 0-4 0v5 M14 10V4a2 2 0 0 0-4 0v6 M10 10.5V6a2 2 0 0 0-4 0v8 M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15",
+  noTalk: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3 M8 22h8 M3 3l18 18",
+  talker: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v3 M8 22h8",
   clip: "M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5",
   file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6",
 };

@@ -52,6 +52,23 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Users (by uid) we don't want to hear, independent of the server.
     pub local_mutes: HashSet<String>,
+    /// Profile sent to every server we connect to.
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub status: String,
+    pub about: String,
+    /// PNG or JPEG, base64.
+    pub avatar: Option<String>,
+}
+
+impl Profile {
+    pub fn is_empty(&self) -> bool {
+        self.status.is_empty() && self.about.is_empty() && self.avatar.is_none()
+    }
 }
 
 impl Default for Settings {
@@ -76,6 +93,7 @@ impl Default for Settings {
             sounds_volume: 0.5,
             close_to_tray: true,
             local_mutes: HashSet::new(),
+            profile: Profile::default(),
         }
     }
 }

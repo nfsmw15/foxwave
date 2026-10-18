@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use voicechat_protocol::{BanInfo, ChannelAccess, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -51,6 +51,10 @@ pub struct StoredChannel {
     pub codec: Codec,
     #[serde(default)]
     pub icon: Icon,
+    #[serde(default)]
+    pub needed_talk_power: u32,
+    #[serde(default)]
+    pub access: ChannelAccess,
 }
 
 impl StoredChannel {
@@ -64,6 +68,8 @@ impl StoredChannel {
             order: self.order,
             codec: self.codec,
             icon: self.icon.clone(),
+            needed_talk_power: self.needed_talk_power,
+            access: self.access.clone(),
         }
     }
 }
@@ -257,25 +263,28 @@ impl Persisted {
             .union(Permissions::BAN_CLIENTS)
             .union(Permissions::JOIN_WITHOUT_PASSWORD)
             .union(Permissions::CREATE_INVITES)
-            .union(Permissions::UPLOAD_FILES);
+            .union(Permissions::UPLOAD_FILES)
+            .union(Permissions::GRANT_TALK);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
-            (GROUP_ADMIN, "Admin", Permissions::ALL),
-            (GROUP_MODERATOR, "Moderator", moderator),
+            (GROUP_ADMIN, "Admin", Permissions::ALL, 100),
+            (GROUP_MODERATOR, "Moderator", moderator, 50),
             (
                 GROUP_NORMAL,
                 "Normal",
                 Permissions::TALK.union(Permissions::SEND_TEXT),
+                0,
             ),
         ]
         .into_iter()
-        .map(|(id, name, permissions)| {
+        .map(|(id, name, permissions, talk_power)| {
             (
                 id,
                 GroupInfo {
                     id,
                     name: name.into(),
                     permissions,
+                    talk_power,
                 },
             )
         })
@@ -289,6 +298,8 @@ impl Persisted {
             order: 0,
             codec: Codec::DEFAULT,
             icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
         };
         Self {
             channels: BTreeMap::from([(1, lobby)]),

@@ -1,6 +1,17 @@
 import { useState, type ReactNode } from "react";
-import { codecKbps, DEFAULT_CODEC, parseSpacer, spacerName, type SpacerAlign } from "./api";
-import type { BanInfo, ChannelInfo, ClientInfo, ClientMsg, Codec, Icon, PasswordChange, ServerSettings } from "./api";
+import { codecKbps, DEFAULT_CODEC, OPEN_ACCESS, parseSpacer, spacerName, type SpacerAlign } from "./api";
+import type {
+  BanInfo,
+  ChannelAccess,
+  ChannelInfo,
+  ClientInfo,
+  ClientMsg,
+  Codec,
+  GroupView,
+  Icon,
+  PasswordChange,
+  ServerSettings,
+} from "./api";
 import { IconPicker } from "./icons";
 
 export function Modal(p: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
@@ -48,13 +59,70 @@ export function PromptDialog(p: {
   );
 }
 
+const ACCESS_ROWS: [keyof ChannelAccess, string][] = [
+  ["join", "Betreten"],
+  ["text", "Im Kanal schreiben"],
+  ["subchannels", "Unterkanäle anlegen"],
+];
+
+/** Per action: everyone, or only the ticked groups. Admins are never restricted. */
+function AccessEditor(p: { value: ChannelAccess; groups: GroupView[]; isDefault: boolean; onChange: (a: ChannelAccess) => void }) {
+  const groups = p.groups.filter((g) => !g.full);
+  return (
+    <div className="access">
+      {ACCESS_ROWS.map(([key, label]) => {
+        const list = p.value[key];
+        const locked = key === "join" && p.isDefault;
+        return (
+          <div key={key} className="access-row">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={list !== null}
+                disabled={locked}
+                onChange={(e) => p.onChange({ ...p.value, [key]: e.target.checked ? [] : null })}
+              />
+              {label} nur für bestimmte Gruppen
+            </label>
+            {locked && <p className="hint">Den Standardkanal müssen alle betreten dürfen.</p>}
+            {list !== null && (
+              <div className="access-groups">
+                {groups.map((g) => (
+                  <label key={g.id} className="check">
+                    <input
+                      type="checkbox"
+                      checked={list.includes(g.id)}
+                      onChange={(e) =>
+                        p.onChange({
+                          ...p.value,
+                          [key]: e.target.checked ? [...list, g.id] : list.filter((x) => x !== g.id),
+                        })
+                      }
+                    />
+                    {g.name}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <p className="hint">Admins dürfen immer alles.</p>
+    </div>
+  );
+}
+
 export function ChannelDialog(p: {
   parent: number | null;
   parentName?: string;
   edit?: ChannelInfo;
+  groups: GroupView[];
+  isDefault: boolean;
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
+  const [talkPower, setTalkPower] = useState(p.edit?.needed_talk_power ?? 0);
+  const [access, setAccess] = useState<ChannelAccess>(p.edit?.access ?? OPEN_ACCESS);
   const [name, setName] = useState(p.edit?.name ?? "");
   const [topic, setTopic] = useState(p.edit?.topic ?? "");
   const [password, setPassword] = useState("");
@@ -73,10 +141,23 @@ export function ChannelDialog(p: {
           password: removePassword ? "" : password ? password : null,
           codec: p.edit.codec.kind !== codec.kind || p.edit.codec.quality !== codec.quality ? codec : null,
           icon: JSON.stringify(icon) !== JSON.stringify(p.edit.icon) ? icon : null,
+          needed_talk_power: talkPower !== p.edit.needed_talk_power ? talkPower : null,
+          access: JSON.stringify(access) !== JSON.stringify(p.edit.access) ? access : null,
         },
       });
     } else {
-      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic, password: password || null, codec, icon } });
+      p.onSubmit({
+        CreateChannel: {
+          parent: p.parent,
+          name,
+          topic,
+          password: password || null,
+          codec,
+          icon,
+          needed_talk_power: talkPower,
+          access,
+        },
+      });
     }
     p.onClose();
   };
@@ -143,6 +224,24 @@ export function ChannelDialog(p: {
         </p>
       </fieldset>
       <fieldset>
+        <legend>Rechte</legend>
+        <label>
+          Benötigte Sprechkraft (0 = alle dürfen sprechen)
+          <input
+            type="number"
+            min={0}
+            max={10000}
+            value={talkPower}
+            onChange={(e) => setTalkPower(Math.max(0, Math.min(10000, Math.round(Number(e.target.value) || 0))))}
+          />
+        </label>
+        <p className="hint">
+          Wer weniger Sprechkraft hat als hier eingestellt, ist im Kanal nicht zu hören, bis ein Moderator ihm
+          Sprecherlaubnis gibt. Die Sprechkraft einer Gruppe stellst du unter „Gruppen & Rechte“ ein.
+        </p>
+        <AccessEditor value={access} groups={p.groups} isDefault={p.isDefault} onChange={setAccess} />
+      </fieldset>
+      <fieldset>
         <legend>Icon</legend>
         <IconPicker value={icon} fallback="channel" onChange={setIcon} />
       </fieldset>
@@ -182,9 +281,31 @@ export function SpacerDialog(p: {
     const name = unchanged ? p.edit!.name : spacerName(align, align === "repeat" ? shown : text || " ", p.siblingNames);
     if (p.edit) {
       if (!unchanged)
-        p.onSubmit({ EditChannel: { channel: p.edit.id, name, topic: null, password: null, codec: null, icon: null } });
+        p.onSubmit({
+          EditChannel: {
+            channel: p.edit.id,
+            name,
+            topic: null,
+            password: null,
+            codec: null,
+            icon: null,
+            needed_talk_power: null,
+            access: null,
+          },
+        });
     } else {
-      p.onSubmit({ CreateChannel: { parent: p.parent, name, topic: "", password: null, codec: DEFAULT_CODEC, icon: "Default" } });
+      p.onSubmit({
+        CreateChannel: {
+          parent: p.parent,
+          name,
+          topic: "",
+          password: null,
+          codec: DEFAULT_CODEC,
+          icon: "Default",
+          needed_talk_power: 0,
+          access: OPEN_ACCESS,
+        },
+      });
     }
     p.onClose();
   };

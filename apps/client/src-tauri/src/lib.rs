@@ -32,10 +32,13 @@ struct GroupView {
     editable: bool,
     /// Within our own rights: we may assign it or create keys for it.
     assignable: bool,
+    talk_power: u32,
+    /// All rights (Admin): never restricted by channel rules.
+    full: bool,
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 14] = [
+const PERMISSION_NAMES: [(Permissions, &str); 15] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -49,6 +52,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 14] = [
     (Permissions::MANAGE_GROUPS, "manage_groups"),
     (Permissions::CREATE_INVITES, "create_invites"),
     (Permissions::UPLOAD_FILES, "upload_files"),
+    (Permissions::GRANT_TALK, "grant_talk"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -68,6 +72,7 @@ struct PermView {
     manage_groups: bool,
     create_invites: bool,
     upload_files: bool,
+    grant_talk: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -87,6 +92,7 @@ impl From<Permissions> for PermView {
             manage_groups: p.contains(Permissions::MANAGE_GROUPS),
             create_invites: p.contains(Permissions::CREATE_INVITES),
             upload_files: p.contains(Permissions::UPLOAD_FILES),
+            grant_talk: p.contains(Permissions::GRANT_TALK),
         }
     }
 }
@@ -110,6 +116,8 @@ struct Snapshot {
     clients: Vec<ClientInfo>,
     groups: Vec<GroupView>,
     perms: PermView,
+    /// Enough talk power (or permission) to be heard in our channel.
+    can_talk_here: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -121,6 +129,13 @@ struct ChatEvent {
     time_ms: u64,
     system: bool,
     attachment: Option<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+struct ProfileEvent {
+    client: ClientId,
+    about: String,
+    connected_secs: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -210,6 +225,21 @@ impl Active {
             .unwrap_or_default()
     }
 
+    /// Mirrors the server's rule, for showing it in the UI.
+    fn can_talk_here(&self, perms: Permissions) -> bool {
+        let Some(me) = self.clients.get(&self.my_id) else {
+            return false;
+        };
+        if !perms.contains(Permissions::TALK) {
+            return false;
+        }
+        if perms == Permissions::ALL || me.talker {
+            return true;
+        }
+        let needed = self.channels.get(&me.channel).map_or(0, |c| c.needed_talk_power);
+        self.groups.get(&me.group).map_or(0, |g| g.talk_power) >= needed
+    }
+
     fn snapshot(&self) -> Snapshot {
         let my_group = self.clients.get(&self.my_id).map(|c| c.group);
         let perms = if self.instance_admin {
@@ -248,9 +278,12 @@ impl Active {
                     editable: g.permissions.is_subset_of(perms) && g.permissions != perms,
                     assignable: g.permissions.is_subset_of(perms)
                         && (g.permissions != perms || perms == Permissions::ALL),
+                    talk_power: g.talk_power,
+                    full: g.permissions == Permissions::ALL,
                 })
                 .collect(),
             perms: perms.into(),
+            can_talk_here: self.can_talk_here(perms),
         }
     }
 }
@@ -274,6 +307,7 @@ pub struct App {
     icons: Mutex<HashMap<String, String>>,
     /// Icons we asked for; anything else a server sends is dropped.
     icon_requests: Mutex<HashSet<String>>,
+    avatar_requests: Mutex<HashSet<String>>,
     /// Set while connected (or reconnecting) by the user's choice.
     resume: Mutex<Option<Resume>>,
     /// Bumped whenever the user connects or disconnects, cancelling a running reconnect loop.
@@ -383,6 +417,7 @@ impl App {
             speaking: Mutex::new(HashMap::new()),
             icons: Mutex::new(HashMap::new()),
             icon_requests: Mutex::new(HashSet::new()),
+            avatar_requests: Mutex::new(HashSet::new()),
             resume: Mutex::new(None),
             reconnect_epoch: AtomicU64::new(0),
             kicked: AtomicBool::new(false),
@@ -619,6 +654,7 @@ impl App {
             groups: w.groups.into_iter().map(|g| (g.id, g)).collect(),
         });
         self.start_audio();
+        self.send_profile(false);
         self.emit_snapshot();
         self.emit("connection", ConnectionState::Connected);
         if !w.server.description.is_empty() {
@@ -982,6 +1018,37 @@ impl App {
                 changed = false;
                 self.emit("server-settings", settings);
             }
+            ServerMsg::AvatarData { id, data } => {
+                changed = false;
+                // Same distrust as for icons: asked for, matching hash, valid picture.
+                use sha2::Digest;
+                let requested = self.avatar_requests.lock().unwrap().remove(&id);
+                let matches = hex::encode(sha2::Sha256::digest(&data)) == id;
+                let mime = image_mime(&data);
+                if requested && matches && validate_avatar(&data).is_ok() {
+                    use base64::Engine;
+                    let url = format!(
+                        "data:{};base64,{}",
+                        mime.unwrap_or("image/png"),
+                        base64::engine::general_purpose::STANDARD.encode(&data)
+                    );
+                    let mut icons = self.icons.lock().unwrap();
+                    if icons.len() >= MAX_CACHED_ICONS {
+                        icons.clear();
+                    }
+                    icons.insert(id.clone(), url.clone());
+                    drop(icons);
+                    self.emit("avatar", IconEvent { id, url });
+                }
+            }
+            ServerMsg::Profile {
+                client,
+                about,
+                connected_secs,
+            } => {
+                changed = false;
+                self.emit("profile", ProfileEvent { client, about, connected_secs });
+            }
             ServerMsg::BanList(list) => {
                 changed = false;
                 self.emit("banlist", list);
@@ -1122,6 +1189,9 @@ impl App {
     fn apply_settings(&self, new: Settings) -> Result<(), String> {
         let old = std::mem::replace(&mut *self.settings.lock().unwrap(), new.clone());
         self.save_settings_file();
+        if old.profile != new.profile {
+            self.send_profile(true);
+        }
         let devices_changed = old.input_device != new.input_device || old.output_device != new.output_device;
         let running = self.audio.lock().unwrap().is_some();
         if running && devices_changed {
@@ -1130,6 +1200,25 @@ impl App {
             audio.apply(&new.audio());
         }
         self.register_ptt()
+    }
+
+    /// Tells the server our profile (after connecting, unless there is none,
+    /// and whenever it changes).
+    fn send_profile(&self, changed: bool) {
+        let profile = self.settings.lock().unwrap().profile.clone();
+        if (profile.is_empty() && !changed) || self.conn.lock().unwrap().is_none() {
+            return;
+        }
+        use base64::Engine;
+        let avatar = profile
+            .avatar
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+            .filter(|data| validate_avatar(data).is_ok());
+        let _ = self.send(ClientMsg::SetProfile {
+            status: profile.status,
+            about: profile.about,
+            avatar,
+        });
     }
 
     /// The global hotkey is only grabbed in push-to-talk mode, so the key
@@ -1384,6 +1473,22 @@ fn request_icon(app: AppState, id: String) -> Option<String> {
     None
 }
 
+/// Returns a cached profile picture, or asks the server for it (arrives as an "avatar" event).
+#[tauri::command]
+fn request_avatar(app: AppState, id: String) -> Option<String> {
+    if let Some(url) = app.icons.lock().unwrap().get(&id) {
+        return Some(url.clone());
+    }
+    if is_icon_id(&id) {
+        let mut pending = app.avatar_requests.lock().unwrap();
+        if pending.len() < MAX_CACHED_ICONS && pending.insert(id.clone()) {
+            drop(pending);
+            let _ = app.send(ClientMsg::GetAvatar { id });
+        }
+    }
+    None
+}
+
 /// Opens the audio devices without a connection so the settings dialog can show the input level.
 #[tauri::command]
 fn audio_preview(app: AppState, on: bool) {
@@ -1583,6 +1688,7 @@ pub fn run() {
             set_loopback,
             set_echo_test,
             request_icon,
+            request_avatar,
             set_local_mute,
             open_link,
             copy_text,

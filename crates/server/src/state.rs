@@ -65,7 +65,8 @@ pub type Outgoing = (ServerMsg, usize);
 /// Rough serialized size, for the per-client byte budget.
 fn approx_size(msg: &ServerMsg) -> usize {
     match msg {
-        ServerMsg::IconData { data, .. } => data.len() + 96,
+        ServerMsg::IconData { data, .. } | ServerMsg::AvatarData { data, .. } => data.len() + 96,
+        ServerMsg::Profile { about, .. } => about.len() + 64,
         ServerMsg::Text { text, from_name, attachment, .. } => {
             text.len() + from_name.len() + attachment.as_ref().map_or(0, |a| a.name.len() + 64) + 32
         }
@@ -108,6 +109,9 @@ pub struct Session {
     downloads: Bucket,
     dropped: u32,
     last_rate_notice: Option<Instant>,
+    /// Profile text, sent on request (`GetProfile`).
+    about: String,
+    connected_at: Instant,
 }
 
 /// Work that must not run while the state is locked. The connection task
@@ -142,6 +146,8 @@ pub struct State {
     quota: VServerQuota,
     icons: HashMap<String, Arc<Vec<u8>>>,
     icons_dir: PathBuf,
+    /// Profile pictures of the clients online, by SHA-256; not stored.
+    avatars: HashMap<String, Arc<Vec<u8>>>,
     sessions: HashMap<ClientId, Session>,
     next_id: ClientId,
     pub failures: FailureLimiter,
@@ -273,6 +279,7 @@ impl State {
             quota: VServerQuota::default(),
             icons,
             icons_dir,
+            avatars: HashMap::new(),
             sessions: HashMap::new(),
             next_id: 1,
             failures: FailureLimiter::new(),
@@ -813,6 +820,10 @@ impl State {
             muted: false,
             deafened: false,
             away: None,
+            talker: false,
+            talk_request: None,
+            status: String::new(),
+            avatar: None,
         };
         self.broadcast(&ServerMsg::ClientJoined(info.clone()));
         self.sessions.insert(
@@ -834,6 +845,8 @@ impl State {
                 downloads: Bucket::new(DOWNLOAD_RATE.0, DOWNLOAD_RATE.1),
                 dropped: 0,
                 last_rate_notice: None,
+                about: String::new(),
+                connected_at: Instant::now(),
             },
         );
 
@@ -860,6 +873,94 @@ impl State {
         if self.sessions.remove(&id).is_some() {
             self.broadcast(&ServerMsg::ClientLeft { id, reason });
         }
+        self.collect_avatars();
+    }
+
+    /// Drops pictures no online client uses any more.
+    fn collect_avatars(&mut self) {
+        let used: std::collections::HashSet<&String> =
+            self.sessions.values().filter_map(|s| s.info.avatar.as_ref()).collect();
+        self.avatars.retain(|id, _| used.contains(id));
+    }
+
+    /// Full rights: channel restrictions and talk power don't apply.
+    fn unrestricted(&self, id: ClientId) -> bool {
+        self.permissions(id) == Permissions::ALL
+    }
+
+    fn group_of(&self, id: ClientId) -> GroupId {
+        self.sessions.get(&id).map_or(self.db.default_group, |s| s.info.group)
+    }
+
+    fn talk_power(&self, id: ClientId) -> u32 {
+        if self.unrestricted(id) {
+            return MAX_TALK_POWER;
+        }
+        self.db.groups.get(&self.group_of(id)).map_or(0, |g| g.talk_power)
+    }
+
+    /// May speak where they are: the TALK permission, and enough talk power
+    /// for the channel or a moderator's permission.
+    fn can_talk(&self, id: ClientId) -> bool {
+        let Some(s) = self.sessions.get(&id) else {
+            return false;
+        };
+        if !self.permissions(id).contains(Permissions::TALK) {
+            return false;
+        }
+        let needed = self.db.channels.get(&s.info.channel).map_or(0, |c| c.needed_talk_power);
+        s.info.talker || self.talk_power(id) >= needed
+    }
+
+    /// Group ids in an access list that exist; `None` stays "everyone".
+    fn clean_access(&self, access: ChannelAccess) -> Result<ChannelAccess, (ErrorCode, String)> {
+        if !access.is_valid() {
+            return Err((ErrorCode::InvalidRequest, "Zu viele Gruppen in den Kanalrechten".into()));
+        }
+        let keep = |list: Option<Vec<GroupId>>| {
+            list.map(|mut groups| {
+                groups.retain(|g| self.db.groups.contains_key(g));
+                groups.sort_unstable();
+                groups.dedup();
+                groups
+            })
+        };
+        Ok(ChannelAccess {
+            join: keep(access.join),
+            text: keep(access.text),
+            subchannels: keep(access.subchannels),
+        })
+    }
+
+    fn set_profile(&mut self, id: ClientId, status: String, about: String, avatar: Option<Vec<u8>>) -> Reply {
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let status: String = sanitize_reason(&status).chars().take(MAX_STATUS_LEN).collect();
+        let about: String = about
+            .chars()
+            .filter(|&c| (!c.is_control() || c == '\n') && !is_deceptive(c))
+            .take(MAX_ABOUT_LEN)
+            .collect();
+        let avatar = match avatar {
+            Some(data) => {
+                if let Err(e) = validate_avatar(&data) {
+                    return deny(ErrorCode::InvalidRequest, e);
+                }
+                use sha2::{Digest, Sha256};
+                let hash = hex::encode(Sha256::digest(&data));
+                self.avatars.entry(hash.clone()).or_insert_with(|| Arc::new(data));
+                Some(hash)
+            }
+            None => None,
+        };
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.about = about.trim().to_string();
+        }
+        self.update_client(id, |c| {
+            c.status = status.trim().to_string();
+            c.avatar = avatar;
+        });
+        self.collect_avatars();
+        Ok(())
     }
 
     /// Charges one control message to the client's budget; floods are
@@ -946,7 +1047,9 @@ impl State {
                 password,
                 codec,
                 icon,
-            } => self.create_channel(id, parent, name, topic, password, codec, icon),
+                needed_talk_power,
+                access,
+            } => self.create_channel(id, parent, name, topic, password, codec, icon, needed_talk_power, access),
             ClientMsg::EditChannel {
                 channel,
                 name,
@@ -954,7 +1057,9 @@ impl State {
                 password,
                 codec,
                 icon,
-            } => self.edit_channel(id, channel, name, topic, password, codec, icon),
+                needed_talk_power,
+                access,
+            } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveClient { client, channel } => {
                 self.require(id, Permissions::MOVE_CLIENTS)?;
@@ -982,12 +1087,17 @@ impl State {
             }
             ClientMsg::SetServerSettings(update) => self.set_server_settings(id, update),
             ClientMsg::UploadIcon { data } => self.upload_icon(id, data),
-            ClientMsg::CreateGroup { name, permissions } => self.create_group(id, name, permissions),
+            ClientMsg::CreateGroup {
+                name,
+                permissions,
+                talk_power,
+            } => self.create_group(id, name, permissions, talk_power),
             ClientMsg::EditGroup {
                 group,
                 name,
                 permissions,
-            } => self.edit_group(id, group, name, permissions),
+                talk_power,
+            } => self.edit_group(id, group, name, permissions, talk_power),
             ClientMsg::DeleteGroup { group } => self.delete_group(id, group),
             ClientMsg::CreatePrivilegeKey { group, description } => self.create_key(id, group, description),
             ClientMsg::ListPrivilegeKeys => {
@@ -1016,6 +1126,54 @@ impl State {
                 }
                 self.save();
                 self.send_invites(id);
+                Ok(())
+            }
+            ClientMsg::RequestTalk { message } => {
+                self.rate(id, |s| &mut s.text)?;
+                let message: Option<String> =
+                    message.map(|m| sanitize_reason(&m).chars().take(MAX_TALK_REQUEST_LEN).collect());
+                if message.is_some() && self.can_talk(id) {
+                    return deny(ErrorCode::InvalidRequest, "Du darfst hier schon sprechen");
+                }
+                self.update_client(id, |c| c.talk_request = message);
+                Ok(())
+            }
+            ClientMsg::SetTalker { client, talker } => {
+                self.require(id, Permissions::GRANT_TALK)?;
+                self.rate(id, |s| &mut s.channel_ops)?;
+                if !self.sessions.contains_key(&client) {
+                    return deny(ErrorCode::NotFound, "Client existiert nicht");
+                }
+                if client != id {
+                    self.require_rank(id, client)?;
+                }
+                self.update_client(client, |c| {
+                    c.talker = talker;
+                    c.talk_request = None;
+                });
+                Ok(())
+            }
+            ClientMsg::SetProfile { status, about, avatar } => self.set_profile(id, status, about, avatar),
+            ClientMsg::GetProfile { client } => {
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                let Some(s) = self.sessions.get(&client) else {
+                    return deny(ErrorCode::NotFound, "Client existiert nicht");
+                };
+                let msg = ServerMsg::Profile {
+                    client,
+                    about: s.about.clone(),
+                    connected_secs: s.connected_at.elapsed().as_secs(),
+                };
+                self.send_to(id, msg);
+                Ok(())
+            }
+            ClientMsg::GetAvatar { id: avatar } => {
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                let Some(data) = self.avatars.get(&avatar) else {
+                    return deny(ErrorCode::NotFound, "Profilbild nicht vorhanden");
+                };
+                let data = data.as_ref().clone();
+                self.send_to(id, ServerMsg::AvatarData { id: avatar, data });
                 Ok(())
             }
             ClientMsg::SetAway { message } => {
@@ -1086,6 +1244,9 @@ impl State {
         if self.sessions[&id].info.channel == channel {
             return Ok(None); // already there; nothing to check
         }
+        if !self.unrestricted(id) && !ChannelAccess::allows(&ch.access.join, self.group_of(id)) {
+            return Err((ErrorCode::PermissionDenied, "Deine Gruppe darf diesen Kanal nicht betreten".into()));
+        }
         let needs_password =
             ch.password.is_some() && !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD);
         if !needs_password {
@@ -1137,10 +1298,16 @@ impl State {
             return deny(ErrorCode::NotFound, "Client existiert nicht");
         }
         let moved = self.sessions.get(&client).is_some_and(|s| s.info.channel != channel);
-        self.update_client(client, |c| c.channel = channel);
-        if moved {
-            self.send_history(client, Some(channel));
+        if !moved {
+            return Ok(());
         }
+        // Speaking permission and requests belong to the channel left behind.
+        self.update_client(client, |c| {
+            c.channel = channel;
+            c.talker = false;
+            c.talk_request = None;
+        });
+        self.send_history(client, Some(channel));
         Ok(())
     }
 
@@ -1156,6 +1323,13 @@ impl State {
 
     /// Delivers a chat message (checked by the caller) and records it.
     fn post(&mut self, id: ClientId, target: TextTarget, text: String, attachment: Option<Attachment>) -> Reply {
+        if target == TextTarget::Channel && !self.unrestricted(id) {
+            let channel = self.sessions[&id].info.channel;
+            let list = self.db.channels.get(&channel).and_then(|c| c.access.text.clone());
+            if !ChannelAccess::allows(&list, self.group_of(id)) {
+                return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf in diesem Kanal nicht schreiben");
+            }
+        }
         let sender = &self.sessions[&id].info;
         let entry = HistoryEntry {
             from_name: sender.nickname.clone(),
@@ -1234,14 +1408,23 @@ impl State {
         password: Option<String>,
         codec: Codec,
         icon: Icon,
+        needed_talk_power: u32,
+        access: ChannelAccess,
     ) -> Reply {
         self.require(id, Permissions::CREATE_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         if let Some(p) = parent {
-            if !self.db.channels.contains_key(&p) {
+            let Some(parent) = self.db.channels.get(&p) else {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
+            };
+            if !self.unrestricted(id) && !ChannelAccess::allows(&parent.access.subchannels, self.group_of(id)) {
+                return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf hier keine Unterkanäle anlegen");
             }
         }
+        if needed_talk_power > MAX_TALK_POWER {
+            return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
+        }
+        let access = self.clean_access(access)?;
         if self.db.channels.len() >= self.settings().max_channels.min(self.quota.max_channels) {
             return deny(ErrorCode::LimitReached, "Maximale Anzahl an Kanälen erreicht");
         }
@@ -1289,6 +1472,8 @@ impl State {
             order,
             codec,
             icon,
+            needed_talk_power,
+            access,
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
@@ -1307,6 +1492,8 @@ impl State {
         password: Option<Option<String>>,
         codec: Option<Codec>,
         icon: Option<Icon>,
+        needed_talk_power: Option<u32>,
+        access: Option<ChannelAccess>,
     ) -> Reply {
         self.require(id, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -1343,7 +1530,20 @@ impl State {
         if icon.as_ref().is_some_and(|i| !self.valid_icon(i)) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
         }
+        if needed_talk_power.is_some_and(|p| p > MAX_TALK_POWER) {
+            return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
+        }
+        let access = access.map(|a| self.clean_access(a)).transpose()?;
+        if channel == self.db.default_channel && access.as_ref().is_some_and(|a| a.join.is_some()) {
+            return deny(ErrorCode::InvalidRequest, "Den Standardkanal müssen alle betreten dürfen");
+        }
         let ch = self.db.channels.get_mut(&channel).expect("checked above");
+        if let Some(p) = needed_talk_power {
+            ch.needed_talk_power = p;
+        }
+        if let Some(a) = access {
+            ch.access = a;
+        }
         if let Some(n) = name {
             ch.name = n;
         }
@@ -1613,7 +1813,15 @@ impl State {
             .any(|g| Some(g.id) != except && name_key(&g.name) == name_key(name))
     }
 
-    fn create_group(&mut self, id: ClientId, name: String, permissions: Permissions) -> Reply {
+    /// Talk power a manager may give a group: up to their own.
+    fn check_talk_power(&self, id: ClientId, power: u32) -> Reply {
+        if power > MAX_TALK_POWER || power > self.talk_power(id) {
+            return deny(ErrorCode::PermissionDenied, "Höchstens so viel Sprechkraft wie deine eigene");
+        }
+        Ok(())
+    }
+
+    fn create_group(&mut self, id: ClientId, name: String, permissions: Permissions, talk_power: u32) -> Reply {
         self.require(id, Permissions::MANAGE_GROUPS)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         let Some(name) = clean_name(&name, MAX_GROUP_NAME_LEN) else {
@@ -1629,10 +1837,12 @@ impl State {
         if !self.may_grant(id, permissions) {
             return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte so viele Rechte wie du oder mehr");
         }
+        self.check_talk_power(id, talk_power)?;
         let group = GroupInfo {
             id: self.db.groups.keys().max().copied().unwrap_or(0) + 1,
             name,
             permissions,
+            talk_power,
         };
         self.db.groups.insert(group.id, group.clone());
         self.save();
@@ -1659,6 +1869,7 @@ impl State {
         group: GroupId,
         name: Option<String>,
         permissions: Option<Permissions>,
+        talk_power: Option<u32>,
     ) -> Reply {
         self.require(id, Permissions::MANAGE_GROUPS)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -1683,7 +1894,13 @@ impl State {
                 return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte so viele Rechte wie du oder mehr");
             }
         }
+        if let Some(p) = talk_power {
+            self.check_talk_power(id, p)?;
+        }
         let g = self.db.groups.get_mut(&group).expect("checked by require_group_rank");
+        if let Some(p) = talk_power {
+            g.talk_power = p;
+        }
         if let Some(n) = name {
             g.name = n;
         }
@@ -1708,6 +1925,22 @@ impl State {
         // Members fall back to the default group, which is never stored.
         self.db.users.retain(|_, u| u.group != group);
         self.db.privilege_keys.retain(|k| k.group != group);
+        let mut changed = Vec::new();
+        for ch in self.db.channels.values_mut() {
+            let before = ch.access.clone();
+            for groups in [&mut ch.access.join, &mut ch.access.text, &mut ch.access.subchannels]
+                .into_iter()
+                .flatten()
+            {
+                groups.retain(|g| *g != group);
+            }
+            if ch.access != before {
+                changed.push(ch.info());
+            }
+        }
+        for info in changed {
+            self.broadcast(&ServerMsg::ChannelUpdated(info));
+        }
         self.save();
         let members: Vec<ClientId> =
             self.sessions.values().filter(|s| s.info.group == group).map(|s| s.info.id).collect();
@@ -1892,7 +2125,7 @@ impl State {
             return Some(vec![session.conn.clone()]);
         }
         let me = &session.info;
-        if me.muted || !self.permissions(id).contains(Permissions::TALK) {
+        if me.muted || !self.can_talk(id) {
             return None;
         }
         Some(

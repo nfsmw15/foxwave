@@ -51,6 +51,7 @@ function GroupsTab({ snap, onSend }: { snap: Snapshot; onSend: (msg: ClientMsg) 
   const group = selected === "new" ? null : snap.groups.find((g) => g.id === selected) ?? null;
   const myGroup = snap.groups.find((g) => g.id === snap.clients.find((c) => c.id === snap.my_id)?.group);
   const mine = new Set(myGroup?.permissions ?? []);
+  const myTalkPower = snap.instance_admin || myGroup?.full ? 10000 : (myGroup?.talk_power ?? 0);
 
   return (
     <div className="groups">
@@ -74,6 +75,7 @@ function GroupsTab({ snap, onSend }: { snap: Snapshot; onSend: (msg: ClientMsg) 
         group={group}
         mine={mine}
         isDefault={group?.id === 3}
+        myTalkPower={myTalkPower}
         onSend={(msg) => {
           onSend(msg);
           if (selected === "new") setSelected(snap.groups[0]?.id ?? "new");
@@ -87,9 +89,11 @@ function GroupEditor(p: {
   group: GroupView | null;
   mine: Set<string>;
   isDefault: boolean;
+  myTalkPower: number;
   onSend: (msg: ClientMsg) => void;
 }) {
   const [name, setName] = useState(p.group?.name ?? "");
+  const [talkPower, setTalkPower] = useState(p.group?.talk_power ?? 0);
   const [perms, setPerms] = useState<Set<string>>(new Set(p.group?.permissions ?? ["talk", "send_text"]));
   const editable = p.group ? p.group.editable : true;
   const toggle = (perm: string) => {
@@ -101,9 +105,16 @@ function GroupEditor(p: {
   const save = () => {
     const permissions = permissionBits([...perms]);
     if (p.group) {
-      p.onSend({ EditGroup: { group: p.group.id, name: name !== p.group.name ? name : null, permissions } });
+      p.onSend({
+        EditGroup: {
+          group: p.group.id,
+          name: name !== p.group.name ? name : null,
+          permissions,
+          talk_power: talkPower !== p.group.talk_power ? talkPower : null,
+        },
+      });
     } else {
-      p.onSend({ CreateGroup: { name, permissions } });
+      p.onSend({ CreateGroup: { name, permissions, talk_power: talkPower } });
     }
   };
   return (
@@ -114,6 +125,17 @@ function GroupEditor(p: {
       <label>
         Name
         <input value={name} maxLength={32} disabled={!editable} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <label>
+        Sprechkraft (höchstens {p.myTalkPower})
+        <input
+          type="number"
+          min={0}
+          max={p.myTalkPower}
+          value={talkPower}
+          disabled={!editable}
+          onChange={(e) => setTalkPower(Math.max(0, Math.min(p.myTalkPower, Math.round(Number(e.target.value) || 0))))}
+        />
       </label>
       <div className="perm-grid">
         {PERMISSIONS.map((perm) => (

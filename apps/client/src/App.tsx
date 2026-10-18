@@ -34,7 +34,8 @@ import {
 } from "./Dialogs";
 import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { iconArrived, iconUploaded } from "./icons";
+import { avatarArrived, iconArrived, iconUploaded } from "./icons";
+import { ProfileEditDialog, ProfileViewDialog } from "./Profile";
 import { GroupsDialog } from "./Groups";
 import { InviteDialog } from "./Invite";
 import { configureSounds, sounds } from "./sounds";
@@ -73,7 +74,9 @@ const EMPTY: Snapshot = {
     manage_groups: false,
     create_invites: false,
     upload_files: false,
+    grant_talk: false,
   },
+  can_talk_here: true,
 };
 
 type Dialog =
@@ -90,6 +93,8 @@ type Dialog =
   | { kind: "favorites" }
   | { kind: "instance" }
   | { kind: "invite" }
+  | { kind: "profile" }
+  | { kind: "viewProfile"; client: ClientInfo }
   | null;
 
 /** The invite link the app was opened with, parsed. */
@@ -124,6 +129,9 @@ export default function App() {
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
   const [images, setImages] = useState<Record<string, string | null>>({});
   const [upload, setUpload] = useState<UploadProgress | null>(null);
+  const [profileInfo, setProfileInfo] = useState<{ client: number; about: string; connected_secs: number } | null>(
+    null,
+  );
   const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
@@ -232,6 +240,8 @@ export default function App() {
       invites: setInvites,
       fileImage: ({ id, url }) => setImages((m) => ({ ...m, [id]: url })),
       uploadProgress: setUpload,
+      avatar: avatarArrived,
+      profile: setProfileInfo,
       inviteCreated: setCreatedInvite,
       inviteLink: () =>
         takeLink().then((link) => link && setDialog({ kind: "connect", link })),
@@ -357,9 +367,42 @@ export default function App() {
     if (items.length) setMenu({ x, y, items });
   };
 
+  const openProfile = (c: ClientInfo) => {
+    setProfileInfo(null);
+    setDialog({ kind: "viewProfile", client: c });
+    run(api.send({ GetProfile: { client: c.id } }));
+  };
+
+  const requestTalk = () =>
+    setDialog({
+      kind: "prompt",
+      title: "Ums Wort bitten",
+      label: "Nachricht (optional)",
+      onOk: (message) => run(api.send({ RequestTalk: { message } })),
+    });
+
   const clientMenu = (c: ClientInfo, x: number, y: number) => {
     const self = c.id === snap.my_id;
-    const items: MenuItem[] = [];
+    const items: MenuItem[] = [{ label: "Profil anzeigen", action: () => openProfile(c) }];
+    if (self) {
+      items.push({ label: "Mein Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) });
+      if (c.talk_request !== null)
+        items.push({ label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) });
+      else if (!snap.can_talk_here) items.push({ label: "Ums Wort bitten …", action: requestTalk });
+    }
+    if (snap.perms.grant_talk) {
+      const ch = snap.channels.find((x) => x.id === c.channel);
+      if (c.talker)
+        items.push({ label: "Sprecherlaubnis entziehen", action: () => run(api.send({ SetTalker: { client: c.id, talker: false } })) });
+      else if (c.talk_request !== null || (ch?.needed_talk_power ?? 0) > 0) {
+        items.push({ label: "Sprecherlaubnis erteilen", action: () => run(api.send({ SetTalker: { client: c.id, talker: true } })) });
+        if (c.talk_request !== null)
+          items.push({
+            label: "Wortmeldung ablehnen",
+            action: () => run(api.send({ SetTalker: { client: c.id, talker: false } })),
+          });
+      }
+    }
     if (!self) {
       items.push({ label: "Private Nachricht", action: () => openPrivate(c) });
       if (snap.perms.send_text)
@@ -641,6 +684,16 @@ export default function App() {
         )}
         {snap.connected && snap.perms.ban_clients && <button onClick={openBanList}>Bannliste</button>}
         <span className="grow" />
+        {snap.connected && !snap.can_talk_here && me && (
+          <button
+            className={me.talk_request !== null ? "talk-request active" : "talk-request"}
+            title="In diesem Kanal reicht deine Sprechkraft nicht; ein Moderator kann dich sprechen lassen."
+            onClick={() => (me.talk_request !== null ? run(api.send({ RequestTalk: { message: null } })) : requestTalk())}
+          >
+            {me.talk_request !== null ? "Wortmeldung zurückziehen" : "Ums Wort bitten"}
+          </button>
+        )}
+        <button onClick={() => setDialog({ kind: "profile" })}>Profil</button>
         <button onClick={() => setDialog({ kind: "settings" })}>Einstellungen</button>
       </header>
 
@@ -659,6 +712,9 @@ export default function App() {
               onMove={moveClient}
               groupName={groupName}
               localMutes={settings?.local_mutes ?? []}
+              groupTalkPower={(id) => snap.groups.find((g) => g.id === id)?.talk_power ?? 0}
+              groupFull={(id) => snap.groups.find((g) => g.id === id)?.full ?? false}
+              onClientOpen={openProfile}
             />
           ) : (
             <div className="empty">Nicht verbunden</div>
@@ -754,6 +810,8 @@ export default function App() {
           parent={dialog.parent}
           edit={dialog.edit}
           parentName={snap.channels.find((c) => c.id === dialog.parent)?.name}
+          groups={snap.groups}
+          isDefault={dialog.edit?.id === snap.default_channel}
           onClose={() => setDialog(null)}
           onSubmit={(msg) => run(api.send(msg))}
         />
@@ -814,6 +872,18 @@ export default function App() {
           keys={keys}
           createdKey={createdKey}
           onSend={(msg) => run(api.send(msg))}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "profile" && settings && (
+        <ProfileEditDialog settings={settings} onSave={saveSettings} onClose={() => setDialog(null)} />
+      )}
+      {dialog?.kind === "viewProfile" && (
+        <ProfileViewDialog
+          client={dialog.client}
+          snap={snap}
+          info={profileInfo?.client === dialog.client.id ? profileInfo : null}
+          onMessage={openPrivate}
           onClose={() => setDialog(null)}
         />
       )}
