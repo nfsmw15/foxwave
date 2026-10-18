@@ -370,6 +370,8 @@ export function BanListDialog(p: { bans: BanInfo[] | null; onUnban: (id: number)
 export function ServerSettingsDialog(p: {
   channels: ChannelInfo[];
   current: ServerSettings | null;
+  /** Instance admins aren't bound by the quota's permissions. */
+  instanceAdmin: boolean;
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
@@ -388,7 +390,7 @@ export function ServerSettingsDialog(p: {
     );
   }
   const set = <K extends keyof ServerSettings>(k: K, v: ServerSettings[K]) => setS({ ...s, [k]: v });
-  const num = (k: "max_clients" | "max_connections_per_ip" | "max_channels" | "min_security_level", min: number, max: number) => (
+  const num = (k: "max_clients" | "max_channels" | "min_security_level", min: number, max: number) => (
     <input
       type="number"
       min={min}
@@ -399,7 +401,7 @@ export function ServerSettingsDialog(p: {
   );
   const submit = () => {
     const change: PasswordChange = removePassword ? "Remove" : password ? { Set: password } : "Keep";
-    const { has_password: _, ...rest } = s;
+    const { has_password: _, quota: _q, ...rest } = s;
     p.onSubmit({ SetServerSettings: { ...rest, password: change } });
     p.onClose();
   };
@@ -407,7 +409,14 @@ export function ServerSettingsDialog(p: {
     <Modal title="Server bearbeiten" onClose={p.onClose} wide>
       <label>
         Name
-        <input autoFocus maxLength={64} value={s.name} onChange={(e) => set("name", e.target.value)} />
+        <input
+          autoFocus
+          maxLength={64}
+          value={s.name}
+          disabled={!s.quota.rename && !p.instanceAdmin}
+          title={!s.quota.rename && !p.instanceAdmin ? "Umbenennen ist für diesen Server nicht freigegeben" : undefined}
+          onChange={(e) => set("name", e.target.value)}
+        />
       </label>
       <label>
         Beschreibung (wird beim Betreten angezeigt)
@@ -431,7 +440,7 @@ export function ServerSettingsDialog(p: {
       <div className="grid">
         <label>
           Maximale Nutzer
-          {num("max_clients", 1, 512)}
+          {num("max_clients", 1, s.quota.max_clients)}
         </label>
         <label>
           {s.has_password ? "Neues Server-Passwort (leer = unverändert)" : "Server-Passwort (leer = öffentlich)"}
@@ -439,7 +448,7 @@ export function ServerSettingsDialog(p: {
             type="password"
             maxLength={128}
             value={password}
-            disabled={removePassword}
+            disabled={removePassword || (!s.quota.server_password && !p.instanceAdmin)}
             onChange={(e) => setPassword(e.target.value)}
           />
         </label>
@@ -460,12 +469,8 @@ export function ServerSettingsDialog(p: {
       {advanced && (
         <div className="grid">
           <label>
-            Verbindungen pro IP
-            {num("max_connections_per_ip", 1, 64)}
-          </label>
-          <label>
             Maximale Kanäle
-            {num("max_channels", 1, 300)}
+            {num("max_channels", 1, s.quota.max_channels)}
           </label>
           <label>
             Sicherheitsstufe für Identitäten (0–26)

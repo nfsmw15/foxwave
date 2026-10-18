@@ -87,6 +87,8 @@ impl From<Permissions> for PermView {
 #[derive(Clone, Default, Serialize)]
 struct Snapshot {
     connected: bool,
+    /// Full rights on every virtual server of this instance.
+    instance_admin: bool,
     address: String,
     fingerprint: String,
     server_name: String,
@@ -116,6 +118,18 @@ struct ChatEvent {
 struct Notice {
     level: &'static str,
     text: String,
+}
+
+#[derive(Clone, Serialize)]
+struct VServerListEvent {
+    vservers: Vec<VServerInfo>,
+    settings: InstanceSettings,
+}
+
+#[derive(Clone, Serialize)]
+struct VServerKeyEvent {
+    id: u32,
+    key: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -155,6 +169,7 @@ struct Active {
     session: Session,
     address: String,
     server: ServerInfo,
+    instance_admin: bool,
     my_id: ClientId,
     default_channel: ChannelId,
     channels: BTreeMap<ChannelId, ChannelInfo>,
@@ -174,12 +189,17 @@ impl Active {
 
     fn snapshot(&self) -> Snapshot {
         let my_group = self.clients.get(&self.my_id).map(|c| c.group);
-        let perms = my_group
-            .and_then(|g| self.groups.get(&g))
-            .map(|g| g.permissions)
-            .unwrap_or_default();
+        let perms = if self.instance_admin {
+            Permissions::ALL
+        } else {
+            my_group
+                .and_then(|g| self.groups.get(&g))
+                .map(|g| g.permissions)
+                .unwrap_or_default()
+        };
         Snapshot {
             connected: true,
+            instance_admin: self.instance_admin,
             address: self.address.clone(),
             fingerprint: self.session.fingerprint.clone(),
             server_name: self.server.name.clone(),
@@ -508,6 +528,7 @@ impl App {
             session: connected.session,
             address,
             server: w.server.clone(),
+            instance_admin: w.instance_admin,
             my_id: w.your_id,
             default_channel: w.default_channel,
             channels: w.channels.into_iter().map(|c| (c.id, c)).collect(),
@@ -741,6 +762,20 @@ impl App {
                     self.system_chat(format!("Der Server heißt jetzt „{}“", info.name));
                 }
                 a.server = info;
+            }
+            ServerMsg::InstanceAdmin(yes) => {
+                a.instance_admin = yes;
+                if yes {
+                    self.notice("info", "Du bist jetzt Instanz-Admin (Rechtsklick auf den Server: „Instanz verwalten“)");
+                }
+            }
+            ServerMsg::VServerList { vservers, settings } => {
+                changed = false;
+                self.emit("vservers", VServerListEvent { vservers, settings });
+            }
+            ServerMsg::VServerAdminKey { id, key } => {
+                changed = false;
+                self.emit("vserver-key", VServerKeyEvent { id, key });
             }
             ServerMsg::Poked {
                 from,

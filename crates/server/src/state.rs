@@ -66,6 +66,8 @@ pub struct Session {
     pub info: ClientInfo,
     pub conn: quinn::Connection,
     tx: mpsc::Sender<Outgoing>,
+    /// Full rights here and on every other virtual server of the instance.
+    instance_admin: bool,
     /// Bytes queued but not yet written; shared with the connection's writer.
     queued: Arc<AtomicUsize>,
     ip: IpAddr,
@@ -93,6 +95,8 @@ pub enum Deferred {
 pub struct State {
     pub db: Persisted,
     persister: Persister,
+    /// Limits from the instance admin for this virtual server.
+    quota: VServerQuota,
     icons: HashMap<String, Arc<Vec<u8>>>,
     icons_dir: PathBuf,
     sessions: HashMap<ClientId, Session>,
@@ -119,7 +123,7 @@ fn is_deceptive(c: char) -> bool {
         | '\u{E0000}'..='\u{E007F}')
 }
 
-fn clean_name(name: &str, max: usize) -> Option<String> {
+pub fn clean_name(name: &str, max: usize) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > max
@@ -197,6 +201,7 @@ impl State {
         Self {
             db,
             persister,
+            quota: VServerQuota::default(),
             icons,
             icons_dir,
             sessions: HashMap::new(),
@@ -237,10 +242,76 @@ impl State {
     }
 
     pub fn permissions(&self, id: ClientId) -> Permissions {
-        self.sessions
-            .get(&id)
-            .map(|s| self.db.group_permissions(s.info.group))
-            .unwrap_or(Permissions::NONE)
+        match self.sessions.get(&id) {
+            Some(s) if s.instance_admin => Permissions::ALL,
+            Some(s) => self.db.group_permissions(s.info.group),
+            None => Permissions::NONE,
+        }
+    }
+
+    pub fn is_instance_admin(&self, id: ClientId) -> bool {
+        self.sessions.get(&id).is_some_and(|s| s.instance_admin)
+    }
+
+    pub fn set_instance_admin(&mut self, id: ClientId) {
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.instance_admin = true;
+        }
+    }
+
+    pub fn set_quota(&mut self, quota: VServerQuota) {
+        self.quota = quota;
+    }
+
+    pub fn online(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn session_ip(&self, id: ClientId) -> Option<IpAddr> {
+        self.sessions.get(&id).map(|s| s.ip)
+    }
+
+    pub fn reply(&self, id: ClientId, msg: ServerMsg) {
+        self.send_to(id, msg);
+    }
+
+    /// Rate limit for instance administration (shares the channel-ops budget).
+    pub fn rate_admin(&mut self, id: ClientId) -> Result<(), (ErrorCode, String)> {
+        if !self.sessions.contains_key(&id) {
+            return deny(ErrorCode::NotFound, "Sitzung beendet");
+        }
+        self.rate(id, |s| &mut s.channel_ops)
+    }
+
+    /// Disconnects everyone, e.g. when the virtual server is disabled.
+    pub fn close_all(&mut self, reason: &str) {
+        let ids: Vec<ClientId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            self.remove_client(id, reason.to_string(), LeaveReason::Kicked);
+        }
+    }
+
+    /// A one-time key for this server's Admin group (instance administration).
+    pub fn create_admin_key(&mut self, created_by: &str) -> String {
+        let key = hex::encode(rand::random::<[u8; 20]>());
+        self.db.privilege_keys.push(PrivilegeKey {
+            key: key.clone(),
+            group: GROUP_ADMIN,
+            description: "VServer-Admin".into(),
+            created_by: created_by.into(),
+            created_at: unix_now(),
+        });
+        self.save();
+        key
+    }
+
+    pub fn nickname(&self, id: ClientId) -> String {
+        self.sessions.get(&id).map(|s| s.info.nickname.clone()).unwrap_or_default()
+    }
+
+    /// Effective client limit: the server setting, capped by the quota.
+    fn max_clients(&self) -> usize {
+        self.settings().max_clients.min(self.quota.max_clients)
     }
 
     fn require(&self, id: ClientId, perm: Permissions) -> Reply {
@@ -254,6 +325,12 @@ impl State {
     /// The actor may only act on clients of strictly lower rank: fewer
     /// permissions than their own. Equals (two moderators) can't act on each other.
     fn require_rank(&self, actor: ClientId, target: ClientId) -> Reply {
+        // Instance admins outrank everyone else, but not each other.
+        match (self.is_instance_admin(actor), self.is_instance_admin(target)) {
+            (true, false) => return Ok(()),
+            (_, true) => return deny(ErrorCode::PermissionDenied, "Ziel ist Instanz-Admin"),
+            (false, false) => {}
+        }
         let (a, t) = (self.permissions(actor), self.permissions(target));
         if t.is_subset_of(a) && t != a {
             Ok(())
@@ -314,6 +391,7 @@ impl State {
         conn: quinn::Connection,
         tx: mpsc::Sender<Outgoing>,
         queued: Arc<AtomicUsize>,
+        instance_admin: bool,
     ) -> Result<(ClientId, Welcome), (ErrorCode, String)> {
         // Server admins always get in, so a full or misconfigured server can
         // still be fixed from the client.
@@ -322,7 +400,7 @@ impl State {
             .users
             .get(&uid)
             .is_some_and(|u| self.db.group_permissions(u.group).contains(Permissions::EDIT_SERVER));
-        if self.sessions.len() >= self.settings().max_clients && !is_server_admin {
+        if self.sessions.len() >= self.max_clients() && !is_server_admin && !instance_admin {
             return Err((ErrorCode::ServerFull, "Der Server ist voll".into()));
         }
         let Some(nickname) = clean_name(nickname, MAX_NICKNAME_LEN) else {
@@ -362,6 +440,7 @@ impl State {
                 info,
                 conn,
                 tx,
+                instance_admin,
                 queued,
                 ip,
                 echo_test: false,
@@ -378,6 +457,7 @@ impl State {
         let welcome = Welcome {
             your_id: id,
             server: self.settings().info(),
+            instance_admin,
             default_channel: self.db.default_channel,
             channels: self.db.channels.values().map(StoredChannel::info).collect(),
             clients: self.sessions.values().map(|s| s.info.clone()).collect(),
@@ -444,6 +524,14 @@ impl State {
                 Ok(())
             }
             ClientMsg::JoinChannel { .. } => unreachable!("handled in handle()"),
+            // Routed to the instance by the connection task before reaching here.
+            ClientMsg::UseInstanceKey { .. }
+            | ClientMsg::ListVServers
+            | ClientMsg::CreateVServer { .. }
+            | ClientMsg::UpdateVServer { .. }
+            | ClientMsg::DeleteVServer { .. }
+            | ClientMsg::CreateVServerAdminKey { .. }
+            | ClientMsg::SetInstanceSettings(_) => deny(ErrorCode::InvalidRequest, "Nicht unterstützt"),
             ClientMsg::SendText { target, text } => self.send_text(id, target, text),
             ClientMsg::CreateChannel {
                 parent,
@@ -482,7 +570,7 @@ impl State {
             ClientMsg::Unban { ban } => self.unban(id, ban),
             ClientMsg::GetServerSettings => {
                 self.require(id, Permissions::EDIT_SERVER)?;
-                let view = self.settings().admin_view(self.db.default_channel);
+                let view = self.settings().admin_view(self.db.default_channel, self.quota);
                 self.send_to(id, ServerMsg::ServerSettings(view));
                 Ok(())
             }
@@ -707,7 +795,7 @@ impl State {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
             }
         }
-        if self.db.channels.len() >= self.settings().max_channels {
+        if self.db.channels.len() >= self.settings().max_channels.min(self.quota.max_channels) {
             return deny(ErrorCode::LimitReached, "Maximale Anzahl an Kanälen erreicht");
         }
         if self.depth(parent) + 1 > MAX_CHANNEL_DEPTH {
@@ -724,6 +812,12 @@ impl State {
         }
         if !codec.is_valid() {
             return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
+        }
+        if codec.quality > self.quota.max_codec_quality {
+            return deny(
+                ErrorCode::PermissionDenied,
+                format!("Höchstens Qualitätsstufe {} erlaubt (Vorgabe der Instanz)", self.quota.max_codec_quality),
+            );
         }
         if !self.valid_icon(&icon) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
@@ -799,6 +893,12 @@ impl State {
         }
         if codec.is_some_and(|c| !c.is_valid()) {
             return deny(ErrorCode::InvalidRequest, "Ungültige Codec-Einstellung");
+        }
+        if codec.is_some_and(|c| c.quality > self.quota.max_codec_quality) {
+            return deny(
+                ErrorCode::PermissionDenied,
+                format!("Höchstens Qualitätsstufe {} erlaubt (Vorgabe der Instanz)", self.quota.max_codec_quality),
+            );
         }
         if icon.as_ref().is_some_and(|i| !self.valid_icon(i)) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
@@ -927,6 +1027,9 @@ impl State {
         if !perms.contains(Permissions::EDIT_CHANNEL) && !perms.contains(Permissions::EDIT_SERVER) {
             return deny(ErrorCode::PermissionDenied, "Dafür fehlen dir die Rechte");
         }
+        if !self.quota.custom_icons && !self.is_instance_admin(id) {
+            return deny(ErrorCode::PermissionDenied, "Eigene Icons sind für diesen Server nicht freigegeben");
+        }
         self.rate(id, |s| &mut s.channel_ops)?;
         if let Err(why) = validate_icon_png(&data) {
             return deny(ErrorCode::InvalidRequest, why);
@@ -986,11 +1089,28 @@ impl State {
             return deny(ErrorCode::InvalidRequest, "Ungültige Beschreibung");
         }
         let in_range = (1..=MAX_CONFIGURABLE_CLIENTS).contains(&u.max_clients)
-            && (1..=MAX_CONFIGURABLE_CONNECTIONS_PER_IP).contains(&u.max_connections_per_ip)
             && (1..=MAX_CONFIGURABLE_CHANNELS).contains(&u.max_channels)
             && u.min_security_level <= MAX_CONFIGURABLE_SECURITY_LEVEL;
         if !in_range {
             return deny(ErrorCode::InvalidRequest, "Ein Wert liegt außerhalb des erlaubten Bereichs");
+        }
+        // The instance admin decides what this server's admins may change.
+        let instance_admin = self.is_instance_admin(id);
+        let q = self.quota;
+        if u.max_clients > q.max_clients || u.max_channels > q.max_channels {
+            return deny(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "Höchstens {} Nutzer und {} Kanäle erlaubt (Vorgabe der Instanz)",
+                    q.max_clients, q.max_channels
+                ),
+            );
+        }
+        if !instance_admin && !q.rename && name != self.settings().name {
+            return deny(ErrorCode::PermissionDenied, "Umbenennen ist für diesen Server nicht freigegeben");
+        }
+        if !instance_admin && !q.server_password && !matches!(u.password, PasswordChange::Keep) {
+            return deny(ErrorCode::PermissionDenied, "Das Server-Passwort ist für diesen Server nicht freigegeben");
         }
         if !self.valid_icon(&u.icon) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
@@ -1002,8 +1122,6 @@ impl State {
             }
             Some(_) => {}
         }
-        let default_changed = u.default_channel != self.db.default_channel;
-        self.db.default_channel = u.default_channel;
         let password = match u.password {
             PasswordChange::Keep => self.settings().password.clone(),
             PasswordChange::Remove => None,
@@ -1014,18 +1132,20 @@ impl State {
                 Some(ServerPassword::new(&p))
             }
         };
+        // Everything validated; only now change state.
+        let default_changed = u.default_channel != self.db.default_channel;
+        self.db.default_channel = u.default_channel;
         self.db.settings = Some(StoredSettings {
             name,
             description,
             max_clients: u.max_clients,
-            max_connections_per_ip: u.max_connections_per_ip,
             max_channels: u.max_channels,
             min_security_level: u.min_security_level,
             password,
             icon: u.icon,
         });
         self.save();
-        let (info, view) = (self.settings().info(), self.settings().admin_view(self.db.default_channel));
+        let (info, view) = (self.settings().info(), self.settings().admin_view(self.db.default_channel, self.quota));
         self.broadcast(&ServerMsg::ServerUpdated(info));
         if default_changed {
             let channel = self.db.default_channel;

@@ -1,6 +1,7 @@
 //! Voice chat server: channels, groups with permissions, text chat and
 //! voice forwarding over QUIC.
 
+mod instance;
 mod limits;
 mod persist;
 mod state;
@@ -13,13 +14,15 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use ed25519_dalek::{Signature, VerifyingKey};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use voicechat_protocol::*;
 
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
+use instance::{valid_quota, vserver_dir, InstanceData, VServerEntry};
 use persist::{load_icons, PasswordHash, Persisted, Persister, ServerPassword, StoredSettings};
 use state::{Deferred, Outgoing, State, OUTBOX_CAPACITY};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,21 +55,149 @@ pub struct Config {
     pub reset_settings: bool,
 }
 
-struct Shared {
+/// One virtual server: its own channels, groups, bans, settings and icons.
+struct VServer {
+    id: u32,
     state: Mutex<State>,
+    persister: Persister,
+}
+
+struct Shared {
+    data_dir: PathBuf,
+    /// Lock order: `instance`, then `vservers`, then a vserver's `state`.
+    instance: Mutex<InstanceData>,
+    vservers: RwLock<HashMap<u32, Arc<VServer>>>,
     connections: Mutex<ConnectionCounter>,
     /// Bounds concurrent Argon2 verifications (server and channel passwords).
     password_checks: tokio::sync::Semaphore,
+    /// Initial settings for newly created virtual servers.
+    defaults: Config,
+}
+
+impl Shared {
+    fn instance_path(&self) -> PathBuf {
+        self.data_dir.join("instance.json")
+    }
+
+    fn save_instance(&self, data: &InstanceData) {
+        if let Err(e) = data.save(&self.instance_path()) {
+            tracing::error!("saving instance data failed: {e:#}");
+        }
+    }
+
+    fn vserver(&self, id: u32) -> Option<Arc<VServer>> {
+        self.vservers.read().get(&id).cloned()
+    }
+
+    fn list(&self, data: &InstanceData) -> ServerMsg {
+        let vservers = data
+            .vservers
+            .iter()
+            .map(|e| VServerInfo {
+                id: e.id,
+                slug: e.slug.clone(),
+                name: e.name.clone(),
+                enabled: e.enabled,
+                online: self.vserver(e.id).map_or(0, |v| v.state.lock().online()),
+                quota: e.quota,
+            })
+            .collect();
+        ServerMsg::VServerList {
+            vservers,
+            settings: data.settings,
+        }
+    }
 }
 
 pub struct Server {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
-    persister: Persister,
     /// SHA-256 of the server certificate, for clients to verify.
     pub fingerprint: String,
-    /// Set while nobody has claimed admin rights yet.
+    /// Admin key of the default virtual server, while nobody has claimed it.
     pub admin_key: Option<String>,
+    /// Instance admin key, while nobody is instance admin.
+    pub instance_key: Option<String>,
+}
+
+/// Loads (or creates) one virtual server's data and state.
+fn open_vserver(
+    dir: &std::path::Path,
+    id: u32,
+    name: &str,
+    defaults: &Config,
+    quota: VServerQuota,
+    reset_settings: bool,
+) -> anyhow::Result<(Arc<VServer>, Option<String>)> {
+    std::fs::create_dir_all(dir)?;
+    let db_path = dir.join("server.json");
+    let mut db = Persisted::load_or_create(&db_path)?;
+    let admin_key = db.ensure_admin_key();
+    if db.settings.is_none() || reset_settings {
+        db.settings = Some(StoredSettings {
+            name: name.to_string(),
+            description: defaults.description.clone(),
+            max_clients: defaults.limits.max_clients.min(quota.max_clients),
+            max_channels: defaults.limits.max_channels.min(quota.max_channels),
+            min_security_level: defaults.limits.min_security_level,
+            password: defaults
+                .server_password
+                .clone()
+                .filter(|p| !p.is_empty())
+                .map(|p| ServerPassword::new(&p)),
+            icon: Icon::Default,
+        });
+    }
+    db.save(&db_path)?;
+    let persister = Persister::start(db_path)?;
+    let icons_dir = dir.join("icons");
+    let icons = load_icons(&icons_dir)?;
+    let mut state = State::new(db, persister.clone(), icons_dir, icons);
+    state.set_quota(quota);
+    Ok((
+        Arc::new(VServer {
+            id,
+            state: Mutex::new(state),
+            persister,
+        }),
+        admin_key,
+    ))
+}
+
+/// Moves a pre-VServer data directory (server.json and icons/ at the top)
+/// into vservers/1 and creates the instance around it.
+fn migrate_single_server(data_dir: &std::path::Path, config: &Config) -> anyhow::Result<InstanceData> {
+    let target = vserver_dir(data_dir, 1);
+    std::fs::create_dir_all(&target)?;
+    let mut name = config.server_name.clone();
+    let old_db = data_dir.join("server.json");
+    if old_db.exists() {
+        tracing::warn!("migrating the existing server into virtual server 1");
+        if let Ok(db) = Persisted::load_or_create(&old_db) {
+            if let Some(s) = db.settings {
+                name = s.name;
+            }
+        }
+        std::fs::rename(&old_db, target.join("server.json"))?;
+        let old_icons = data_dir.join("icons");
+        if old_icons.exists() {
+            std::fs::rename(&old_icons, target.join("icons"))?;
+        }
+    }
+    let quota = VServerQuota {
+        max_clients: MAX_CONFIGURABLE_CLIENTS,
+        max_channels: MAX_CONFIGURABLE_CHANNELS,
+        ..VServerQuota::default()
+    };
+    let mut data = InstanceData::new(VServerEntry {
+        id: 1,
+        slug: String::new(),
+        name,
+        enabled: true,
+        quota,
+    });
+    data.settings.max_connections_per_ip = config.limits.max_connections_per_ip;
+    Ok(data)
 }
 
 /// Releases a connection slot when the connection task ends, however it ends.
@@ -112,46 +243,56 @@ impl Server {
             }
         }
         let identity = ServerIdentity::load_or_create(&config.data_dir)?;
-        let db_path = config.data_dir.join("server.json");
-        let mut db = Persisted::load_or_create(&db_path)?;
-        let admin_key = db.ensure_admin_key();
+        let instance_path = config.data_dir.join("instance.json");
+        let mut data = match InstanceData::load(&instance_path)? {
+            Some(d) => d,
+            None => migrate_single_server(&config.data_dir, &config)?,
+        };
+        let instance_key = data.ensure_instance_key();
+        data.save(&instance_path)?;
         if config.reset_settings {
-            tracing::warn!("resetting stored server settings to the startup values");
+            tracing::warn!("resetting the default server's settings to the startup values");
         }
-        if db.settings.is_none() || config.reset_settings {
-            db.settings = Some(StoredSettings {
-                name: config.server_name,
-                description: config.description,
-                max_clients: config.limits.max_clients,
-                max_connections_per_ip: config.limits.max_connections_per_ip,
-                max_channels: config.limits.max_channels,
-                min_security_level: config.limits.min_security_level,
-                password: config
-                    .server_password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| ServerPassword::new(&p)),
-                icon: Icon::Default,
-            });
+
+        let mut vservers = HashMap::new();
+        let mut admin_key = None;
+        for entry in &data.vservers {
+            let is_default = entry.slug.is_empty();
+            let (vs, key) = open_vserver(
+                &vserver_dir(&config.data_dir, entry.id),
+                entry.id,
+                &entry.name,
+                &config,
+                entry.quota,
+                is_default && config.reset_settings,
+            )?;
+            if is_default {
+                admin_key = key;
+            }
+            vservers.insert(entry.id, vs);
         }
-        db.save(&db_path)?;
-        let persister = Persister::start(db_path)?;
 
         let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
             .with_context(|| format!("binding {}", config.bind))?;
-        let icons_dir = config.data_dir.join("icons");
-        let icons = load_icons(&icons_dir)?;
-        let state = State::new(db, persister.clone(), icons_dir, icons);
         Ok(Self {
             endpoint,
             shared: Arc::new(Shared {
-                state: Mutex::new(state),
+                data_dir: config.data_dir.clone(),
+                instance: Mutex::new(data),
+                vservers: RwLock::new(vservers),
                 connections: Mutex::new(ConnectionCounter::default()),
                 password_checks: tokio::sync::Semaphore::new(PASSWORD_CHECKS_IN_FLIGHT),
+                defaults: config,
             }),
-            persister,
             fingerprint: identity.fingerprint(),
             admin_key,
+            instance_key,
         })
+    }
+
+    fn default_vserver(&self) -> Arc<VServer> {
+        let id = self.shared.instance.lock().by_slug("").map(|e| e.id).expect("default server exists");
+        self.shared.vserver(id).expect("default server is loaded")
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -159,12 +300,18 @@ impl Server {
     }
 
     pub fn has_password(&self) -> bool {
-        self.shared.state.lock().settings().password.is_some()
+        self.default_vserver().state.lock().settings().password.is_some()
     }
 
-    /// Handle to write pending data to disk, e.g. before shutting down.
+    /// Handle to write the default server's pending data to disk.
     pub fn persister(&self) -> Persister {
-        self.persister.clone()
+        self.default_vserver().persister.clone()
+    }
+
+    /// Writes all virtual servers' pending data, e.g. before shutting down.
+    pub fn flush_all(&self) -> impl FnOnce() + Send + 'static {
+        let persisters: Vec<Persister> = self.shared.vservers.read().values().map(|v| v.persister.clone()).collect();
+        move || persisters.iter().for_each(Persister::flush)
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
@@ -181,9 +328,9 @@ impl Server {
                 continue;
             }
             let ip = incoming.remote_address().ip().to_canonical();
-            // The per-IP limit can change at runtime through the admin settings;
-            // the client limit itself is enforced at registration.
-            let max_per_ip = self.shared.state.lock().settings().max_connections_per_ip;
+            // The per-IP limit is an instance setting (we don't know the
+            // virtual server before the handshake); client limits apply at registration.
+            let max_per_ip = self.shared.instance.lock().settings.max_connections_per_ip;
             let acquired = self.shared.connections.lock().try_acquire(ip, MAX_HANDSHAKES, max_per_ip);
             if !acquired {
                 tracing::debug!(%ip, "connection refused: limit reached");
@@ -227,7 +374,7 @@ async fn handle_connection(
 ) -> anyhow::Result<()> {
     // One deadline for the whole handshake. Per-step timeouts are not enough:
     // a client can stall any single write by advertising no receive window.
-    let (conn, mut send, mut recv, id) = match timeout(HANDSHAKE_TIMEOUT, handshake(incoming, ip, &shared)).await {
+    let (conn, mut send, mut recv, who, vs) = match timeout(HANDSHAKE_TIMEOUT, handshake(incoming, ip, &shared)).await {
         Ok(Ok(Some(done))) => done,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => return Err(e),
@@ -236,15 +383,21 @@ async fn handle_connection(
     slot.mark_established();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(OUTBOX_CAPACITY);
     let queued = Arc::new(AtomicUsize::new(0));
-    let registered = shared
-        .state
-        .lock()
-        .register(id.uid.clone(), &id.nickname, ip, conn.clone(), tx, queued.clone());
+    let instance_admin = shared.instance.lock().admins.contains(&who.uid);
+    let registered = vs.state.lock().register(
+        who.uid.clone(),
+        &who.nickname,
+        ip,
+        conn.clone(),
+        tx,
+        queued.clone(),
+        instance_admin,
+    );
     let (id, welcome) = match registered {
         Ok(r) => r,
         Err((code, message)) => return reject(&mut send, code, message).await,
     };
-    tracing::info!(id, %ip, "client connected");
+    tracing::info!(id, %ip, vserver = vs.id, "client connected");
 
     let welcome_conn = conn.clone();
     let writer = tokio::spawn(async move {
@@ -267,7 +420,7 @@ async fn handle_connection(
             }
         }
     });
-    let voice = tokio::spawn(forward_voice(conn.clone(), id, shared.clone()));
+    let voice = tokio::spawn(forward_voice(conn.clone(), id, vs.clone()));
 
     let result = loop {
         let msg = match read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await {
@@ -279,7 +432,13 @@ async fn handle_connection(
             // Malformed input is a broken or hostile client; drop it.
             Err(e) => break e,
         };
-        let deferred = shared.state.lock().handle(id, msg);
+        if is_instance_request(&msg) {
+            if let Err((code, message)) = handle_instance(&shared, &vs, id, &who.uid, msg).await {
+                vs.state.lock().reply(id, ServerMsg::Error { code, message });
+            }
+            continue;
+        }
+        let deferred = vs.state.lock().handle(id, msg);
         if let Some(Deferred::CheckChannelPassword {
             channel,
             hash,
@@ -287,15 +446,197 @@ async fn handle_connection(
         }) = deferred
         {
             let ok = verify_password(&shared, hash.clone(), password).await;
-            shared.state.lock().finish_join(id, channel, &hash, ok);
+            vs.state.lock().finish_join(id, channel, &hash, ok);
         }
     };
 
     voice.abort();
     writer.abort();
-    shared.state.lock().unregister(id, LeaveReason::Disconnected);
+    vs.state.lock().unregister(id, LeaveReason::Disconnected);
     conn.close(0u32.into(), b"bye");
     tracing::info!(id, "client disconnected: {result}");
+    Ok(())
+}
+
+fn is_instance_request(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::UseInstanceKey { .. }
+            | ClientMsg::ListVServers
+            | ClientMsg::CreateVServer { .. }
+            | ClientMsg::UpdateVServer { .. }
+            | ClientMsg::DeleteVServer { .. }
+            | ClientMsg::CreateVServerAdminKey { .. }
+            | ClientMsg::SetInstanceSettings(_)
+    )
+}
+
+type Reply = Result<(), (ErrorCode, String)>;
+
+fn deny(code: ErrorCode, message: impl Into<String>) -> Reply {
+    Err((code, message.into()))
+}
+
+/// Instance administration, available on any virtual server's connection.
+async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, uid: &str, msg: ClientMsg) -> Reply {
+    if let ClientMsg::UseInstanceKey { key } = msg {
+        let ip = vs.state.lock().session_ip(id).ok_or((ErrorCode::NotFound, String::new()))?;
+        if !vs.state.lock().failures.begin_attempt(ip) {
+            return deny(ErrorCode::RateLimited, "Zu viele Fehlversuche, bitte später erneut versuchen");
+        }
+        let mut data = shared.instance.lock();
+        let matches = data
+            .instance_key
+            .as_deref()
+            .is_some_and(|k| bool::from(subtle::ConstantTimeEq::ct_eq(k.as_bytes(), key.trim().as_bytes())));
+        if !matches {
+            return deny(ErrorCode::NotFound, "Ungültiger Instanz-Schlüssel");
+        }
+        data.admins.insert(uid.to_string());
+        data.instance_key = None;
+        shared.save_instance(&data);
+        drop(data);
+        let mut state = vs.state.lock();
+        state.failures.refund(ip);
+        state.set_instance_admin(id);
+        state.reply(id, ServerMsg::InstanceAdmin(true));
+        tracing::warn!(uid, "instance admin rights claimed");
+        return Ok(());
+    }
+
+    {
+        let mut state = vs.state.lock();
+        if !state.is_instance_admin(id) {
+            return deny(ErrorCode::PermissionDenied, "Nur für Instanz-Admins");
+        }
+        state.rate_admin(id)?;
+    }
+    let actor = vs.state.lock().nickname(id);
+    let mut data = shared.instance.lock();
+    match msg {
+        ClientMsg::ListVServers => {}
+        ClientMsg::CreateVServer { slug, name, quota } => {
+            let slug = slug.trim().to_ascii_lowercase();
+            if !is_valid_slug(&slug) {
+                return deny(ErrorCode::InvalidRequest, "Adressname: nur a–z, 0–9 und -, höchstens 32 Zeichen");
+            }
+            if data.by_slug(&slug).is_some() {
+                return deny(ErrorCode::NameInUse, "Diesen Adressnamen gibt es schon");
+            }
+            let Some(name) = state::clean_name(&name, MAX_SERVER_NAME_LEN) else {
+                return deny(ErrorCode::InvalidRequest, "Ungültiger Name");
+            };
+            if !valid_quota(&quota) {
+                return deny(ErrorCode::InvalidRequest, "Ungültiges Kontingent");
+            }
+            if data.vservers.len() >= MAX_VSERVERS {
+                return deny(ErrorCode::LimitReached, "Maximale Anzahl an VServern erreicht");
+            }
+            let new_id = data.next_id;
+            let dir = vserver_dir(&shared.data_dir, new_id);
+            if dir.exists() {
+                return deny(ErrorCode::InvalidRequest, "Datenordner existiert bereits");
+            }
+            let (vs_new, _) = open_vserver(&dir, new_id, &name, &shared.defaults, quota, false)
+                .map_err(|e| (ErrorCode::InvalidRequest, format!("Anlegen fehlgeschlagen: {e:#}")))?;
+            let key = vs_new.state.lock().create_admin_key(&actor);
+            data.next_id += 1;
+            data.vservers.push(VServerEntry {
+                id: new_id,
+                slug,
+                name,
+                enabled: true,
+                quota,
+            });
+            shared.save_instance(&data);
+            shared.vservers.write().insert(new_id, vs_new);
+            vs.state.lock().reply(id, ServerMsg::VServerAdminKey { id: new_id, key });
+        }
+        ClientMsg::UpdateVServer {
+            id: target,
+            name,
+            enabled,
+            quota,
+        } => {
+            let Some(entry) = data.entry(target).cloned() else {
+                return deny(ErrorCode::NotFound, "VServer existiert nicht");
+            };
+            let name = match name {
+                Some(n) => Some(
+                    state::clean_name(&n, MAX_SERVER_NAME_LEN).ok_or((ErrorCode::InvalidRequest, "Ungültiger Name".into()))?,
+                ),
+                None => None,
+            };
+            if quota.is_some_and(|q| !valid_quota(&q)) {
+                return deny(ErrorCode::InvalidRequest, "Ungültiges Kontingent");
+            }
+            if enabled == Some(false) && entry.slug.is_empty() {
+                return deny(ErrorCode::InvalidRequest, "Der Standard-VServer kann nicht deaktiviert werden");
+            }
+            let e = data.entry_mut(target).expect("checked above");
+            if let Some(n) = name {
+                e.name = n;
+            }
+            if let Some(en) = enabled {
+                e.enabled = en;
+            }
+            if let Some(q) = quota {
+                e.quota = q;
+            }
+            shared.save_instance(&data);
+            if let Some(v) = shared.vserver(target) {
+                let mut st = v.state.lock();
+                if let Some(q) = quota {
+                    st.set_quota(q);
+                }
+                if enabled == Some(false) {
+                    st.close_all("Dieser Server wurde deaktiviert");
+                }
+            }
+        }
+        ClientMsg::DeleteVServer { id: target } => {
+            let Some(entry) = data.entry(target).cloned() else {
+                return deny(ErrorCode::NotFound, "VServer existiert nicht");
+            };
+            if entry.slug.is_empty() {
+                return deny(ErrorCode::InvalidRequest, "Der Standard-VServer kann nicht gelöscht werden");
+            }
+            data.vservers.retain(|e| e.id != target);
+            shared.save_instance(&data);
+            if let Some(v) = shared.vservers.write().remove(&target) {
+                v.state.lock().close_all("Dieser Server wurde gelöscht");
+                v.persister.flush();
+            }
+            // Kept, not erased: a deleted server can be restored by hand.
+            let dir = vserver_dir(&shared.data_dir, target);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let parked = shared.data_dir.join("vservers").join(format!("deleted-{target}-{stamp}"));
+            if let Err(e) = std::fs::rename(&dir, &parked) {
+                tracing::warn!("moving deleted server data failed: {e}");
+            }
+        }
+        ClientMsg::CreateVServerAdminKey { id: target } => {
+            let Some(v) = data.entry(target).and_then(|_| shared.vserver(target)) else {
+                return deny(ErrorCode::NotFound, "VServer existiert nicht");
+            };
+            let key = v.state.lock().create_admin_key(&actor);
+            vs.state.lock().reply(id, ServerMsg::VServerAdminKey { id: target, key });
+        }
+        ClientMsg::SetInstanceSettings(settings) => {
+            if !(1..=MAX_CONFIGURABLE_CONNECTIONS_PER_IP).contains(&settings.max_connections_per_ip) {
+                return deny(ErrorCode::InvalidRequest, "Verbindungen pro IP: 1 bis 64");
+            }
+            data.settings = settings;
+            shared.save_instance(&data);
+        }
+        _ => unreachable!("only instance requests are routed here"),
+    }
+    let list = shared.list(&data);
+    drop(data);
+    vs.state.lock().reply(id, list);
     Ok(())
 }
 
@@ -314,7 +655,7 @@ struct Verified {
     nickname: String,
 }
 
-type Handshaken = (quinn::Connection, quinn::SendStream, quinn::RecvStream, Verified);
+type Handshaken = (quinn::Connection, quinn::SendStream, quinn::RecvStream, Verified, Arc<VServer>);
 
 /// Runs the handshake up to a verified identity. `Ok(None)` means the client
 /// was rejected with an error message.
@@ -337,14 +678,25 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         public_key,
         pow_counter,
         server_password,
+        vserver,
         ..
     } = decode(&body)?
     else {
         bail!("expected Hello");
     };
 
+    let target = {
+        let data = shared.instance.lock();
+        data.by_slug(&vserver).filter(|e| e.enabled).map(|e| e.id)
+    };
+    let Some(vs) = target.and_then(|id| shared.vserver(id)) else {
+        let message = format!("Den Server „{vserver}“ gibt es hier nicht");
+        reject(&mut send, ErrorCode::NotFound, message).await.ok();
+        return Ok(None);
+    };
+
     let (min_level, password_hash) = {
-        let state = shared.state.lock();
+        let state = vs.state.lock();
         (state.settings().min_security_level, state.settings().password.clone())
     };
     if security_level(&public_key, pow_counter) < min_level {
@@ -357,7 +709,7 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     if let Some(expected) = password_hash {
         // Charged up front and refunded on success: parallel guesses from one
         // network can't all pass before the first failure is counted.
-        if !shared.state.lock().failures.begin_attempt(ip) {
+        if !vs.state.lock().failures.begin_attempt(ip) {
             let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
             reject(&mut send, ErrorCode::RateLimited, message).await.ok();
             return Ok(None);
@@ -374,7 +726,7 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
                 (None, ServerPassword::Legacy(hash)) => {
                     let ok = verify_password(shared, hash, given.clone()).await;
                     if ok {
-                        shared.state.lock().upgrade_legacy_password(&given);
+                        vs.state.lock().upgrade_legacy_password(&given);
                     }
                     ok
                 }
@@ -384,7 +736,7 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
             reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
             return Ok(None);
         }
-        shared.state.lock().failures.refund(ip);
+        vs.state.lock().failures.refund(ip);
     }
 
     let nonce: [u8; 32] = rand::random();
@@ -406,17 +758,19 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     }
 
     let uid = hex::encode(public_key);
-    let ban = shared.state.lock().ban_check(&uid, ip);
+    // Instance admins can't be locked out of their own instance by a ban.
+    let instance_admin = shared.instance.lock().admins.contains(&uid);
+    let ban = if instance_admin { None } else { vs.state.lock().ban_check(&uid, ip) };
     if let Some(message) = ban {
         reject(&mut send, ErrorCode::Banned, message).await.ok();
         return Ok(None);
     }
-    Ok(Some((conn, send, recv, Verified { uid, nickname })))
+    Ok(Some((conn, send, recv, Verified { uid, nickname }, vs)))
 }
 
 /// Relays a client's voice datagrams to everyone listening in the same channel.
 /// The server never decodes audio; it only checks permissions, limits and routes.
-async fn forward_voice(conn: quinn::Connection, id: ClientId, shared: Arc<Shared>) {
+async fn forward_voice(conn: quinn::Connection, id: ClientId, vs: Arc<VServer>) {
     let mut bucket = Bucket::new(VOICE_RATE.0, VOICE_RATE.1);
     while let Ok(data) = conn.read_datagram().await {
         let Some((seq, flags, opus)) = decode_client_voice(&data) else {
@@ -425,7 +779,7 @@ async fn forward_voice(conn: quinn::Connection, id: ClientId, shared: Arc<Shared
         if opus.len() > MAX_OPUS_LEN || !bucket.take() {
             continue;
         }
-        let Some(targets) = shared.state.lock().voice_targets(id) else {
+        let Some(targets) = vs.state.lock().voice_targets(id) else {
             continue;
         };
         let packet = encode_server_voice(id, seq, flags, &opus);

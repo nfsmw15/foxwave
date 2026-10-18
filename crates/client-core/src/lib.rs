@@ -219,7 +219,8 @@ async fn connect_once(
     pinned_fingerprint: Option<&str>,
     server_password: Option<&str>,
 ) -> Result<Connected, ConnectError> {
-    let addr = resolve(address).await?;
+    let (host, vserver) = split_vserver(address);
+    let addr = resolve(host).await?;
     let verifier = Arc::new(PinningVerifier::new(pinned_fingerprint));
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().unwrap()
@@ -251,6 +252,7 @@ async fn connect_once(
             public_key: identity.public_key(),
             pow_counter: identity.counter(),
             server_password: server_password.filter(|p| !p.is_empty()).map(str::to_string),
+            vserver: vserver.to_string(),
         },
     )
     .await
@@ -335,6 +337,16 @@ async fn read_handshake(recv: &mut quinn::RecvStream) -> Result<ServerMsg, Conne
     match msg {
         ServerMsg::Error { code, message } => Err(ConnectError::Rejected { code, message }),
         other => Ok(other),
+    }
+}
+
+/// Splits "host[:port][/vserver]" into the network address and the virtual
+/// server name ("" for the instance's default server).
+pub fn split_vserver(address: &str) -> (&str, &str) {
+    let address = address.trim();
+    match address.split_once('/') {
+        Some((host, vserver)) => (host, vserver.trim_matches('/')),
+        None => (address, ""),
     }
 }
 
@@ -451,5 +463,18 @@ impl ServerCertVerifier for PinningVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_vserver;
+
+    #[test]
+    fn addresses_split_into_host_and_vserver() {
+        assert_eq!(split_vserver("example.org"), ("example.org", ""));
+        assert_eq!(split_vserver("example.org:7744/gaming"), ("example.org:7744", "gaming"));
+        assert_eq!(split_vserver(" [::1]:7744/clan/ "), ("[::1]:7744", "clan"));
+        assert_eq!(split_vserver("10.0.0.1/"), ("10.0.0.1", ""));
     }
 }

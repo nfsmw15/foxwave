@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
-use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, Icon, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use voicechat_protocol::{BanInfo, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -163,7 +163,6 @@ pub struct StoredSettings {
     pub name: String,
     pub description: String,
     pub max_clients: usize,
-    pub max_connections_per_ip: usize,
     pub max_channels: usize,
     pub min_security_level: u8,
     pub password: Option<ServerPassword>,
@@ -182,17 +181,17 @@ impl StoredSettings {
         }
     }
 
-    pub fn admin_view(&self, default_channel: ChannelId) -> ServerSettings {
+    pub fn admin_view(&self, default_channel: ChannelId, quota: VServerQuota) -> ServerSettings {
         ServerSettings {
             name: self.name.clone(),
             description: self.description.clone(),
             max_clients: self.max_clients,
-            max_connections_per_ip: self.max_connections_per_ip,
             max_channels: self.max_channels,
             min_security_level: self.min_security_level,
             has_password: self.password.is_some(),
             icon: self.icon.clone(),
             default_channel,
+            quota,
         }
     }
 }

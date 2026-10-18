@@ -37,6 +37,15 @@ cargo run -p voicechat-server -- --name "Mein Server"
 - Beim ersten Start gibt der Server einen **Berechtigungsschlüssel** aus. Im Client unter „Schlüssel einlösen“ eingeben, um Admin zu werden.
 - Name, Beschreibung, Passwort und Limits stellt ein Admin im Client unter **„Server bearbeiten“** ein; Änderungen wirken sofort. Die Kommandozeilen-Optionen bzw. Umgebungsvariablen (`--help`) sind nur die Startwerte beim allerersten Start.
 
+### Virtuelle Server
+
+Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Server (VServer) hosten, jeder mit eigenen Kanälen, Gruppen, Banns, Einstellungen und Icons (`data/vservers/<id>/`).
+
+- Adresse: `host` erreicht den Standard-VServer, `host/gaming` einen bestimmten.
+- Beim ersten Start gibt der Server einen **Instanz-Schlüssel** aus. Einlösen per Rechtsklick auf den Server → „Instanz-Schlüssel einlösen“. Instanz-Admins haben auf jedem VServer volle Rechte und stehen im Rang über allen VServer-Admins.
+- „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben, nicht gelöscht), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
+- Ein bestehender Einzelserver wird beim ersten Start automatisch zum Standard-VServer.
+
 ### Als Dienst (für den Dauerbetrieb)
 
 ```sh

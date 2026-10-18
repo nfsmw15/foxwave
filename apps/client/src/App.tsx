@@ -27,9 +27,12 @@ import { GroupsDialog } from "./Groups";
 import { configureSounds, sounds } from "./sounds";
 import { channelPath, FavoritesDialog, findChannelByPath } from "./Favorites";
 import { appendHistory, loadHistory } from "./history";
+import { InstanceDialog } from "./Instance";
+import type { InstanceSettings, VServerInfo } from "./api";
 
 const EMPTY: Snapshot = {
   connected: false,
+  instance_admin: false,
   address: "",
   fingerprint: "",
   server_name: "",
@@ -69,6 +72,7 @@ type Dialog =
   | { kind: "server" }
   | { kind: "groups" }
   | { kind: "favorites" }
+  | { kind: "instance" }
   | null;
 
 interface Toast extends Notice {
@@ -98,6 +102,9 @@ export default function App() {
   /** Favorite we connected through, and its channel to join once connected. */
   const [activeBookmark, setActiveBookmark] = useState<Bookmark | null>(null);
   const pendingChannel = useRef<string | null>(null);
+  const [vservers, setVservers] = useState<VServerInfo[] | null>(null);
+  const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
+  const [vserverKey, setVserverKey] = useState<{ id: number; key: string } | null>(null);
   const connectionRef = useRef<ConnectionState>({ state: "disconnected" });
 
   const snapRef = useRef(snap);
@@ -159,6 +166,11 @@ export default function App() {
         if (c.state !== "connected") setPing(null);
       },
       ping: setPing,
+      vservers: (v) => {
+        setVservers(v.vservers);
+        setInstanceSettings(v.settings);
+      },
+      vserverKey: setVserverKey,
       poke: (p) => {
         sounds.poke();
         setToasts((t) => [
@@ -364,12 +376,33 @@ export default function App() {
 
   const serverMenu = (x: number, y: number) => {
     const items: MenuItem[] = [];
+    if (snap.instance_admin)
+      items.push({
+        label: "Instanz verwalten …",
+        action: () => {
+          setVservers(null);
+          setVserverKey(null);
+          setDialog({ kind: "instance" });
+          run(api.send("ListVServers"));
+        },
+      });
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
     if (snap.perms.create_channel)
       items.push({ label: "Kanal erstellen …", action: () => setDialog({ kind: "channel", parent: null }) });
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste", action: openBanList });
+    if (!snap.instance_admin)
+      items.push({
+        label: "Instanz-Schlüssel einlösen …",
+        action: () =>
+          setDialog({
+            kind: "prompt",
+            title: "Instanz-Schlüssel einlösen",
+            label: "Schlüssel",
+            onOk: (key) => run(api.send({ UseInstanceKey: { key } })),
+          }),
+      });
     if (items.length) setMenu({ x, y, items });
   };
 
@@ -649,6 +682,16 @@ export default function App() {
           onOk={dialog.onOk}
         />
       )}
+      {dialog?.kind === "instance" && (
+        <InstanceDialog
+          vservers={vservers}
+          settings={instanceSettings}
+          createdKey={vserverKey}
+          host={snap.address.split("/")[0]}
+          onSend={(msg) => run(api.send(msg))}
+          onClose={() => setDialog(null)}
+        />
+      )}
       {dialog?.kind === "favorites" && settings && (
         <FavoritesDialog
           settings={settings}
@@ -660,6 +703,7 @@ export default function App() {
       {dialog?.kind === "server" && (
         <ServerSettingsDialog
           channels={snap.channels}
+          instanceAdmin={snap.instance_admin}
           current={serverSettings}
           onSubmit={(msg) => run(api.send(msg))}
           onClose={() => setDialog(null)}

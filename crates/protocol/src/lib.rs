@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -28,6 +28,8 @@ pub const MAX_GROUPS: usize = 32;
 pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
 pub const MAX_PRIVILEGE_KEYS: usize = 100;
 pub const MAX_AWAY_MESSAGE_LEN: usize = 80;
+pub const MAX_VSERVER_SLUG_LEN: usize = 32;
+pub const MAX_VSERVERS: usize = 100;
 pub const MAX_POKE_LEN: usize = 100;
 pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 1024;
@@ -261,6 +263,8 @@ pub enum ClientMsg {
         /// Proof of work for `public_key`, see [`security_level`].
         pow_counter: u64,
         server_password: Option<String>,
+        /// Which virtual server to join ("" for the instance's default one).
+        vserver: String,
     },
     Auth {
         signature: Vec<u8>,
@@ -376,6 +380,84 @@ pub enum ClientMsg {
         client: ClientId,
         message: String,
     },
+    /// Claims instance admin rights with the instance key.
+    UseInstanceKey {
+        key: String,
+    },
+    /// Everything below requires instance admin rights.
+    ListVServers,
+    CreateVServer {
+        slug: String,
+        name: String,
+        quota: VServerQuota,
+    },
+    UpdateVServer {
+        id: u32,
+        name: Option<String>,
+        enabled: Option<bool>,
+        quota: Option<VServerQuota>,
+    },
+    DeleteVServer {
+        id: u32,
+    },
+    /// A one-time key that makes its user Admin of that virtual server.
+    CreateVServerAdminKey {
+        id: u32,
+    },
+    SetInstanceSettings(InstanceSettings),
+}
+
+/// What the instance admin allows a virtual server and its admins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VServerQuota {
+    pub max_clients: usize,
+    pub max_channels: usize,
+    pub max_codec_quality: u8,
+    /// VServer admins may upload their own icons.
+    pub custom_icons: bool,
+    /// VServer admins may set or remove the server password.
+    pub server_password: bool,
+    /// VServer admins may rename their server.
+    pub rename: bool,
+}
+
+impl Default for VServerQuota {
+    fn default() -> Self {
+        Self {
+            max_clients: 64,
+            max_channels: 200,
+            max_codec_quality: MAX_CODEC_QUALITY,
+            custom_icons: true,
+            server_password: true,
+            rename: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VServerInfo {
+    pub id: u32,
+    /// Name in addresses: "host/<slug>"; empty for the default server.
+    pub slug: String,
+    pub name: String,
+    pub enabled: bool,
+    pub online: usize,
+    pub quota: VServerQuota,
+}
+
+/// Settings for the whole instance (all virtual servers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceSettings {
+    /// Open connections per IPv4 address / IPv6 /64, across all virtual servers.
+    pub max_connections_per_ip: usize,
+}
+
+/// Valid address names: lowercase letters, digits and dashes.
+pub fn is_valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= MAX_VSERVER_SLUG_LEN
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-')
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,13 +486,14 @@ pub struct ServerSettings {
     pub name: String,
     pub description: String,
     pub max_clients: usize,
-    pub max_connections_per_ip: usize,
     pub max_channels: usize,
     pub min_security_level: u8,
     pub has_password: bool,
     pub icon: Icon,
     /// Where new clients start.
     pub default_channel: ChannelId,
+    /// Limits set by the instance admin; the values above can't exceed them.
+    pub quota: VServerQuota,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,7 +508,6 @@ pub struct ServerSettingsUpdate {
     pub name: String,
     pub description: String,
     pub max_clients: usize,
-    pub max_connections_per_ip: usize,
     pub max_channels: usize,
     pub min_security_level: u8,
     pub password: PasswordChange,
@@ -452,6 +534,8 @@ pub struct BanInfo {
 pub struct Welcome {
     pub your_id: ClientId,
     pub server: ServerInfo,
+    /// The client has instance admin rights (full rights on every virtual server).
+    pub instance_admin: bool,
     pub default_channel: ChannelId,
     pub channels: Vec<ChannelInfo>,
     pub clients: Vec<ClientInfo>,
@@ -550,6 +634,17 @@ pub enum ServerMsg {
     /// The default channel changed (new clients start there).
     DefaultChannelChanged {
         channel: ChannelId,
+    },
+    /// Sent after redeeming the instance key.
+    InstanceAdmin(bool),
+    /// Reply to instance requests: all virtual servers and instance settings.
+    VServerList {
+        vservers: Vec<VServerInfo>,
+        settings: InstanceSettings,
+    },
+    VServerAdminKey {
+        id: u32,
+        key: String,
     },
 }
 
@@ -751,6 +846,7 @@ mod tests {
             public_key: [7; 32],
             pow_counter: 3,
             server_password: None,
+            vserver: String::new(),
         };
         assert_eq!(hello_version(&postcard::to_stdvec(&hello).unwrap()), Some(PROTOCOL_VERSION));
         // A version-1 Hello had only (version, nickname, public_key).
@@ -834,6 +930,7 @@ mod tests {
         };
         let welcome = ServerMsg::Welcome(Welcome {
             your_id: 1,
+            instance_admin: true,
             server: ServerInfo {
                 name: wide(MAX_SERVER_NAME_LEN),
                 description: wide(MAX_DESCRIPTION_LEN),
@@ -876,6 +973,16 @@ mod tests {
         assert_eq!(parse_spacer("[cspacerX]x"), None, "only digits may follow the tag");
         assert_eq!(parse_spacer("Lobby"), None);
         assert_eq!(parse_spacer("[AFK] Lounge"), None);
+    }
+
+    #[test]
+    fn slugs_are_strict() {
+        for ok in ["gaming", "clan-42", "a"] {
+            assert!(is_valid_slug(ok), "{ok}");
+        }
+        for bad in ["", "Gaming", "a/b", "-x", "ü", &"a".repeat(33), "a b"] {
+            assert!(!is_valid_slug(bad), "{bad}");
+        }
     }
 
     #[test]

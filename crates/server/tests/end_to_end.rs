@@ -16,6 +16,7 @@ struct TestServer {
     addr: String,
     fingerprint: String,
     admin_key: String,
+    instance_key: String,
     dir: TempDir,
 }
 
@@ -55,11 +56,13 @@ async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer
     let addr = server.local_addr().unwrap().to_string();
     let fingerprint = server.fingerprint.clone();
     let admin_key = server.admin_key.clone().expect("fresh server has admin key");
+    let instance_key = server.instance_key.clone().expect("fresh instance has an instance key");
     tokio::spawn(server.run());
     TestServer {
         addr,
         fingerprint,
         admin_key,
+        instance_key,
         dir: TempDir(dir),
     }
 }
@@ -556,7 +559,7 @@ async fn throwaway_identities_are_not_persisted() {
         let c = join(&server, &format!("gast{i}")).await;
         c.session.close();
     }
-    let data = std::fs::read_to_string(server.dir.0.join("server.json")).unwrap();
+    let data = std::fs::read_to_string(server.dir.0.join("vservers/1/server.json")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&data).unwrap();
     assert_eq!(json["users"].as_object().unwrap().len(), 0);
 }
@@ -566,7 +569,7 @@ async fn throwaway_identities_are_not_persisted() {
 async fn data_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let server = start_server().await;
-    for f in ["server.json", "key.der"] {
+    for f in ["vservers/1/server.json", "instance.json", "key.der"] {
         let mode = std::fs::metadata(server.dir.0.join(f)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{f}");
     }
@@ -881,7 +884,6 @@ fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
         name: name.into(),
         description: "Neue Beschreibung\nZeile 2".into(),
         max_clients: 10,
-        max_connections_per_ip: 8,
         max_channels: 50,
         min_security_level: TEST_LEVEL,
         password,
@@ -990,7 +992,6 @@ fn base_update() -> ServerSettingsUpdate {
         name: "Name".into(),
         description: String::new(),
         max_clients: 10,
-        max_connections_per_ip: 4,
         max_channels: 10,
         min_security_level: TEST_LEVEL,
         password: PasswordChange::Keep,
@@ -1036,7 +1037,13 @@ async fn server_settings_survive_restart() {
     );
     let persister = server.persister();
     let task = tokio::spawn(server.run());
-    let ts = TestServer { addr, fingerprint: fp, admin_key: key, dir: TempDir(std::path::PathBuf::from("/nonexistent")) };
+    let ts = TestServer {
+        addr,
+        fingerprint: fp,
+        admin_key: key,
+        instance_key: String::new(),
+        dir: TempDir(std::path::PathBuf::from("/nonexistent")),
+    };
     let mut admin = join_admin(&ts, "admin", &test_identity()).await;
     admin.session.send(settings_update("Gespeichert", PasswordChange::Keep)).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
@@ -1202,6 +1209,7 @@ async fn uploaded_icons_survive_restart() {
         addr: server.local_addr().unwrap().to_string(),
         fingerprint: server.fingerprint.clone(),
         admin_key: server.admin_key.clone().unwrap(),
+        instance_key: String::new(),
         dir: TempDir(std::path::PathBuf::from("/nonexistent")),
     };
     let persister = server.persister();
@@ -1451,7 +1459,7 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
     };
     drop(Server::bind(config()).unwrap());
     // Simulate a ban written by an older version: exact IPv6 address.
-    let path = dir.join("server.json");
+    let path = dir.join("vservers/1/server.json");
     let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     json["bans"] = serde_json::json!([{
         "id": 1, "uid": null, "ip": "2001:db8:1:2::5", "nickname": "alt", "reason": "",
@@ -1586,4 +1594,257 @@ async fn spacers_cannot_be_joined_or_made_default() {
         })
         .unwrap();
     expect_msg(&mut admin.events, invalid).await;
+}
+
+// ---- virtual servers ----
+
+async fn join_instance_admin(server: &TestServer) -> (Connected, Identity) {
+    let id = test_identity();
+    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
+    c.session.send(ClientMsg::UseInstanceKey { key: server.instance_key.clone() }).unwrap();
+    expect_msg(&mut c.events, |m| matches!(m, ServerMsg::InstanceAdmin(true))).await;
+    (c, id)
+}
+
+async fn create_vserver(admin: &mut Connected, slug: &str, quota: VServerQuota) -> (u32, String) {
+    admin
+        .session
+        .send(ClientMsg::CreateVServer { slug: slug.into(), name: format!("Server {slug}"), quota })
+        .unwrap();
+    let ServerMsg::VServerAdminKey { id, key } =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::VServerAdminKey { .. })).await
+    else {
+        unreachable!()
+    };
+    (id, key)
+}
+
+fn at(server: &TestServer, slug: &str) -> String {
+    format!("{}/{slug}", server.addr)
+}
+
+#[tokio::test]
+async fn instance_key_grants_instance_admin_once() {
+    let server = start_server().await;
+    let (_boss, _) = join_instance_admin(&server).await;
+    let mut other = join(&server, "other").await;
+    other.session.send(ClientMsg::UseInstanceKey { key: server.instance_key.clone() }).unwrap();
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
+    other.session.send(ClientMsg::ListVServers).unwrap();
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn virtual_servers_are_isolated() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let (_, key) = create_vserver(&mut boss, "gaming", VServerQuota::default()).await;
+
+    // Unknown names are refused cleanly.
+    let err = connect(&at(&server, "gibtsnicht"), "x", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .err()
+        .expect("unknown vserver");
+    assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::NotFound, .. }), "{err}");
+
+    let mut g_admin = connect(&at(&server, "gaming"), "gadmin", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    assert_eq!(g_admin.welcome.server.name, "Server gaming");
+    assert_eq!(g_admin.welcome.clients.len(), 1, "default server's users are not visible here");
+    g_admin.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
+    let me = g_admin.welcome.your_id;
+    expect_msg(&mut g_admin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == me && c.group == 1)).await;
+
+    // A text on the default server doesn't reach the gaming server.
+    let mut d_user = join(&server, "default-user").await;
+    d_user.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "nur hier".into() }).unwrap();
+    expect_msg(&mut d_user.events, |m| matches!(m, ServerMsg::Text { .. })).await;
+    let leaked = timeout(Duration::from_millis(300), async {
+        loop {
+            if let Event::Message(ServerMsg::Text { .. }) = g_admin.events.recv().await.unwrap() {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(leaked.is_err(), "text crossed virtual servers");
+    // The gaming admin has no rights on the default server.
+    let mut on_default = join(&server, "gadmin-elsewhere").await;
+    on_default.session.send(ClientMsg::GetServerSettings).unwrap();
+    expect_msg(&mut on_default.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn quotas_limit_virtual_server_admins() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let quota = VServerQuota {
+        max_clients: 5,
+        max_channels: 3,
+        max_codec_quality: 4,
+        custom_icons: false,
+        server_password: false,
+        rename: false,
+    };
+    let (_, key) = create_vserver(&mut boss, "klein", quota).await;
+    let mut a = connect(&at(&server, "klein"), "a", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    a.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.group == 1)).await;
+
+    let denied = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
+    let update = |f: &dyn Fn(&mut ServerSettingsUpdate)| {
+        let mut u = ServerSettingsUpdate { name: "Server klein".into(), max_clients: 5, max_channels: 3, ..base_update() };
+        f(&mut u);
+        ClientMsg::SetServerSettings(u)
+    };
+    a.session.send(update(&|u| u.max_clients = 6)).unwrap();
+    expect_msg(&mut a.events, denied).await;
+    a.session.send(update(&|u| u.name = "Umbenannt".into())).unwrap();
+    expect_msg(&mut a.events, denied).await;
+    a.session.send(update(&|u| u.password = PasswordChange::Set("x".into()))).unwrap();
+    expect_msg(&mut a.events, denied).await;
+    a.session.send(ClientMsg::UploadIcon { data: test_png(3) }).unwrap();
+    expect_msg(&mut a.events, denied).await;
+
+    // Rate limit for settings is 5 per burst; continue on a new connection.
+    a.session.close();
+}
+
+#[tokio::test]
+async fn codec_quality_is_capped_by_quota() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let quota = VServerQuota { max_codec_quality: 4, ..VServerQuota::default() };
+    let (_, key) = create_vserver(&mut boss, "leise", quota).await;
+    let mut a = connect(&at(&server, "leise"), "a", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    a.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.group == 1)).await;
+    let create = |q| ClientMsg::CreateChannel {
+        parent: None,
+        name: format!("q{q}"),
+        topic: String::new(),
+        password: None,
+        codec: Codec { kind: CodecKind::Voice, quality: q },
+        icon: Icon::Default,
+    };
+    a.session.send(create(5)).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    a.session.send(create(4)).unwrap();
+    expect_msg(&mut a.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
+}
+
+#[tokio::test]
+async fn instance_admin_outranks_vserver_admins_and_can_disable_and_delete() {
+    let server = start_server().await;
+    let (mut boss, boss_id) = join_instance_admin(&server).await;
+    let (vid, key) = create_vserver(&mut boss, "clan", VServerQuota::default()).await;
+    let mut vadmin = connect(&at(&server, "clan"), "vadmin", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    vadmin.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
+    expect_msg(&mut vadmin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.group == 1)).await;
+
+    // The instance admin joins the clan server with full rights...
+    let boss_there = connect(&at(&server, "clan"), "boss", &boss_id, Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    assert!(boss_there.welcome.instance_admin);
+    // ...the vserver admin can't kick them...
+    vadmin
+        .session
+        .send(ClientMsg::KickClient { client: boss_there.welcome.your_id, reason: String::new() })
+        .unwrap();
+    expect_msg(&mut vadmin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    // ...but they can kick the vserver admin.
+    boss_there
+        .session
+        .send(ClientMsg::KickClient { client: vadmin.welcome.your_id, reason: "Test".into() })
+        .unwrap();
+    expect_msg(&mut vadmin.events, |m| matches!(m, ServerMsg::Kicked { .. })).await;
+    boss_there.session.close();
+
+    // Disabling disconnects users and refuses new ones; the default can't be disabled.
+    let mut user = connect(&at(&server, "clan"), "u", &test_identity(), Some(&server.fingerprint), None)
+        .await
+        .unwrap();
+    boss.session.send(ClientMsg::UpdateVServer { id: vid, name: None, enabled: Some(false), quota: None }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Kicked { .. })).await;
+    assert!(connect(&at(&server, "clan"), "u2", &test_identity(), Some(&server.fingerprint), None).await.is_err());
+    boss.session.send(ClientMsg::UpdateVServer { id: 1, name: None, enabled: Some(false), quota: None }).unwrap();
+    expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    boss.session.send(ClientMsg::DeleteVServer { id: vid }).unwrap();
+    let ServerMsg::VServerList { vservers, .. } =
+        expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::VServerList { vservers, .. } if vservers.len() == 1)).await
+    else {
+        unreachable!()
+    };
+    assert!(vservers[0].slug.is_empty());
+    let parked = std::fs::read_dir(server.dir.0.join("vservers"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with(&format!("deleted-{vid}-")));
+    assert!(parked, "deleted server data is kept aside");
+}
+
+#[tokio::test]
+async fn slugs_must_be_valid_and_unique() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    create_vserver(&mut boss, "eins", VServerQuota::default()).await;
+    for (slug, code) in [("eins", ErrorCode::NameInUse), ("EINS", ErrorCode::NameInUse), ("grüße", ErrorCode::InvalidRequest), ("a/b", ErrorCode::InvalidRequest)] {
+        boss.session
+            .send(ClientMsg::CreateVServer { slug: slug.into(), name: "x".into(), quota: VServerQuota::default() })
+            .unwrap();
+        expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::Error { code: c, .. } if *c == code)).await;
+    }
+}
+
+#[tokio::test]
+async fn existing_single_server_data_is_migrated() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    // Layout of versions before virtual servers: server.json at the top.
+    let mut old: serde_json::Value;
+    {
+        let s = Server::bind(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.join("tmp-fresh"),
+            server_name: "Alt".into(),
+            description: String::new(),
+            server_password: None,
+            limits: test_limits(),
+            reset_settings: false,
+        })
+        .unwrap();
+        s.persister().flush();
+        drop(s);
+        old = serde_json::from_str(&std::fs::read_to_string(dir.join("tmp-fresh/vservers/1/server.json")).unwrap()).unwrap();
+    }
+    old["settings"]["name"] = "Mein alter Server".into();
+    std::fs::write(dir.join("server.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+
+    let server = Server::bind(Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "Ignoriert".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+        reset_settings: false,
+    })
+    .unwrap();
+    assert!(!dir.join("server.json").exists());
+    assert!(dir.join("vservers/1/server.json").exists());
+    let addr = server.local_addr().unwrap().to_string();
+    let fp = server.fingerprint.clone();
+    tokio::spawn(server.run());
+    let c = connect(&addr, "x", &test_identity(), Some(&fp), None).await.unwrap();
+    assert_eq!(c.welcome.server.name, "Mein alter Server");
 }

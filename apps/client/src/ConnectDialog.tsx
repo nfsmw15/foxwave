@@ -80,7 +80,7 @@ export function ConnectDialog(p: {
         <input
           autoFocus
           value={address}
-          placeholder="host oder host:7744"
+          placeholder="host, host:7744 oder host/vserver"
           onChange={(e) => setAddress(e.target.value)}
         />
       </label>

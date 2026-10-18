@@ -123,24 +123,47 @@ export interface PrivilegeKeyInfo {
 }
 
 /** Everything an admin can configure; the password itself is never sent back. */
+export interface VServerQuota {
+  max_clients: number;
+  max_channels: number;
+  max_codec_quality: number;
+  custom_icons: boolean;
+  server_password: boolean;
+  rename: boolean;
+}
+
+export interface VServerInfo {
+  id: number;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  online: number;
+  quota: VServerQuota;
+}
+
+export interface InstanceSettings {
+  max_connections_per_ip: number;
+}
+
 export interface ServerSettings {
   name: string;
   description: string;
   max_clients: number;
-  max_connections_per_ip: number;
   max_channels: number;
   min_security_level: number;
   has_password: boolean;
   icon: Icon;
   default_channel: number;
+  quota: VServerQuota;
 }
 
 export type PasswordChange = "Keep" | "Remove" | { Set: string };
 
-export type ServerSettingsUpdate = Omit<ServerSettings, "has_password"> & { password: PasswordChange };
+export type ServerSettingsUpdate = Omit<ServerSettings, "has_password" | "quota"> & { password: PasswordChange };
 
 export interface Snapshot {
   connected: boolean;
+  instance_admin: boolean;
   address: string;
   fingerprint: string;
   server_name: string;
@@ -255,7 +278,14 @@ export type ClientMsg =
   | "ListPrivilegeKeys"
   | { DeletePrivilegeKey: { key: string } }
   | { SetAway: { message: string | null } }
-  | { Poke: { client: number; message: string } };
+  | { Poke: { client: number; message: string } }
+  | { UseInstanceKey: { key: string } }
+  | "ListVServers"
+  | { CreateVServer: { slug: string; name: string; quota: VServerQuota } }
+  | { UpdateVServer: { id: number; name: string | null; enabled: boolean | null; quota: VServerQuota | null } }
+  | { DeleteVServer: { id: number } }
+  | { CreateVServerAdminKey: { id: number } }
+  | { SetInstanceSettings: InstanceSettings };
 
 export interface BanInfo {
   id: number;
@@ -309,6 +339,8 @@ export interface Handlers {
   connection: (state: ConnectionState) => void;
   ping: (ms: number) => void;
   poke: (p: { from: number; from_name: string; message: string }) => void;
+  vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings }) => void;
+  vserverKey: (k: { id: number; key: string }) => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -328,6 +360,8 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<ConnectionState>("connection", (e) => h.connection(e.payload)),
     listen<number>("ping", (e) => h.ping(e.payload)),
     listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke(e.payload)),
+    listen<{ vservers: VServerInfo[]; settings: InstanceSettings }>("vservers", (e) => h.vservers(e.payload)),
+    listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

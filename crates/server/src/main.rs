@@ -70,10 +70,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("no server password: public server, anyone who knows the address can join");
     }
-    if let Some(key) = &server.admin_key {
-        tracing::warn!("no admin yet, claim admin rights with privilege key: {key}");
+    if let Some(key) = &server.instance_key {
+        tracing::warn!("no instance admin yet, claim instance admin rights with instance key: {key}");
     }
-    let persister = server.persister();
+    if let Some(key) = &server.admin_key {
+        tracing::warn!("no admin on the default server yet, privilege key: {key}");
+    }
+    let flush = server.flush_all();
     let result = tokio::select! {
         r = server.run() => r,
         _ = shutdown_signal() => {
@@ -81,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     };
-    persister.flush();
+    flush();
     result
 }
 

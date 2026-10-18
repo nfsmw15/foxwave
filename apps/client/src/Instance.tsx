@@ -1,0 +1,244 @@
+// Instance administration: virtual servers, their quotas and instance settings.
+import { useEffect, useState } from "react";
+import type { ClientMsg, InstanceSettings, VServerInfo, VServerQuota } from "./api";
+import { Modal } from "./Dialogs";
+
+const DEFAULT_QUOTA: VServerQuota = {
+  max_clients: 32,
+  max_channels: 100,
+  max_codec_quality: 10,
+  custom_icons: true,
+  server_password: true,
+  rename: true,
+};
+
+export function InstanceDialog(p: {
+  vservers: VServerInfo[] | null;
+  settings: InstanceSettings | null;
+  createdKey: { id: number; key: string } | null;
+  /** Host part of the current address, to show full addresses. */
+  host: string;
+  onSend: (msg: ClientMsg) => void;
+  onClose: () => void;
+}) {
+  const [selected, setSelected] = useState<number | "new">("new");
+  const list = p.vservers ?? [];
+  const current = selected === "new" ? null : list.find((v) => v.id === selected) ?? null;
+
+  // Select a newly created server once the list contains it.
+  useEffect(() => {
+    if (p.createdKey && list.some((v) => v.id === p.createdKey!.id)) setSelected(p.createdKey.id);
+  }, [p.createdKey, p.vservers]);
+
+  return (
+    <Modal title="Instanz verwalten" onClose={p.onClose} wide>
+      {p.vservers === null ? (
+        <p className="hint">Lade …</p>
+      ) : (
+        <div className="groups">
+          <ul className="group-list">
+            {list.map((v) => (
+              <li key={v.id}>
+                <button className={selected === v.id ? "selected" : undefined} onClick={() => setSelected(v.id)}>
+                  {v.name}
+                  <span className="hint">
+                    {" "}
+                    {v.online}/{v.quota.max_clients}
+                    {!v.enabled && " · aus"}
+                  </span>
+                </button>
+              </li>
+            ))}
+            <li>
+              <button className={selected === "new" ? "selected" : undefined} onClick={() => setSelected("new")}>
+                + Neuer VServer
+              </button>
+            </li>
+          </ul>
+          <VServerEditor
+            key={selected}
+            vserver={current}
+            host={p.host}
+            createdKey={p.createdKey && current && p.createdKey.id === current.id ? p.createdKey.key : null}
+            onSend={p.onSend}
+          />
+        </div>
+      )}
+      {p.settings && <InstanceSettingsForm settings={p.settings} onSend={p.onSend} />}
+      <div className="actions">
+        <button className="primary" onClick={p.onClose}>
+          Schließen
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function VServerEditor(p: {
+  vserver: VServerInfo | null;
+  host: string;
+  createdKey: string | null;
+  onSend: (msg: ClientMsg) => void;
+}) {
+  const v = p.vserver;
+  const [slug, setSlug] = useState("");
+  const [name, setName] = useState(v?.name ?? "");
+  const [enabled, setEnabled] = useState(v?.enabled ?? true);
+  const [quota, setQuota] = useState<VServerQuota>(v?.quota ?? DEFAULT_QUOTA);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const isDefault = v?.slug === "";
+  const q = <K extends keyof VServerQuota>(k: K, value: VServerQuota[K]) => setQuota({ ...quota, [k]: value });
+  const num = (k: "max_clients" | "max_channels" | "max_codec_quality", min: number, max: number) => (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={quota[k]}
+      onChange={(e) => q(k, Math.max(min, Math.min(max, Number(e.target.value) || min)))}
+    />
+  );
+  const address = v ? (v.slug ? `${p.host}/${v.slug}` : p.host) : slug ? `${p.host}/${slug}` : p.host + "/…";
+
+  const save = () => {
+    if (v) {
+      p.onSend({
+        UpdateVServer: {
+          id: v.id,
+          name: name !== v.name ? name : null,
+          enabled: enabled !== v.enabled ? enabled : null,
+          quota: JSON.stringify(quota) !== JSON.stringify(v.quota) ? quota : null,
+        },
+      });
+    } else {
+      p.onSend({ CreateVServer: { slug, name, quota } });
+    }
+  };
+
+  return (
+    <div className="group-editor">
+      {v ? (
+        <p className="hint">
+          Adresse: <span className="mono">{address}</span>
+          {isDefault && " (Standard-VServer)"}
+        </p>
+      ) : (
+        <label>
+          Adressname (a–z, 0–9, -)
+          <input
+            value={slug}
+            maxLength={32}
+            placeholder="z. B. gaming"
+            onChange={(e) => setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ""))}
+          />
+        </label>
+      )}
+      {!v && slug && (
+        <p className="hint">
+          Erreichbar unter <span className="mono">{address}</span>
+        </p>
+      )}
+      <label>
+        Name
+        <input value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+      </label>
+      {v && !isDefault && (
+        <label className="check">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          Aktiv (deaktivieren trennt alle Nutzer)
+        </label>
+      )}
+      <fieldset>
+        <legend>Kontingent und Rechte der VServer-Admins</legend>
+        <div className="grid">
+          <label>
+            Maximale Nutzer
+            {num("max_clients", 1, 512)}
+          </label>
+          <label>
+            Maximale Kanäle
+            {num("max_channels", 1, 300)}
+          </label>
+          <label>
+            Höchste Audioqualität (0–10)
+            {num("max_codec_quality", 0, 10)}
+          </label>
+        </div>
+        <label className="check">
+          <input type="checkbox" checked={quota.rename} onChange={(e) => q("rename", e.target.checked)} />
+          Admins dürfen den Server umbenennen
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={quota.server_password}
+            onChange={(e) => q("server_password", e.target.checked)}
+          />
+          Admins dürfen ein Server-Passwort setzen
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={quota.custom_icons} onChange={(e) => q("custom_icons", e.target.checked)} />
+          Admins dürfen eigene Icons hochladen
+        </label>
+      </fieldset>
+      {p.createdKey && (
+        <div className="created-key">
+          <span>Admin-Schlüssel:</span>
+          <span className="mono">{p.createdKey}</span>
+          <button className="small" onClick={() => navigator.clipboard.writeText(p.createdKey!)}>
+            Kopieren
+          </button>
+        </div>
+      )}
+      <div className="actions">
+        {v && !isDefault && !confirmDelete && (
+          <button className="danger" onClick={() => setConfirmDelete(true)}>
+            Löschen …
+          </button>
+        )}
+        {confirmDelete && v && (
+          <>
+            <span className="hint">Wirklich löschen? Alle Nutzer werden getrennt.</span>
+            <button className="danger" onClick={() => p.onSend({ DeleteVServer: { id: v.id } })}>
+              Endgültig löschen
+            </button>
+          </>
+        )}
+        {v && (
+          <button onClick={() => p.onSend({ CreateVServerAdminKey: { id: v.id } })}>Admin-Schlüssel erzeugen</button>
+        )}
+        <span className="grow" />
+        <button className="primary" disabled={!name.trim() || (!v && !slug)} onClick={save}>
+          {v ? "Speichern" : "VServer anlegen"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InstanceSettingsForm(p: { settings: InstanceSettings; onSend: (msg: ClientMsg) => void }) {
+  const [perIp, setPerIp] = useState(p.settings.max_connections_per_ip);
+  return (
+    <fieldset>
+      <legend>Instanz</legend>
+      <div className="key-create">
+        <label className="check">
+          Verbindungen pro IP-Adresse (alle VServer zusammen)
+          <input
+            type="number"
+            min={1}
+            max={64}
+            value={perIp}
+            style={{ width: 80 }}
+            onChange={(e) => setPerIp(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
+          />
+        </label>
+        <button
+          disabled={perIp === p.settings.max_connections_per_ip}
+          onClick={() => p.onSend({ SetInstanceSettings: { max_connections_per_ip: perIp } })}
+        >
+          Übernehmen
+        </button>
+      </div>
+    </fieldset>
+  );
+}
