@@ -643,6 +643,8 @@ impl App {
     }
 
     fn drop_connection(&self) {
+        // Nothing announced to one server may go to another.
+        self.transfers.reset();
         let old = self.conn.lock().unwrap().take();
         if let Some(a) = old {
             a.session.close();
@@ -852,6 +854,8 @@ impl App {
             }
             ServerMsg::Error { message, .. } => {
                 changed = false;
+                // If it was the answer to an announced upload, that upload is off.
+                self.transfers.cancel_upload();
                 self.notice("error", message);
             }
             ServerMsg::ServerUpdated(info) => {
@@ -1042,7 +1046,18 @@ impl App {
 
     fn desktop_notification(&self, title: &str, body: &str) {
         use tauri_plugin_notification::NotificationExt;
-        let body: String = body.chars().take(200).collect();
+        // Text from the server: some Linux notification daemons interpret
+        // markup (links, images), so it is shown as plain text only.
+        let plain = |text: &str, max: usize| -> String {
+            text.chars()
+                .take(max)
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let (title, body) = (plain(title, 100), plain(body, 200));
         if let Err(e) = self.handle.notification().builder().title(title).body(body).show() {
             tracing::debug!("desktop notification failed: {e}");
         }

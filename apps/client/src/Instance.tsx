@@ -320,7 +320,7 @@ function InstanceAdmins(p: {
       </ul>
       <div className="actions" style={{ justifyContent: "flex-start" }}>
         <button onClick={() => p.onSend("CreateInstanceKey")}>Instanz-Schlüssel erzeugen</button>
-        <span className="hint">für einen weiteren Hauptadmin, gilt einmal</span>
+        <span className="hint">für einen weiteren Hauptadmin, gilt einmal und eine Stunde lang</span>
       </div>
       {p.instanceKey && (
         <div className="created-key">

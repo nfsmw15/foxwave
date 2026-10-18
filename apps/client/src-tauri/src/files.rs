@@ -16,7 +16,7 @@ use voicechat_client_core::{RecvStream, Session};
 use crate::{App, AppState};
 
 /// Larger images are offered for saving instead of being shown.
-pub const MAX_INLINE_IMAGE: u64 = 16 * 1024 * 1024;
+pub const MAX_INLINE_IMAGE: u64 = 8 * 1024 * 1024;
 /// Decoded images kept as data URLs.
 const IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// A download that hasn't arrived by then may be requested again.
@@ -61,6 +61,34 @@ pub struct Transfers {
     upload: Mutex<Option<PendingUpload>>,
     downloads: Mutex<HashMap<String, (Destination, Instant)>>,
     images: Mutex<ImageCache>,
+}
+
+impl Transfers {
+    /// Forgets everything tied to the current connection.
+    pub fn reset(&self) {
+        self.upload.lock().unwrap().take();
+        self.downloads.lock().unwrap().clear();
+    }
+
+    pub fn cancel_upload(&self) {
+        self.upload.lock().unwrap().take();
+    }
+}
+
+/// A file name from the server, made safe to suggest when saving.
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(MAX_FILE_NAME_LEN)
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    if cleaned.is_empty() {
+        "Datei".into()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -185,7 +213,7 @@ pub async fn save_attachment(app: AppState<'_>, id: String, name: String) -> Res
         .dialog()
         .file()
         .set_title("Datei speichern")
-        .set_file_name(&name)
+        .set_file_name(safe_name(&name))
         .save_file(move |p| {
             let _ = tx.send(p);
         });
@@ -219,8 +247,9 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
             tauri::async_runtime::spawn(async move {
                 let mut data = Vec::with_capacity(size as usize);
                 let read = tokio::time::timeout(limit, (&mut stream).take(size).read_to_end(&mut data)).await;
+                // Checked again here: a malicious server could mark anything as image.
                 let url = match (read, image_mime(&data)) {
-                    (Ok(Ok(n)), Some(mime)) if n as u64 == size => {
+                    (Ok(Ok(n)), Some(mime)) if n as u64 == size && is_safe_image(&data) => {
                         use base64::Engine;
                         let url = format!(
                             "data:{mime};base64,{}",
@@ -236,17 +265,24 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
         }
         Some(Destination::Save { path, name }) => {
             tauri::async_runtime::spawn(async move {
+                // Written next to the target and renamed when complete, so a
+                // failed download never destroys a file the user replaced.
+                let mut part = path.clone().into_os_string();
+                part.push(".part");
+                let part = PathBuf::from(part);
                 let result = async {
-                    let mut file = tokio::fs::File::create(&path).await?;
+                    let mut file = tokio::fs::File::create(&part).await?;
                     let copied = tokio::io::copy(&mut (&mut stream).take(size), &mut file).await?;
                     file.flush().await?;
+                    drop(file);
                     anyhow::ensure!(copied == size, "Übertragung unvollständig");
+                    tokio::fs::rename(&part, &path).await?;
                     Ok(())
                 };
                 match tokio::time::timeout(limit, result).await {
                     Ok(Ok(())) => app.notice("info", format!("Gespeichert: {}", path.display())),
                     other => {
-                        let _ = tokio::fs::remove_file(&path).await;
+                        let _ = tokio::fs::remove_file(&part).await;
                         let reason = match other {
                             Ok(Err(e)) => e.to_string(),
                             _ => "Zeitüberschreitung".into(),

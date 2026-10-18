@@ -1959,11 +1959,21 @@ async fn instance_admins_can_be_added_and_removed() {
     second.session.send(ClientMsg::RemoveInstanceAdmin { uid: second_uid.clone() }).unwrap();
     expect_msg(&mut second.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
 
+    // A key the second admin prepares before being removed must not bring them back.
+    second.session.send(ClientMsg::CreateInstanceKey).unwrap();
+    let ServerMsg::InstanceKey { key: comeback } =
+        expect_msg(&mut second.events, |m| matches!(m, ServerMsg::InstanceKey { .. })).await
+    else {
+        unreachable!()
+    };
+
     // Removal takes effect immediately, also for the online session.
     boss.session.send(ClientMsg::RemoveInstanceAdmin { uid: second_uid }).unwrap();
     expect_msg(&mut second.events, |m| matches!(m, ServerMsg::InstanceAdmin(false))).await;
     second.session.send(ClientMsg::ListVServers).unwrap();
     expect_msg(&mut second.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    second.session.send(ClientMsg::UseInstanceKey { key: comeback }).unwrap();
+    expect_msg(&mut second.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
     // The used key is gone.
     let mut third = join(&server, "dritter").await;
     third.session.send(ClientMsg::UseInstanceKey { key }).unwrap();
@@ -2124,6 +2134,7 @@ async fn invites_admit_identities_until_the_password_changes() {
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == me && x.group == 1)).await;
 
     let token = create_invite(&mut admin, Some(3600), Some(1)).await;
+    let spare = create_invite(&mut admin, None, None).await;
     let guest = test_identity();
     let first = connect(&server.addr, "gast", &guest, fp, None, Some(&token)).await.unwrap();
     drop(first);
@@ -2147,6 +2158,8 @@ async fn invites_admit_identities_until_the_password_changes() {
         .unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerSettings(_))).await;
     rejected_with(connect(&server.addr, "gast", &guest, fp, None, None).await, ErrorCode::WrongServerPassword);
+    // ... and old invite links stop working.
+    rejected_with(connect(&server.addr, "d", &test_identity(), fp, None, Some(&spare)).await, ErrorCode::InvalidInvite);
 }
 
 #[tokio::test]

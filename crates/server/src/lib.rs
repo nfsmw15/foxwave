@@ -38,6 +38,8 @@ const MAX_HANDSHAKES: usize = 32;
 const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 /// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
 const PASSWORD_CHECKS_IN_FLIGHT: usize = 2;
+/// Keys for adding another instance admin are valid this long.
+const INSTANCE_KEY_LIFETIME_SECS: u64 = 3600;
 /// Uploads in progress server-wide; each holds a stream and a temp file.
 const UPLOADS_IN_FLIGHT: usize = 8;
 /// Downloads in progress per client.
@@ -572,10 +574,15 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             return deny(ErrorCode::RateLimited, "Zu viele Fehlversuche, bitte später erneut versuchen");
         }
         let mut data = shared.instance.lock();
-        let matches = data
-            .instance_key
-            .as_deref()
-            .is_some_and(|k| bool::from(subtle::ConstantTimeEq::ct_eq(k.as_bytes(), key.trim().as_bytes())));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let expired = data.instance_key_expires.is_some_and(|t| t <= now);
+        let matches = !expired
+            && data
+                .instance_key
+                .as_deref()
+                .is_some_and(|k| bool::from(subtle::ConstantTimeEq::ct_eq(k.as_bytes(), key.trim().as_bytes())));
         if !matches {
             return deny(ErrorCode::NotFound, "Ungültiger Instanz-Schlüssel");
         }
@@ -583,6 +590,7 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
         let name = vs.state.lock().nickname(id);
         data.admin_names.insert(uid.to_string(), name);
         data.instance_key = None;
+        data.instance_key_expires = None;
         shared.save_instance(&data);
         drop(data);
         let mut state = vs.state.lock();
@@ -733,6 +741,10 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             // Replaces an unused earlier key, so at most one is ever valid.
             let key = hex::encode(rand::random::<[u8; 20]>());
             data.instance_key = Some(key.clone());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            data.instance_key_expires = Some(now + INSTANCE_KEY_LIFETIME_SECS);
             shared.save_instance(&data);
             vs.state.lock().reply(id, ServerMsg::InstanceKey { key });
         }
@@ -744,6 +756,9 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
                 return deny(ErrorCode::NotFound, "Kein Instanz-Admin");
             }
             data.admin_names.remove(&target);
+            // A removed admin may have prepared a key to come back with.
+            data.instance_key = None;
+            data.instance_key_expires = None;
             shared.save_instance(&data);
             for v in shared.vservers.read().values() {
                 v.state.lock().revoke_instance_admin(&target);
@@ -853,11 +868,6 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     let uid = hex::encode(public_key);
     // Instance admins can't be locked out of their own instance by a ban.
     let instance_admin = shared.instance.lock().admins.contains(&uid);
-    let ban = if instance_admin { None } else { vs.state.lock().ban_check(&uid, ip) };
-    if let Some(message) = ban {
-        reject(&mut send, ErrorCode::Banned, message).await.ok();
-        return Ok(None);
-    }
     // Checked after authentication, so an invite can admit this identity.
     let admitted = vs.state.lock().is_admitted(&uid);
     if let Some(expected) = password_hash.filter(|_| !admitted) {
@@ -902,6 +912,12 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
             vs.state.lock().failures.refund(ip);
         }
     }
+    // After the password: people without it don't learn about bans.
+    let ban = if instance_admin { None } else { vs.state.lock().ban_check(&uid, ip) };
+    if let Some(message) = ban {
+        reject(&mut send, ErrorCode::Banned, message).await.ok();
+        return Ok(None);
+    }
     Ok(Some((conn, send, recv, Verified { uid, nickname }, vs)))
 }
 
@@ -923,6 +939,9 @@ async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer
     let Some((upload, temp)) = claimed else {
         bail!("unknown upload token");
     };
+    // Deleted however this ends (error, timeout, or the task aborted on
+    // disconnect), unless the upload was completed.
+    let mut guard = TempFile { path: temp.clone(), keep: false };
     let fail = |message: &str| {
         let message = message.to_string();
         vs.state.lock().reply(id, ServerMsg::Error { code: ErrorCode::InvalidRequest, message });
@@ -935,42 +954,52 @@ async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer
     let head = match timeout(limit, write_upload(recv, &temp, upload.size)).await {
         Ok(Ok(head)) => head,
         Ok(Err(e)) => {
-            let _ = tokio::fs::remove_file(&temp).await;
             fail("Hochladen fehlgeschlagen");
             return Err(e);
         }
         Err(_) => {
-            let _ = tokio::fs::remove_file(&temp).await;
             fail("Hochladen abgebrochen: Verbindung zu langsam");
             bail!("upload timed out");
         }
     };
     let file_id = hex::encode(rand::random::<[u8; 16]>());
     let path = vs.state.lock().file_path(&file_id);
-    if let Err(e) = tokio::fs::rename(&temp, &path).await {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(e.into());
-    }
-    let image = is_inline_image(&head);
+    tokio::fs::rename(&temp, &path).await?;
+    guard.keep = true;
+    let image = is_safe_image(&head);
     if !vs.state.lock().finish_upload(id, upload, file_id, image) {
         let _ = tokio::fs::remove_file(&path).await;
     }
     Ok(())
 }
 
+/// Removes an unfinished upload's temp file when dropped.
+struct TempFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Writes exactly `size` bytes from the stream to `path`; returns the first
-/// bytes, which tell whether the file is an image.
+/// bytes, which tell whether the file is an image that may be shown.
 async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size: u64) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(path).await?;
-    let mut head = Vec::with_capacity(16);
+    let mut head = Vec::new();
     let mut received = 0u64;
     while let Some(chunk) = recv.read_chunk(64 * 1024, true).await? {
         received += chunk.bytes.len() as u64;
         if received > size {
             bail!("upload larger than announced");
         }
-        let need = 16usize.saturating_sub(head.len()).min(chunk.bytes.len());
+        let need = IMAGE_HEAD_LEN.saturating_sub(head.len()).min(chunk.bytes.len());
         head.extend_from_slice(&chunk.bytes[..need]);
         file.write_all(&chunk.bytes).await?;
     }

@@ -181,7 +181,7 @@ export interface Attachment {
 }
 
 /** Same as `MAX_INLINE_IMAGE` in the Rust client. */
-export const MAX_INLINE_IMAGE = 16 * 1024 * 1024;
+export const MAX_INLINE_IMAGE = 8 * 1024 * 1024;
 
 export interface UploadProgress {
   name: string;

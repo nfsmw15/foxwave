@@ -488,7 +488,8 @@ impl State {
     /// invite is unknown, expired or used up.
     pub fn redeem_invite(&mut self, token: &str, uid: &str) -> bool {
         self.prune_invites();
-        let Some(invite) = self.db.invites.iter_mut().find(|i| i.token == token) else {
+        let matches = |i: &&mut Invite| bool::from(subtle::ConstantTimeEq::ct_eq(i.token.as_bytes(), token.as_bytes()));
+        let Some(invite) = self.db.invites.iter_mut().find(matches) else {
             return false;
         };
         invite.uses += 1;
@@ -1574,8 +1575,10 @@ impl State {
         };
         // Everything validated; only now change state.
         if password_changed {
-            // A new password locks out everyone an invite let in before.
+            // A new password locks out everyone an invite let in before,
+            // and old invite links stop working too.
             self.db.admitted.clear();
+            self.db.invites.clear();
         }
         let default_changed = u.default_channel != self.db.default_channel;
         self.db.default_channel = u.default_channel;

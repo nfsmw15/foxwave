@@ -29,6 +29,10 @@ pub struct InstanceData {
     pub admin_names: std::collections::HashMap<String, String>,
     /// One-time key to become instance admin, while nobody is.
     pub instance_key: Option<String>,
+    /// Unix seconds; keys an admin creates for a new admin expire. The key
+    /// for claiming an instance without admins doesn't.
+    #[serde(default)]
+    pub instance_key_expires: Option<u64>,
     pub settings: InstanceSettings,
 }
 
@@ -40,6 +44,7 @@ impl InstanceData {
             admins: HashSet::new(),
             admin_names: Default::default(),
             instance_key: None,
+            instance_key_expires: None,
             settings: InstanceSettings {
                 max_connections_per_ip: 4,
             },
@@ -68,6 +73,7 @@ impl InstanceData {
         if !self.admins.is_empty() {
             return None;
         }
+        self.instance_key_expires = None;
         Some(
             self.instance_key
                 .get_or_insert_with(|| hex::encode(rand::random::<[u8; 20]>()))

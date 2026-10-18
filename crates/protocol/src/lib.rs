@@ -489,6 +489,79 @@ pub fn is_inline_image(head: &[u8]) -> bool {
         || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
 }
 
+/// Largest side and pixel count of an image shown inline. Bigger ones are
+/// offered as files: a few KB can declare a picture that takes gigabytes to decode.
+pub const MAX_IMAGE_SIDE: u32 = 8192;
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+/// Bytes from the start of a file that are enough to find its dimensions
+/// (JPEG metadata can push the size information back).
+pub const IMAGE_HEAD_LEN: usize = 256 * 1024;
+
+/// Width and height from the image header, for PNG, GIF, JPEG and WebP.
+pub fn image_dimensions(head: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |i: usize| head.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32);
+    let le16 = |i: usize| head.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    let le24 = |i: usize| head.get(i..i + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
+    let be32 = |i: usize| head.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if head.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        return Some((be32(16)?, be32(20)?));
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some((le16(6)?, le16(8)?));
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return match head.get(12..16)? {
+            b"VP8 " => Some((le16(26)? & 0x3FFF, le16(28)? & 0x3FFF)),
+            b"VP8L" => {
+                let b = head.get(21..25)?;
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1)),
+            _ => None,
+        };
+    }
+    if head.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2;
+        loop {
+            // Each segment: 0xFF, marker, then (except standalone markers) a length.
+            while *head.get(i)? != 0xFF {
+                i += 1;
+            }
+            while *head.get(i)? == 0xFF {
+                i += 1;
+            }
+            let marker = *head.get(i)?;
+            i += 1;
+            if matches!(marker, 0xD0..=0xD9 | 0x01) {
+                continue;
+            }
+            let len = be16(i)? as usize;
+            let is_sof = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+            if is_sof {
+                return Some((be16(i + 5)?, be16(i + 3)?));
+            }
+            if len < 2 {
+                return None;
+            }
+            i += len;
+        }
+    }
+    None
+}
+
+/// True if the file may be shown inline: a known format whose dimensions
+/// are readable and within [`MAX_IMAGE_SIDE`] / [`MAX_IMAGE_PIXELS`].
+pub fn is_safe_image(head: &[u8]) -> bool {
+    is_inline_image(head)
+        && image_dimensions(head).is_some_and(|(w, h)| {
+            w > 0 && h > 0 && w <= MAX_IMAGE_SIDE && h <= MAX_IMAGE_SIDE && w as u64 * h as u64 <= MAX_IMAGE_PIXELS
+        })
+}
+
 /// MIME type of an inline image, by content.
 pub fn image_mime(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"\x89PNG") {
@@ -1171,6 +1244,25 @@ mod tests {
         assert!(!is_inline_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"));
         assert!(!is_inline_image(b"RIFF\0\0\0\0WAVE"));
         assert_eq!(image_mime(b"GIF87a"), Some("image/gif"));
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(image_dimensions(&png), Some((640, 480)));
+        assert!(is_safe_image(&png));
+        // A tiny file declaring a gigantic picture is not shown inline.
+        let mut bomb = png[..16].to_vec();
+        bomb.extend_from_slice(&30_000u32.to_be_bytes());
+        bomb.extend_from_slice(&30_000u32.to_be_bytes());
+        assert!(!is_safe_image(&bomb));
+        let gif = b"GIF89a\x40\x01\xf0\x00";
+        assert_eq!(image_dimensions(gif), Some((320, 240)));
+        // JPEG: APP0 segment, then SOF0 with height 100, width 200.
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, 0, 100, 0, 200, 1, 1, 0x11, 0,
+        ];
+        assert_eq!(image_dimensions(&jpeg), Some((200, 100)));
+        assert_eq!(image_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1]), None);
         assert_eq!(image_mime(b"%PDF-1.7"), None);
     }
 
