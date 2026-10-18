@@ -194,8 +194,9 @@ pub async fn connect(
     identity: &Identity,
     pinned_fingerprint: Option<&str>,
     server_password: Option<&str>,
+    invite: Option<&str>,
 ) -> Result<Connected, ConnectError> {
-    match connect_once(address, nickname, identity, pinned_fingerprint, server_password).await {
+    match connect_once(address, nickname, identity, pinned_fingerprint, server_password, invite).await {
         Err(ConnectError::Rejected {
             code: ErrorCode::SecurityLevelTooLow(level),
             ..
@@ -206,7 +207,7 @@ pub async fn connect(
                 .await
                 .map_err(|e| anyhow!(e))?;
             identity.counter.store(counter, Ordering::Relaxed);
-            connect_once(address, nickname, identity, pinned_fingerprint, server_password).await
+            connect_once(address, nickname, identity, pinned_fingerprint, server_password, invite).await
         }
         other => other,
     }
@@ -218,6 +219,7 @@ async fn connect_once(
     identity: &Identity,
     pinned_fingerprint: Option<&str>,
     server_password: Option<&str>,
+    invite: Option<&str>,
 ) -> Result<Connected, ConnectError> {
     let (host, vserver) = split_vserver(address);
     let addr = resolve(host).await?;
@@ -253,6 +255,7 @@ async fn connect_once(
             pow_counter: identity.counter(),
             server_password: server_password.filter(|p| !p.is_empty()).map(str::to_string),
             vserver: vserver.to_string(),
+            invite: invite.filter(|t| !t.is_empty()).map(str::to_string),
         },
     )
     .await
@@ -348,6 +351,75 @@ pub fn split_vserver(address: &str) -> (&str, &str) {
         Some((host, vserver)) => (host, vserver.trim_matches('/')),
         None => (address, ""),
     }
+}
+
+/// Scheme of invite links: `voicechat://host[:port][/vserver]?fp=…[&invite=…]`.
+pub const LINK_SCHEME: &str = "voicechat://";
+
+/// The parts of an invite link.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InviteLink {
+    /// As typed into the connect dialog: `host[:port][/vserver]`.
+    pub address: String,
+    /// SHA-256 of the server certificate, so the first connection is already
+    /// verified instead of trusted blindly.
+    pub fingerprint: Option<String>,
+    /// Lets the holder past the server password.
+    pub invite: Option<String>,
+}
+
+fn is_hex(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Builds an invite link for `address` as it was used to connect.
+pub fn invite_link(address: &str, fingerprint: &str, invite: Option<&str>) -> String {
+    let (host, vserver) = split_vserver(address);
+    let mut link = format!("{LINK_SCHEME}{host}");
+    if !vserver.is_empty() {
+        link.push('/');
+        link.push_str(vserver);
+    }
+    link.push_str("?fp=");
+    link.push_str(fingerprint);
+    if let Some(token) = invite {
+        link.push_str("&invite=");
+        link.push_str(token);
+    }
+    link
+}
+
+/// Parses an invite link; `None` if `text` isn't one or is malformed.
+pub fn parse_invite_link(text: &str) -> Option<InviteLink> {
+    let text = text.trim();
+    let scheme = text.get(..LINK_SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(LINK_SCHEME) {
+        return None;
+    }
+    let rest = &text[LINK_SCHEME.len()..];
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let address = path.trim_end_matches('/');
+    let address_ok = !address.is_empty()
+        && address.len() <= 300
+        && address.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '?' | '#' | '&' | '@' | '\\'));
+    if !address_ok || split_vserver(address).0.is_empty() {
+        return None;
+    }
+    let mut link = InviteLink {
+        address: address.to_string(),
+        fingerprint: None,
+        invite: None,
+    };
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "fp" if is_hex(value, 64) && value.len() == 64 => link.fingerprint = Some(value.to_ascii_lowercase()),
+            "invite" if is_hex(value, 64) => link.invite = Some(value.to_ascii_lowercase()),
+            "fp" | "invite" => return None,
+            _ => {}
+        }
+    }
+    Some(link)
 }
 
 async fn resolve(address: &str) -> anyhow::Result<SocketAddr> {
@@ -463,6 +535,37 @@ impl ServerCertVerifier for PinningVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn invite_links_round_trip() {
+        let fp = "ab".repeat(32);
+        let link = invite_link("example.org:7745/clan", &fp, Some("00ff"));
+        assert_eq!(link, format!("voicechat://example.org:7745/clan?fp={fp}&invite=00ff"));
+        let parsed = parse_invite_link(&link).unwrap();
+        assert_eq!(parsed.address, "example.org:7745/clan");
+        assert_eq!(parsed.fingerprint.as_deref(), Some(fp.as_str()));
+        assert_eq!(parsed.invite.as_deref(), Some("00ff"));
+
+        let plain = parse_invite_link(&invite_link("[::1]:7744", &fp, None)).unwrap();
+        assert_eq!((plain.address.as_str(), plain.invite), ("[::1]:7744", None));
+        assert_eq!(parse_invite_link("VOICECHAT://host/").unwrap().address, "host");
+    }
+
+    #[test]
+    fn malformed_links_are_rejected() {
+        assert_eq!(parse_invite_link("host:7744"), None);
+        assert_eq!(parse_invite_link("voicechat://"), None);
+        assert_eq!(parse_invite_link("voicechat://a b"), None);
+        assert_eq!(parse_invite_link("voicechat://user@host"), None);
+        assert_eq!(parse_invite_link("voicechat://host?fp=xyz"), None);
+        assert_eq!(parse_invite_link("voicechat://host?fp=abcd"), None);
+        assert_eq!(parse_invite_link("voicechat://host?invite=nothex"), None);
     }
 }
 

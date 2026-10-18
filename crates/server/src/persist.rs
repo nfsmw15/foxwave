@@ -1,6 +1,6 @@
 //! Server data that survives restarts, stored as JSON in the data directory.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -216,6 +216,23 @@ pub struct PrivilegeKey {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Invite {
+    pub token: String,
+    pub description: String,
+    pub created_by: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+}
+
+impl Invite {
+    pub fn expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|t| t <= now) || self.max_uses.is_some_and(|m| self.uses >= m)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Persisted {
     pub channels: BTreeMap<ChannelId, StoredChannel>,
     pub groups: BTreeMap<GroupId, GroupInfo>,
@@ -232,6 +249,12 @@ pub struct Persisted {
     /// `None` only in data files from before settings were editable.
     #[serde(default)]
     pub settings: Option<StoredSettings>,
+    #[serde(default)]
+    pub invites: Vec<Invite>,
+    /// uids that came in through an invite and skip the server password from
+    /// then on. Cleared whenever the password changes.
+    #[serde(default)]
+    pub admitted: HashSet<String>,
 }
 
 impl Persisted {
@@ -244,7 +267,8 @@ impl Persisted {
             .union(Permissions::MOVE_CLIENTS)
             .union(Permissions::KICK_CLIENTS)
             .union(Permissions::BAN_CLIENTS)
-            .union(Permissions::JOIN_WITHOUT_PASSWORD);
+            .union(Permissions::JOIN_WITHOUT_PASSWORD)
+            .union(Permissions::CREATE_INVITES);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL),
@@ -288,6 +312,8 @@ impl Persisted {
             bans: Vec::new(),
             next_ban_id: 1,
             settings: None,
+            invites: Vec::new(),
+            admitted: HashSet::new(),
         }
     }
 

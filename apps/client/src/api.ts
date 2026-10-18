@@ -82,6 +82,7 @@ export interface Perms {
   join_without_password: boolean;
   edit_server: boolean;
   manage_groups: boolean;
+  create_invites: boolean;
 }
 
 export interface GroupView {
@@ -107,6 +108,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "join_without_password", bit: 1 << 8, label: "Kanäle ohne Passwort betreten", description: "" },
   { name: "assign_groups", bit: 1 << 7, label: "Gruppen zuweisen", description: "Auch Berechtigungsschlüssel erzeugen" },
   { name: "manage_groups", bit: 1 << 11, label: "Gruppen verwalten", description: "Gruppen anlegen, ändern, löschen" },
+  { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
 ];
 
@@ -120,6 +122,23 @@ export interface PrivilegeKeyInfo {
   description: string;
   created_by: string;
   created_at: number;
+}
+
+export interface InviteInfo {
+  token: string;
+  description: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number | null;
+  max_uses: number | null;
+  uses: number;
+}
+
+/** Parts of a `voicechat://` invite link. */
+export interface InviteLink {
+  address: string;
+  fingerprint: string | null;
+  invite: string | null;
 }
 
 /** Everything an admin can configure; the password itself is never sent back. */
@@ -290,6 +309,9 @@ export type ClientMsg =
   | { CreatePrivilegeKey: { group: number; description: string } }
   | "ListPrivilegeKeys"
   | { DeletePrivilegeKey: { key: string } }
+  | { CreateInvite: { description: string; lifetime_secs: number | null; max_uses: number | null } }
+  | "ListInvites"
+  | { DeleteInvite: { token: string } }
   | { SetAway: { message: string | null } }
   | { Poke: { client: number; message: string } }
   | { UseInstanceKey: { key: string } }
@@ -319,8 +341,22 @@ export const api = {
   bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot }>("bootstrap"),
   listDevices: () => invoke<{ inputs: Device[]; outputs: Device[] }>("list_devices"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  connect: (address: string, nickname: string, password: string | null) =>
-    invoke<void>("connect_server", { address, nickname, password }),
+  connect: (
+    address: string,
+    nickname: string,
+    password: string | null,
+    link: { fingerprint: string | null; invite: string | null } | null = null,
+  ) =>
+    invoke<void>("connect_server", {
+      address,
+      nickname,
+      password,
+      fingerprint: link?.fingerprint ?? null,
+      invite: link?.invite ?? null,
+    }),
+  parseLink: (text: string) => invoke<InviteLink | null>("parse_link", { text }),
+  takeInviteLink: () => invoke<string | null>("take_invite_link"),
+  makeInviteLink: (token: string | null) => invoke<string>("make_invite_link", { token }),
   trustFingerprint: (address: string, fingerprint: string) =>
     invoke<void>("trust_fingerprint", { address, fingerprint }),
   disconnect: () => invoke<void>("disconnect"),
@@ -359,6 +395,9 @@ export interface Handlers {
   instanceKey: (key: string) => void;
   history: (h: { channel: number | null; entries: HistoryEntry[] }) => void;
   vserverKey: (k: { id: number; key: string }) => void;
+  invites: (list: InviteInfo[]) => void;
+  inviteCreated: (token: string) => void;
+  inviteLink: () => void;
 }
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
@@ -384,6 +423,9 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<string>("instance-key", (e) => h.instanceKey(e.payload)),
     listen<{ channel: number | null; entries: HistoryEntry[] }>("history", (e) => h.history(e.payload)),
     listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
+    listen<InviteInfo[]>("invites", (e) => h.invites(e.payload)),
+    listen<string>("invite-created", (e) => h.inviteCreated(e.payload)),
+    listen<null>("invite-link", () => h.inviteLink()),
   ]);
   return () => offs.forEach((off) => off());
 }

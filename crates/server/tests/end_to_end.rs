@@ -93,7 +93,7 @@ fn rand_secret() -> [u8; 32] {
 }
 
 async fn join(server: &TestServer, nick: &str) -> Connected {
-    connect(&server.addr, nick, &test_identity(), Some(&server.fingerprint), None)
+    connect(&server.addr, nick, &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap()
 }
@@ -144,7 +144,7 @@ async fn welcome_lists_lobby_and_self() {
 #[tokio::test]
 async fn wrong_fingerprint_is_rejected() {
     let server = start_server().await;
-    let err = connect(&server.addr, "eve", &test_identity(), Some(&"00".repeat(32)), None)
+    let err = connect(&server.addr, "eve", &test_identity(), Some(&"00".repeat(32)), None, None)
         .await
         .err()
         .expect("must fail");
@@ -352,7 +352,7 @@ async fn voice_is_forwarded_within_channel_and_respects_deafen() {
 async fn identity_keeps_group_across_reconnects() {
     let server = start_server().await;
     let id = test_identity();
-    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
+    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None, None).await.unwrap();
     c.session
         .send(ClientMsg::UsePrivilegeKey {
             key: server.admin_key.clone(),
@@ -361,7 +361,7 @@ async fn identity_keeps_group_across_reconnects() {
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ClientUpdated(_))).await;
     c.session.close();
 
-    let again = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
+    let again = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None, None).await.unwrap();
     let me = again.welcome.clients.iter().find(|x| x.id == again.welcome.your_id).unwrap();
     assert_eq!(me.group, 1);
 }
@@ -407,7 +407,7 @@ async fn echo_test_returns_voice_only_to_sender() {
 async fn server_password_is_required() {
     let server = start_server_with(test_limits(), Some("geheim")).await;
     for wrong in [None, Some("falsch")] {
-        let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), wrong)
+        let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), wrong, None)
             .await
             .err()
             .expect("must be rejected");
@@ -416,7 +416,7 @@ async fn server_password_is_required() {
             "{err}"
         );
     }
-    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"), None)
         .await
         .unwrap();
 }
@@ -425,10 +425,10 @@ async fn server_password_is_required() {
 async fn server_password_guessing_locks_out_ip() {
     let server = start_server_with(test_limits(), Some("geheim")).await;
     for _ in 0..5 {
-        let _ = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("rate")).await;
+        let _ = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("rate"), None).await;
     }
     // Even the right password is refused while locked out.
-    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"), None)
         .await
         .err()
         .expect("locked out");
@@ -445,7 +445,7 @@ async fn weak_identity_is_raised_to_server_level() {
     let id = Identity::from_parts(rand_secret(), 0);
     id.improve(4);
     assert!(id.security_level() < 12);
-    connect(&server.addr, "x", &id, Some(&server.fingerprint), None).await.unwrap();
+    connect(&server.addr, "x", &id, Some(&server.fingerprint), None, None).await.unwrap();
     assert!(id.security_level() >= 12);
 }
 
@@ -458,7 +458,7 @@ async fn connections_per_ip_are_limited() {
     let server = start_server_with(limits, None).await;
     let _a = join(&server, "a").await;
     let _b = join(&server, "b").await;
-    let third = connect(&server.addr, "c", &test_identity(), Some(&server.fingerprint), None).await;
+    let third = connect(&server.addr, "c", &test_identity(), Some(&server.fingerprint), None, None).await;
     assert!(third.is_err(), "third connection from the same IP must be refused");
 }
 
@@ -470,7 +470,7 @@ async fn server_full_is_reported() {
     };
     let server = start_server_with(limits, None).await;
     let _a = join(&server, "a").await;
-    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None)
+    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("full");
@@ -580,7 +580,7 @@ async fn data_files_are_private() {
 // ---- bans ----
 
 async fn join_admin(server: &TestServer, nick: &str, id: &Identity) -> Connected {
-    let mut c = connect(&server.addr, nick, id, Some(&server.fingerprint), None).await.unwrap();
+    let mut c = connect(&server.addr, nick, id, Some(&server.fingerprint), None, None).await.unwrap();
     c.session
         .send(ClientMsg::UsePrivilegeKey {
             key: server.admin_key.clone(),
@@ -615,7 +615,7 @@ async fn ban_removes_client_and_blocks_its_identity() {
     let server = start_server().await;
     let mut admin = join_admin(&server, "admin", &test_identity()).await;
     let victim_id = test_identity();
-    let mut victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+    let mut victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     let vid = victim.welcome.your_id;
@@ -632,7 +632,7 @@ async fn ban_removes_client_and_blocks_its_identity() {
         }
     );
 
-    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None).await);
+    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None).await);
     // Without an IP ban, a different identity from the same address may join.
     join(&server, "someone-else").await;
 }
@@ -647,9 +647,9 @@ async fn ip_ban_blocks_new_identities_but_not_moderators() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Everyone here shares 127.0.0.1, like a household behind one router.
-    assert_banned(connect(&server.addr, "neu", &test_identity(), Some(&server.fingerprint), None).await);
+    assert_banned(connect(&server.addr, "neu", &test_identity(), Some(&server.fingerprint), None, None).await);
     admin.session.close();
-    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None, None)
         .await
         .expect("the admin is exempt from IP bans");
 }
@@ -659,14 +659,14 @@ async fn temporary_ban_expires() {
     let server = start_server().await;
     let admin = join_admin(&server, "admin", &test_identity()).await;
     let victim_id = test_identity();
-    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     admin.session.send(ban(victim.welcome.your_id, Some(1), false)).unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None).await);
+    assert_banned(connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None).await);
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None)
         .await
         .expect("ban has expired");
 }
@@ -685,7 +685,7 @@ async fn bans_can_be_listed_and_lifted() {
     let server = start_server().await;
     let mut admin = join_admin(&server, "admin", &test_identity()).await;
     let victim_id = test_identity();
-    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+    let victim = connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     admin.session.send(ban(victim.welcome.your_id, Some(3600), false)).unwrap();
@@ -704,7 +704,7 @@ async fn bans_can_be_listed_and_lifted() {
         unreachable!()
     };
     assert!(list.is_empty());
-    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None)
+    connect(&server.addr, "victim", &victim_id, Some(&server.fingerprint), None, None)
         .await
         .expect("unbanned");
 }
@@ -784,7 +784,7 @@ async fn relayed_authentication_is_rejected() {
     });
 
     // The victim connects to M (trust on first use: no pinned fingerprint).
-    let _ = timeout(Duration::from_secs(5), connect(&m_addr, "victim", &victim, None, None)).await;
+    let _ = timeout(Duration::from_secs(5), connect(&m_addr, "victim", &victim, None, None, None)).await;
     let answer = timeout(Duration::from_secs(5), relay).await.unwrap().unwrap();
     assert!(
         matches!(answer, ServerMsg::Error { code: ErrorCode::AuthFailed, .. }),
@@ -944,18 +944,18 @@ async fn server_password_can_be_set_and_removed_from_the_client() {
     };
     assert!(info.has_password);
 
-    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), None)
+    let err = connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("password now required");
     assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::WrongServerPassword, .. }), "{err}");
-    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"))
+    connect(&server.addr, "x", &test_identity(), Some(&server.fingerprint), Some("geheim"), None)
         .await
         .expect("right password");
 
     admin.session.send(settings_update("Offen", PasswordChange::Remove)).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(i) if !i.has_password)).await;
-    connect(&server.addr, "y", &test_identity(), Some(&server.fingerprint), None)
+    connect(&server.addr, "y", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .expect("public again");
 }
@@ -976,7 +976,7 @@ async fn invalid_server_settings_are_rejected() {
     ];
     // Settings changes are rate limited (burst of 5), so use a fresh session per chunk.
     for chunk in bad.chunks(4) {
-        let mut admin = connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+        let mut admin = connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None, None)
             .await
             .unwrap();
         for update in chunk {
@@ -1011,7 +1011,7 @@ async fn lowered_client_limit_applies_to_new_clients() {
         .send(ClientMsg::SetServerSettings(ServerSettingsUpdate { max_clients: 1, ..base_update() }))
         .unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerUpdated(_))).await;
-    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None)
+    let err = connect(&server.addr, "b", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("full");
@@ -1058,7 +1058,7 @@ async fn server_settings_survive_restart() {
     let again = Server::bind(config("Ignoriert")).unwrap();
     let addr = again.local_addr().unwrap().to_string();
     tokio::spawn(again.run());
-    let c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
+    let c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None, None).await.unwrap();
     assert_eq!(c.welcome.server.name, "Gespeichert");
 }
 
@@ -1226,7 +1226,7 @@ async fn uploaded_icons_survive_restart() {
     let again = Server::bind(config()).unwrap();
     let addr = again.local_addr().unwrap().to_string();
     tokio::spawn(again.run());
-    let mut c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None).await.unwrap();
+    let mut c = connect(&addr, "x", &test_identity(), Some(&ts.fingerprint), None, None).await.unwrap();
     c.session.send(ClientMsg::GetIcon { id: id.clone() }).unwrap();
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::IconData { id: got, .. } if *got == id)).await;
 }
@@ -1246,7 +1246,7 @@ async fn admins_can_join_a_full_server() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let _squatter = join(&server, "squatter").await;
     // ...but the admin still gets in to fix it.
-    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None)
+    connect(&server.addr, "admin", &admin_id, Some(&server.fingerprint), None, None)
         .await
         .expect("admins bypass the client limit");
 }
@@ -1312,7 +1312,7 @@ async fn group_management_cannot_escalate() {
         .union(Permissions::ASSIGN_GROUPS);
     let managers = new_group(&mut admin, "Manager", manager_perms).await;
     let manager_id = test_identity();
-    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None)
+    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     let mid = m.welcome.your_id;
@@ -1338,7 +1338,7 @@ async fn group_management_cannot_escalate() {
     expect_msg(&mut m.events, denied).await;
     // Group changes are rate limited (burst 5); continue in a fresh session.
     m.session.close();
-    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None)
+    let mut m = connect(&server.addr, "manager", &manager_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     // Hand out keys for the admin group.
@@ -1579,7 +1579,7 @@ async fn spacers_are_ordinary_channels() {
 
 async fn join_instance_admin(server: &TestServer) -> (Connected, Identity) {
     let id = test_identity();
-    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None).await.unwrap();
+    let mut c = connect(&server.addr, "boss", &id, Some(&server.fingerprint), None, None).await.unwrap();
     c.session.send(ClientMsg::UseInstanceKey { key: server.instance_key.clone() }).unwrap();
     expect_msg(&mut c.events, |m| matches!(m, ServerMsg::InstanceAdmin(true))).await;
     (c, id)
@@ -1620,13 +1620,13 @@ async fn virtual_servers_are_isolated() {
     let (_, key) = create_vserver(&mut boss, "gaming", VServerQuota::default()).await;
 
     // Unknown names are refused cleanly.
-    let err = connect(&at(&server, "gibtsnicht"), "x", &test_identity(), Some(&server.fingerprint), None)
+    let err = connect(&at(&server, "gibtsnicht"), "x", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("unknown vserver");
     assert!(matches!(err, ConnectError::Rejected { code: ErrorCode::NotFound, .. }), "{err}");
 
-    let mut g_admin = connect(&at(&server, "gaming"), "gadmin", &test_identity(), Some(&server.fingerprint), None)
+    let mut g_admin = connect(&at(&server, "gaming"), "gadmin", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     assert_eq!(g_admin.welcome.server.name, "Server gaming");
@@ -1667,7 +1667,7 @@ async fn quotas_limit_virtual_server_admins() {
         rename: false,
     };
     let (_, key) = create_vserver(&mut boss, "klein", quota).await;
-    let mut a = connect(&at(&server, "klein"), "a", &test_identity(), Some(&server.fingerprint), None)
+    let mut a = connect(&at(&server, "klein"), "a", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     a.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
@@ -1698,7 +1698,7 @@ async fn codec_quality_is_capped_by_quota() {
     let (mut boss, _) = join_instance_admin(&server).await;
     let quota = VServerQuota { max_codec_quality: 4, ..VServerQuota::default() };
     let (_, key) = create_vserver(&mut boss, "leise", quota).await;
-    let mut a = connect(&at(&server, "leise"), "a", &test_identity(), Some(&server.fingerprint), None)
+    let mut a = connect(&at(&server, "leise"), "a", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     a.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
@@ -1722,14 +1722,14 @@ async fn instance_admin_outranks_vserver_admins_and_can_disable_and_delete() {
     let server = start_server().await;
     let (mut boss, boss_id) = join_instance_admin(&server).await;
     let (vid, key) = create_vserver(&mut boss, "clan", VServerQuota::default()).await;
-    let mut vadmin = connect(&at(&server, "clan"), "vadmin", &test_identity(), Some(&server.fingerprint), None)
+    let mut vadmin = connect(&at(&server, "clan"), "vadmin", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     vadmin.session.send(ClientMsg::UsePrivilegeKey { key }).unwrap();
     expect_msg(&mut vadmin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.group == 1)).await;
 
     // The instance admin joins the clan server with full rights...
-    let boss_there = connect(&at(&server, "clan"), "boss", &boss_id, Some(&server.fingerprint), None)
+    let boss_there = connect(&at(&server, "clan"), "boss", &boss_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     assert!(boss_there.welcome.instance_admin);
@@ -1748,12 +1748,12 @@ async fn instance_admin_outranks_vserver_admins_and_can_disable_and_delete() {
     boss_there.session.close();
 
     // Disabling disconnects users and refuses new ones; the default can't be disabled.
-    let mut user = connect(&at(&server, "clan"), "u", &test_identity(), Some(&server.fingerprint), None)
+    let mut user = connect(&at(&server, "clan"), "u", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     boss.session.send(ClientMsg::UpdateVServer { id: vid, name: None, enabled: Some(false), quota: None }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Kicked { .. })).await;
-    assert!(connect(&at(&server, "clan"), "u2", &test_identity(), Some(&server.fingerprint), None).await.is_err());
+    assert!(connect(&at(&server, "clan"), "u2", &test_identity(), Some(&server.fingerprint), None, None).await.is_err());
     boss.session.send(ClientMsg::UpdateVServer { id: 1, name: None, enabled: Some(false), quota: None }).unwrap();
     expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
 
@@ -1832,7 +1832,7 @@ async fn existing_single_server_data_is_migrated() {
     let addr = server.local_addr().unwrap().to_string();
     let fp = server.fingerprint.clone();
     tokio::spawn(server.run());
-    let c = connect(&addr, "x", &test_identity(), Some(&fp), None).await.unwrap();
+    let c = connect(&addr, "x", &test_identity(), Some(&fp), None, None).await.unwrap();
     assert_eq!(c.welcome.server.name, "Mein alter Server");
 }
 
@@ -1846,7 +1846,7 @@ async fn vserver_admins_cannot_exceed_the_client_quota() {
     let mut admins = Vec::new();
     for i in 0..2 {
         let id = test_identity();
-        let mut c = connect(&at(&server, "eng"), &format!("a{i}"), &id, Some(&server.fingerprint), None)
+        let mut c = connect(&at(&server, "eng"), &format!("a{i}"), &id, Some(&server.fingerprint), None, None)
             .await
             .unwrap();
         if i == 0 {
@@ -1866,7 +1866,7 @@ async fn vserver_admins_cannot_exceed_the_client_quota() {
         unreachable!()
     };
     let _ = third_key;
-    let err = connect(&at(&server, "eng"), "a2", &test_identity(), Some(&server.fingerprint), None)
+    let err = connect(&at(&server, "eng"), "a2", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("quota reached");
@@ -1875,10 +1875,10 @@ async fn vserver_admins_cannot_exceed_the_client_quota() {
     let (c1, id1) = admins.remove(1);
     c1.session.close();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let _filler = connect(&at(&server, "eng"), "filler", &test_identity(), Some(&server.fingerprint), None)
+    let _filler = connect(&at(&server, "eng"), "filler", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
-    let err = connect(&at(&server, "eng"), "a1", &id1, Some(&server.fingerprint), None)
+    let err = connect(&at(&server, "eng"), "a1", &id1, Some(&server.fingerprint), None, None)
         .await
         .err()
         .expect("admins can't exceed the quota");
@@ -1890,7 +1890,7 @@ async fn lowering_the_codec_quota_clamps_existing_channels() {
     let server = start_server().await;
     let (mut boss, _) = join_instance_admin(&server).await;
     let (vid, _) = create_vserver(&mut boss, "hifi", VServerQuota::default()).await;
-    let mut user = connect(&at(&server, "hifi"), "u", &test_identity(), Some(&server.fingerprint), None)
+    let mut user = connect(&at(&server, "hifi"), "u", &test_identity(), Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     let lobby = user.welcome.channels[0].clone();
@@ -1939,7 +1939,7 @@ async fn instance_admins_can_be_added_and_removed() {
         unreachable!()
     };
     let second_id = test_identity();
-    let mut second = connect(&server.addr, "zweiter", &second_id, Some(&server.fingerprint), None)
+    let mut second = connect(&server.addr, "zweiter", &second_id, Some(&server.fingerprint), None, None)
         .await
         .unwrap();
     second.session.send(ClientMsg::UseInstanceKey { key: key.clone() }).unwrap();
@@ -2074,7 +2074,7 @@ async fn chat_history_survives_restart() {
     let fp = server.fingerprint.clone();
     let flush = server.flush_all();
     let task = tokio::spawn(server.run());
-    let mut a = connect(&addr, "anna", &test_identity(), Some(&fp), None).await.unwrap();
+    let mut a = connect(&addr, "anna", &test_identity(), Some(&fp), None, None).await.unwrap();
     a.session.send(ClientMsg::SendText { target: TextTarget::Server, text: "bleibt".into() }).unwrap();
     expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Text { .. })).await;
     tokio::task::spawn_blocking(flush).await.unwrap();
@@ -2085,8 +2085,111 @@ async fn chat_history_survives_restart() {
     let again = Server::bind(config()).unwrap();
     let addr = again.local_addr().unwrap().to_string();
     tokio::spawn(again.run());
-    let mut b = connect(&addr, "bert", &test_identity(), Some(&fp), None).await.unwrap();
+    let mut b = connect(&addr, "bert", &test_identity(), Some(&fp), None, None).await.unwrap();
     let entries = history(&mut b, None).await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].text, "bleibt");
+}
+
+// ---- invites ----
+
+async fn create_invite(c: &mut Connected, lifetime_secs: Option<u64>, max_uses: Option<u32>) -> String {
+    c.session
+        .send(ClientMsg::CreateInvite { description: "für Max".into(), lifetime_secs, max_uses })
+        .unwrap();
+    let ServerMsg::InviteCreated { token } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::InviteCreated { .. })).await
+    else {
+        unreachable!()
+    };
+    token
+}
+
+fn rejected_with(result: Result<Connected, ConnectError>, expected: ErrorCode) {
+    match result {
+        Err(ConnectError::Rejected { code, .. }) => assert_eq!(code, expected),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("connection should have been refused"),
+    }
+}
+
+#[tokio::test]
+async fn invites_admit_identities_until_the_password_changes() {
+    let server = start_server_with(test_limits(), Some("geheim")).await;
+    let fp = Some(server.fingerprint.as_str());
+    let mut admin = connect(&server.addr, "admin", &test_identity(), fp, Some("geheim"), None).await.unwrap();
+    admin.session.send(ClientMsg::UsePrivilegeKey { key: server.admin_key.clone() }).unwrap();
+    let me = admin.welcome.your_id;
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == me && x.group == 1)).await;
+
+    let token = create_invite(&mut admin, Some(3600), Some(1)).await;
+    let guest = test_identity();
+    let first = connect(&server.addr, "gast", &guest, fp, None, Some(&token)).await.unwrap();
+    drop(first);
+    // Admitted for good: no password or invite needed any more.
+    connect(&server.addr, "gast", &guest, fp, None, None).await.unwrap();
+
+    // The single use is gone; made-up tokens don't work either.
+    rejected_with(connect(&server.addr, "b", &test_identity(), fp, None, Some(&token)).await, ErrorCode::InvalidInvite);
+    rejected_with(
+        connect(&server.addr, "c", &test_identity(), fp, None, Some(&"ab".repeat(16))).await,
+        ErrorCode::InvalidInvite,
+    );
+
+    // A new password locks out everyone admitted by invite.
+    admin
+        .session
+        .send(ClientMsg::SetServerSettings(ServerSettingsUpdate {
+            password: PasswordChange::Set("neu".into()),
+            ..base_update()
+        }))
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ServerSettings(_))).await;
+    rejected_with(connect(&server.addr, "gast", &guest, fp, None, None).await, ErrorCode::WrongServerPassword);
+}
+
+#[tokio::test]
+async fn invites_need_permission_and_can_be_revoked() {
+    let server = start_server_with(test_limits(), Some("geheim")).await;
+    let fp = Some(server.fingerprint.as_str());
+    let mut user = connect(&server.addr, "u", &test_identity(), fp, Some("geheim"), None).await.unwrap();
+    user.session
+        .send(ClientMsg::CreateInvite { description: String::new(), lifetime_secs: None, max_uses: None })
+        .unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    let mut admin = connect(&server.addr, "admin", &test_identity(), fp, Some("geheim"), None).await.unwrap();
+    admin.session.send(ClientMsg::UsePrivilegeKey { key: server.admin_key.clone() }).unwrap();
+    let me = admin.welcome.your_id;
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(x) if x.id == me && x.group == 1)).await;
+
+    admin
+        .session
+        .send(ClientMsg::CreateInvite { description: String::new(), lifetime_secs: Some(0), max_uses: None })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    let token = create_invite(&mut admin, None, None).await;
+    let ServerMsg::Invites(list) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Invites(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].created_by.as_str(), list[0].expires_at, list[0].uses), ("admin", None, 0));
+
+    // Unlimited invites can be used by several people.
+    connect(&server.addr, "a", &test_identity(), fp, None, Some(&token)).await.unwrap();
+    connect(&server.addr, "b", &test_identity(), fp, None, Some(&token)).await.unwrap();
+    admin.session.send(ClientMsg::ListInvites).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Invites(l) if l.len() == 1 && l[0].uses == 2)).await;
+
+    admin.session.send(ClientMsg::DeleteInvite { token: token.clone() }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Invites(l) if l.is_empty())).await;
+    rejected_with(connect(&server.addr, "c", &test_identity(), fp, None, Some(&token)).await, ErrorCode::InvalidInvite);
+}
+
+#[tokio::test]
+async fn invites_are_ignored_without_server_password() {
+    let server = start_server().await;
+    let fp = Some(server.fingerprint.as_str());
+    connect(&server.addr, "x", &test_identity(), fp, None, Some("ffff")).await.unwrap();
 }

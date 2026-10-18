@@ -14,7 +14,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use voicechat_audio::{AudioEngine, FLAG_END};
 use voicechat_client_core::protocol::*;
-use voicechat_client_core::{connect, ConnectError, Event, Identity, Session};
+use voicechat_client_core::{connect, invite_link, parse_invite_link, ConnectError, Event, Identity, InviteLink, Session};
 
 use settings::{load_json, save_json, Settings, TransmitMode};
 
@@ -34,7 +34,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 12] = [
+const PERMISSION_NAMES: [(Permissions, &str); 13] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -46,6 +46,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 12] = [
     (Permissions::JOIN_WITHOUT_PASSWORD, "join_without_password"),
     (Permissions::ASSIGN_GROUPS, "assign_groups"),
     (Permissions::MANAGE_GROUPS, "manage_groups"),
+    (Permissions::CREATE_INVITES, "create_invites"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -63,6 +64,7 @@ struct PermView {
     join_without_password: bool,
     edit_server: bool,
     manage_groups: bool,
+    create_invites: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -80,6 +82,7 @@ impl From<Permissions> for PermView {
             assign_groups: p.contains(Permissions::ASSIGN_GROUPS),
             edit_server: p.contains(Permissions::EDIT_SERVER),
             manage_groups: p.contains(Permissions::MANAGE_GROUPS),
+            create_invites: p.contains(Permissions::CREATE_INVITES),
         }
     }
 }
@@ -274,6 +277,8 @@ pub struct App {
     #[cfg(target_os = "linux")]
     sni: Mutex<Option<ksni::Handle<tray::sni::SniTray>>>,
     window_focused: AtomicBool,
+    /// An invite link that opened the app, until the UI picks it up.
+    pending_link: Mutex<Option<String>>,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -375,6 +380,7 @@ impl App {
             #[cfg(target_os = "linux")]
             sni: Mutex::new(None),
             window_focused: AtomicBool::new(true),
+            pending_link: Mutex::new(None),
         })
     }
 
@@ -480,13 +486,19 @@ impl App {
         address: String,
         nickname: String,
         password: Option<String>,
+        fingerprint: Option<String>,
+        invite: Option<String>,
     ) -> Result<(), String> {
         self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
         self.reconnect_streak.store(0, Ordering::SeqCst);
         *self.resume.lock().unwrap() = None;
         self.drop_connection();
         let address = address.trim().to_string();
-        self.connect_inner(address.clone(), nickname.clone(), password.clone())
+        // From an invite link: the expected certificate, if none is pinned yet.
+        let fingerprint = fingerprint
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()));
+        self.connect_inner(address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
             .map_err(|f| f.message)?;
         *self.resume.lock().unwrap() = Some(Resume {
@@ -506,11 +518,23 @@ impl App {
         address: String,
         nickname: String,
         password: Option<String>,
+        link_fingerprint: Option<String>,
+        invite: Option<String>,
     ) -> Result<(), ConnectFailure> {
         let key = server_key(&address);
-        let pinned = self.known_servers.lock().unwrap().get(&key).cloned();
+        let known = self.known_servers.lock().unwrap().get(&key).cloned();
+        let newly_pinned = known.is_none();
+        let pinned = known.or(link_fingerprint);
         let counter_before = self.identity.counter();
-        let result = connect(&address, &nickname, &self.identity, pinned.as_deref(), password.as_deref()).await;
+        let result = connect(
+            &address,
+            &nickname,
+            &self.identity,
+            pinned.as_deref(),
+            password.as_deref(),
+            invite.as_deref(),
+        )
+        .await;
         // The server may have made us raise our identity's security level.
         if self.identity.counter() != counter_before {
             if let Err(e) = self.identity.save(&self.dir.join("identity.key")) {
@@ -531,6 +555,7 @@ impl App {
                         | ErrorCode::AuthFailed
                         | ErrorCode::SecurityLevelTooLow(_)
                         | ErrorCode::InvalidRequest
+                        | ErrorCode::InvalidInvite
                 ),
                 message: format!("Server lehnt ab: {message}"),
             },
@@ -542,7 +567,7 @@ impl App {
         self.kicked.store(false, Ordering::SeqCst);
         *self.connected_since.lock().unwrap() = Some(Instant::now());
 
-        if pinned.is_none() {
+        if newly_pinned {
             let mut known = self.known_servers.lock().unwrap();
             known.insert(key, connected.session.fingerprint.clone());
             if let Err(e) = save_json(&self.dir.join("known_servers.json"), &*known) {
@@ -590,6 +615,17 @@ impl App {
         Ok(())
     }
 
+    /// An invite link arrived (start argument, browser, second launch):
+    /// show the window and offer it in the connect dialog.
+    fn open_invite_link(&self, url: &str) {
+        if parse_invite_link(url).is_none() {
+            return;
+        }
+        *self.pending_link.lock().unwrap() = Some(url.trim().to_string());
+        show_main_window(&self.handle);
+        self.emit("invite-link", ());
+    }
+
     /// Disconnects on the user's request; stops reconnecting.
     fn disconnect(&self) {
         self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
@@ -626,7 +662,7 @@ impl App {
                 return;
             };
             match self
-                .connect_inner(resume.address.clone(), resume.nickname.clone(), resume.password.clone())
+                .connect_inner(resume.address.clone(), resume.nickname.clone(), resume.password.clone(), None, None)
                 .await
             {
                 Ok(()) if !current() => {
@@ -862,6 +898,14 @@ impl App {
             ServerMsg::PrivilegeKeys(keys) => {
                 changed = false;
                 self.emit("keys", keys);
+            }
+            ServerMsg::InviteCreated { token } => {
+                changed = false;
+                self.emit("invite-created", token);
+            }
+            ServerMsg::Invites(list) => {
+                changed = false;
+                self.emit("invites", list);
             }
             ServerMsg::IconUploaded { id } => {
                 changed = false;
@@ -1143,9 +1187,30 @@ async fn connect_server(
     address: String,
     nickname: String,
     password: Option<String>,
+    fingerprint: Option<String>,
+    invite: Option<String>,
 ) -> Result<(), String> {
     let app = app.inner().clone();
-    app.connect(address, nickname, password).await
+    app.connect(address, nickname, password, fingerprint, invite).await
+}
+
+#[tauri::command]
+fn parse_link(text: String) -> Option<InviteLink> {
+    parse_invite_link(&text)
+}
+
+/// The invite link that opened the app, once.
+#[tauri::command]
+fn take_invite_link(app: AppState) -> Option<String> {
+    app.pending_link.lock().unwrap().take()
+}
+
+/// A link to the current server; with a token it also gets past the password.
+#[tauri::command]
+fn make_invite_link(app: AppState, token: Option<String>) -> Result<String, String> {
+    let conn = app.conn.lock().unwrap();
+    let a = conn.as_ref().ok_or("Nicht verbunden")?;
+    Ok(invite_link(&a.address, &a.session.fingerprint, token.as_deref()))
 }
 
 #[tauri::command]
@@ -1353,6 +1418,11 @@ pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
+        // Must come first: a second start (e.g. clicking an invite link) hands
+        // its link to the running app and exits.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|handle, _argv, _cwd| {
+            show_main_window(handle);
+        }));
         use tauri_plugin_global_shortcut::ShortcutState;
         builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -1368,9 +1438,25 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_deep_link::init())
         .setup(|tauri_app| {
             let app = Arc::new(App::new(tauri_app.handle().clone())?);
             tauri_app.manage(app.clone());
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let deep_link = tauri_app.deep_link();
+                if let Ok(Some(urls)) = deep_link.get_current() {
+                    for url in urls {
+                        app.open_invite_link(url.as_str());
+                    }
+                }
+                let app = app.clone();
+                deep_link.on_open_url(move |event| {
+                    for url in event.urls() {
+                        app.open_invite_link(url.as_str());
+                    }
+                });
+            }
             if let Err(e) = app.register_ptt() {
                 tracing::warn!("{e}");
             }
@@ -1425,6 +1511,9 @@ pub fn run() {
             list_devices,
             save_settings,
             connect_server,
+            parse_link,
+            take_invite_link,
+            make_invite_link,
             trust_fingerprint,
             disconnect,
             send,

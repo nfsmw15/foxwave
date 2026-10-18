@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -27,6 +27,9 @@ pub const MAX_GROUP_NAME_LEN: usize = 32;
 pub const MAX_GROUPS: usize = 32;
 pub const MAX_KEY_DESCRIPTION_LEN: usize = 64;
 pub const MAX_PRIVILEGE_KEYS: usize = 100;
+pub const MAX_INVITES: usize = 100;
+/// Longest validity of an invite with an expiry (30 days).
+pub const MAX_INVITE_LIFETIME_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_AWAY_MESSAGE_LEN: usize = 80;
 pub const MAX_VSERVER_SLUG_LEN: usize = 32;
 pub const MAX_VSERVERS: usize = 100;
@@ -72,8 +75,10 @@ impl Permissions {
     pub const BAN_CLIENTS: Self = Self(1 << 9);
     pub const EDIT_SERVER: Self = Self(1 << 10);
     pub const MANAGE_GROUPS: Self = Self(1 << 11);
+    /// Create and revoke invites that let people past the server password.
+    pub const CREATE_INVITES: Self = Self(1 << 12);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 12) - 1);
+    pub const KNOWN: Self = Self((1 << 13) - 1);
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -270,6 +275,8 @@ pub enum ClientMsg {
         server_password: Option<String>,
         /// Which virtual server to join ("" for the instance's default one).
         vserver: String,
+        /// Invite token from an invite link; replaces the server password.
+        invite: Option<String>,
     },
     Auth {
         signature: Vec<u8>,
@@ -375,6 +382,17 @@ pub enum ClientMsg {
     ListPrivilegeKeys,
     DeletePrivilegeKey {
         key: String,
+    },
+    /// Requires CREATE_INVITES. `lifetime_secs: None` never expires,
+    /// `max_uses: None` is unlimited.
+    CreateInvite {
+        description: String,
+        lifetime_secs: Option<u64>,
+        max_uses: Option<u32>,
+    },
+    ListInvites,
+    DeleteInvite {
+        token: String,
     },
     /// `None` returns from away.
     SetAway {
@@ -497,6 +515,19 @@ pub struct PrivilegeKeyInfo {
     pub created_at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub token: String,
+    pub description: String,
+    pub created_by: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds; `None` never expires.
+    pub expires_at: Option<u64>,
+    pub max_uses: Option<u32>,
+    pub uses: u32,
+}
+
 /// Public server information, sent to everyone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
@@ -589,6 +620,8 @@ pub enum ErrorCode {
     SecurityLevelTooLow(u8),
     LimitReached,
     Banned,
+    /// The invite is unknown, expired or used up.
+    InvalidInvite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +689,12 @@ pub enum ServerMsg {
     /// Reply to `ListPrivilegeKeys` and after creating/deleting a key: the
     /// keys the requester may hand out.
     PrivilegeKeys(Vec<PrivilegeKeyInfo>),
+    /// Reply to `CreateInvite`.
+    InviteCreated {
+        token: String,
+    },
+    /// Reply to `ListInvites` and after creating/deleting an invite.
+    Invites(Vec<InviteInfo>),
     Poked {
         from: ClientId,
         from_name: String,
@@ -888,6 +927,7 @@ mod tests {
             pow_counter: 3,
             server_password: None,
             vserver: String::new(),
+            invite: None,
         };
         assert_eq!(hello_version(&postcard::to_stdvec(&hello).unwrap()), Some(PROTOCOL_VERSION));
         // A version-1 Hello had only (version, nickname, public_key).

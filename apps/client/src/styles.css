@@ -433,6 +433,10 @@ input[type="range"] {
   margin: 0 0 4px;
   font-size: 17px;
 }
+.modal h3 {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
 .modal label {
   display: flex;
   flex-direction: column;

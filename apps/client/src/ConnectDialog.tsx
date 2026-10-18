@@ -1,27 +1,51 @@
 import { useState } from "react";
-import { api, errorText, FINGERPRINT_MISMATCH, type Bookmark, type Settings } from "./api";
+import { api, errorText, FINGERPRINT_MISMATCH, type Bookmark, type InviteLink, type Settings } from "./api";
 import { Modal } from "./Dialogs";
 
+const isLink = (text: string) => text.trim().toLowerCase().startsWith("voicechat://");
+
 export function ConnectDialog(p: {
+  /** An invite link to fill in (opened from outside the app). */
+  link: InviteLink | null;
   settings: Settings;
   onSettings: (s: Settings) => Promise<void>;
   /** The favorite used to connect, if the address matches one. */
   onConnected: (bookmark: Bookmark | null) => void;
   onClose: () => void;
 }) {
-  const [address, setAddress] = useState(p.settings.last_address || "localhost");
+  const [address, setAddress] = useState(p.link?.address ?? (p.settings.last_address || "localhost"));
   const [nickname, setNickname] = useState(p.settings.nickname);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
+  const [link, setLink] = useState<InviteLink | null>(p.link);
+
+  /** Pasted or opened invite links fill in the address and remember the rest. */
+  const changeAddress = async (text: string) => {
+    setAddress(text);
+    if (!isLink(text)) {
+      if (link && text !== link.address) setLink(null);
+      return;
+    }
+    const parsed = await api.parseLink(text).catch(() => null);
+    if (parsed) {
+      setAddress(parsed.address);
+      setLink(parsed);
+      setError(null);
+    } else {
+      setError("Ungültiger Einladungslink");
+    }
+  };
+
+  const activeLink = link && link.address === address ? link : null;
 
   const connect = async () => {
     setBusy(true);
     setError(null);
     setMismatch(null);
     try {
-      await api.connect(address, nickname, password || null);
+      await api.connect(address, nickname, password || null, activeLink);
       p.onConnected(p.settings.bookmarks.find((b) => b.address === address) ?? null);
     } catch (e) {
       const text = errorText(e);
@@ -50,7 +74,7 @@ export function ConnectDialog(p: {
   const removeBookmark = (addr: string) =>
     p.onSettings({ ...p.settings, bookmarks: p.settings.bookmarks.filter((b) => b.address !== addr) });
 
-  const valid = address.trim() && nickname.trim();
+  const valid = address.trim() && nickname.trim() && !isLink(address);
 
   return (
     <Modal title="Mit Server verbinden" onClose={p.onClose}>
@@ -80,10 +104,16 @@ export function ConnectDialog(p: {
         <input
           autoFocus
           value={address}
-          placeholder="host, host:7744 oder host/vserver"
-          onChange={(e) => setAddress(e.target.value)}
+          placeholder="host, host:7744, host/vserver oder Einladungslink"
+          onChange={(e) => changeAddress(e.target.value)}
         />
       </label>
+      {activeLink && (
+        <p className="hint">
+          Einladungslink: {activeLink.fingerprint ? "Zertifikat wird geprüft" : "ohne Zertifikat"}
+          {activeLink.invite && " · die Einladung ersetzt das Server-Passwort"}
+        </p>
+      )}
       <label>
         Nickname
         <input

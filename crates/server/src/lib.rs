@@ -773,6 +773,7 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         pow_counter,
         server_password,
         vserver,
+        invite,
         ..
     } = decode(&body)?
     else {
@@ -800,39 +801,6 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
         return Ok(None);
     }
 
-    if let Some(expected) = password_hash {
-        // Charged up front and refunded on success: parallel guesses from one
-        // network can't all pass before the first failure is counted.
-        if !vs.state.lock().failures.begin_attempt(ip) {
-            let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
-            reject(&mut send, ErrorCode::RateLimited, message).await.ok();
-            return Ok(None);
-        }
-        let given = server_password
-            .unwrap_or_default()
-            .chars()
-            .take(MAX_PASSWORD_LEN + 1)
-            .collect::<String>();
-        let plausible = !given.is_empty() && given.chars().count() <= MAX_PASSWORD_LEN;
-        let ok = plausible
-            && match (expected.verify_fast(&given), expected) {
-                (Some(ok), _) => ok,
-                (None, ServerPassword::Legacy(hash)) => {
-                    let ok = verify_password(shared, hash, given.clone()).await;
-                    if ok {
-                        vs.state.lock().upgrade_legacy_password(&given);
-                    }
-                    ok
-                }
-                (None, _) => false,
-            };
-        if !ok {
-            reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
-            return Ok(None);
-        }
-        vs.state.lock().failures.refund(ip);
-    }
-
     let nonce: [u8; 32] = rand::random();
     write_frame(&mut send, &ServerMsg::Challenge { nonce }).await?;
     let body = read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await?;
@@ -858,6 +826,50 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     if let Some(message) = ban {
         reject(&mut send, ErrorCode::Banned, message).await.ok();
         return Ok(None);
+    }
+    // Checked after authentication, so an invite can admit this identity.
+    let admitted = vs.state.lock().is_admitted(&uid);
+    if let Some(expected) = password_hash.filter(|_| !admitted) {
+        // Charged up front and refunded on success: parallel guesses from one
+        // network can't all pass before the first failure is counted.
+        if !vs.state.lock().failures.begin_attempt(ip) {
+            let message = "Zu viele Fehlversuche, bitte später erneut versuchen";
+            reject(&mut send, ErrorCode::RateLimited, message).await.ok();
+            return Ok(None);
+        }
+        if let Some(token) = invite.filter(|t| !t.is_empty()) {
+            let token: String = token.chars().take(64).collect();
+            if !vs.state.lock().redeem_invite(&token, &uid) {
+                let message = "Die Einladung ist ungültig, abgelaufen oder aufgebraucht";
+                reject(&mut send, ErrorCode::InvalidInvite, message).await.ok();
+                return Ok(None);
+            }
+            vs.state.lock().failures.refund(ip);
+        } else {
+            let given = server_password
+                .unwrap_or_default()
+                .chars()
+                .take(MAX_PASSWORD_LEN + 1)
+                .collect::<String>();
+            let plausible = !given.is_empty() && given.chars().count() <= MAX_PASSWORD_LEN;
+            let ok = plausible
+                && match (expected.verify_fast(&given), expected) {
+                    (Some(ok), _) => ok,
+                    (None, ServerPassword::Legacy(hash)) => {
+                        let ok = verify_password(shared, hash, given.clone()).await;
+                        if ok {
+                            vs.state.lock().upgrade_legacy_password(&given);
+                        }
+                        ok
+                    }
+                    (None, _) => false,
+                };
+            if !ok {
+                reject(&mut send, ErrorCode::WrongServerPassword, "Falsches Server-Passwort").await.ok();
+                return Ok(None);
+            }
+            vs.state.lock().failures.refund(ip);
+        }
     }
     Ok(Some((conn, send, recv, Verified { uid, nickname }, vs)))
 }

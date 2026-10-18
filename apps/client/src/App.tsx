@@ -7,6 +7,8 @@ import {
   type Bookmark,
   type ConnectionState,
   type PrivilegeKeyInfo,
+  type InviteInfo,
+  type InviteLink,
   type ChannelInfo,
   type ChatEvent,
   type ClientInfo,
@@ -32,6 +34,7 @@ import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { iconArrived, iconUploaded } from "./icons";
 import { GroupsDialog } from "./Groups";
+import { InviteDialog } from "./Invite";
 import { configureSounds, sounds } from "./sounds";
 import { channelPath, FavoritesDialog, findChannelByPath } from "./Favorites";
 import { appendHistory, loadHistory } from "./history";
@@ -66,11 +69,12 @@ const EMPTY: Snapshot = {
     join_without_password: false,
     edit_server: false,
     manage_groups: false,
+    create_invites: false,
   },
 };
 
 type Dialog =
-  | { kind: "connect" }
+  | { kind: "connect"; link?: InviteLink }
   | { kind: "settings" }
   | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
   | { kind: "spacer"; parent: number | null; edit?: ChannelInfo }
@@ -82,7 +86,14 @@ type Dialog =
   | { kind: "groups" }
   | { kind: "favorites" }
   | { kind: "instance" }
+  | { kind: "invite" }
   | null;
+
+/** The invite link the app was opened with, parsed. */
+async function takeLink(): Promise<InviteLink | null> {
+  const text = await api.takeInviteLink();
+  return text ? api.parseLink(text) : null;
+}
 
 interface Toast extends Notice {
   id: number;
@@ -106,6 +117,8 @@ export default function App() {
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
   const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [invites, setInvites] = useState<InviteInfo[] | null>(null);
+  const [createdInvite, setCreatedInvite] = useState<string | null>(null);
   const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
@@ -210,6 +223,10 @@ export default function App() {
         }));
       },
       vserverKey: setVserverKey,
+      invites: setInvites,
+      inviteCreated: setCreatedInvite,
+      inviteLink: () =>
+        takeLink().then((link) => link && setDialog({ kind: "connect", link })),
       poke: (p) => {
         sounds.poke();
         setToasts((t) => [
@@ -223,7 +240,10 @@ export default function App() {
       .then((b) => {
         setSettings(b.settings);
         setSnap(b.snapshot);
-        if (!b.snapshot.connected) setDialog({ kind: "connect" });
+        return takeLink().then((link) => {
+          if (link) setDialog({ kind: "connect", link });
+          else if (!b.snapshot.connected) setDialog({ kind: "connect" });
+        });
       })
       .catch((e) => toast({ level: "error", text: errorText(e) }));
     return () => {
@@ -407,8 +427,15 @@ export default function App() {
     if (snap.perms.assign_groups) run(api.send("ListPrivilegeKeys"));
   };
 
+  const openInvite = () => {
+    setInvites(null);
+    setCreatedInvite(null);
+    setDialog({ kind: "invite" });
+    if (snap.has_password && snap.perms.create_invites) run(api.send("ListInvites"));
+  };
+
   const serverMenu = (x: number, y: number) => {
-    const items: MenuItem[] = [];
+    const items: MenuItem[] = [{ label: "Einladen …", action: openInvite }];
     if (snap.instance_admin)
       items.push({
         label: "Instanz verwalten …",
@@ -686,6 +713,8 @@ export default function App() {
 
       {dialog?.kind === "connect" && settings && (
         <ConnectDialog
+          key={dialog.link ? JSON.stringify(dialog.link) : ""}
+          link={dialog.link ?? null}
           settings={settings}
           onSettings={saveSettings}
           onClose={() => setDialog(null)}
@@ -768,6 +797,15 @@ export default function App() {
           snap={snap}
           keys={keys}
           createdKey={createdKey}
+          onSend={(msg) => run(api.send(msg))}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "invite" && (
+        <InviteDialog
+          snap={snap}
+          invites={invites}
+          createdToken={createdInvite}
           onSend={(msg) => run(api.send(msg))}
           onClose={() => setDialog(null)}
         />

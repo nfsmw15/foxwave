@@ -12,7 +12,7 @@ use voicechat_protocol::*;
 
 use crate::limits::{ban_key, Bucket, FailureLimiter, MAX_CHANNEL_DEPTH};
 use crate::persist::{
-    Ban, ChatHistory, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
+    Ban, ChatHistory, Invite, PasswordHash, Persisted, Persister, PrivilegeKey, ServerPassword, StoredChannel, StoredSettings,
     StoredUser, GROUP_ADMIN,
 };
 
@@ -23,6 +23,11 @@ const ICON_FETCH_RATE: (f64, f64) = (5.0, 40.0);
 
 /// Longest temporary ban; anything longer should be permanent.
 const MAX_BAN_SECS: u64 = 10 * 365 * 24 * 3600;
+
+/// Identities remembered as admitted through invites.
+const MAX_ADMITTED: usize = 10_000;
+/// Largest `max_uses` of an invite.
+const MAX_INVITE_USES: u32 = 10_000;
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -56,6 +61,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::Text { text, from_name, .. } => text.len() + from_name.len() + 32,
         ServerMsg::BanList(list) => list.len() * 512 + 16,
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
+        ServerMsg::Invites(list) => list.len() * 256 + 16,
         ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
         ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
@@ -330,6 +336,86 @@ impl State {
 
     /// Replaces a legacy Argon2 server password with the cheap salted form
     /// after a successful login, so the slow check stops running pre-auth.
+    /// True if `uid` came in through an invite since the last password change.
+    pub fn is_admitted(&self, uid: &str) -> bool {
+        self.db.admitted.contains(uid)
+    }
+
+    /// Uses up one use of an invite and admits `uid` for good. False if the
+    /// invite is unknown, expired or used up.
+    pub fn redeem_invite(&mut self, token: &str, uid: &str) -> bool {
+        self.prune_invites();
+        let Some(invite) = self.db.invites.iter_mut().find(|i| i.token == token) else {
+            return false;
+        };
+        invite.uses += 1;
+        self.prune_invites();
+        if self.db.admitted.len() < MAX_ADMITTED {
+            self.db.admitted.insert(uid.to_string());
+        }
+        self.save();
+        true
+    }
+
+    fn prune_invites(&mut self) {
+        let now = unix_now();
+        self.db.invites.retain(|i| !i.expired(now));
+    }
+
+    fn send_invites(&mut self, id: ClientId) {
+        self.prune_invites();
+        let list = self
+            .db
+            .invites
+            .iter()
+            .map(|i| InviteInfo {
+                token: i.token.clone(),
+                description: i.description.clone(),
+                created_by: i.created_by.clone(),
+                created_at: i.created_at,
+                expires_at: i.expires_at,
+                max_uses: i.max_uses,
+                uses: i.uses,
+            })
+            .collect();
+        self.send_to(id, ServerMsg::Invites(list));
+    }
+
+    fn create_invite(
+        &mut self,
+        id: ClientId,
+        description: String,
+        lifetime_secs: Option<u64>,
+        max_uses: Option<u32>,
+    ) -> Reply {
+        self.require(id, Permissions::CREATE_INVITES)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        let lifetime_ok = lifetime_secs.is_none_or(|s| (1..=MAX_INVITE_LIFETIME_SECS).contains(&s));
+        let uses_ok = max_uses.is_none_or(|m| (1..=MAX_INVITE_USES).contains(&m));
+        if !lifetime_ok || !uses_ok {
+            return deny(ErrorCode::InvalidRequest, "Ein Wert liegt außerhalb des erlaubten Bereichs");
+        }
+        self.prune_invites();
+        if self.db.invites.len() >= MAX_INVITES {
+            return deny(ErrorCode::LimitReached, "Maximale Anzahl an Einladungen erreicht");
+        }
+        let now = unix_now();
+        let token = hex::encode(rand::random::<[u8; 16]>());
+        self.db.invites.push(Invite {
+            token: token.clone(),
+            description: sanitize_reason(&description).chars().take(MAX_KEY_DESCRIPTION_LEN).collect(),
+            created_by: self.sessions[&id].info.nickname.clone(),
+            created_at: now,
+            expires_at: lifetime_secs.map(|s| now + s),
+            max_uses,
+            uses: 0,
+        });
+        self.save();
+        self.send_to(id, ServerMsg::InviteCreated { token });
+        self.send_invites(id);
+        Ok(())
+    }
+
     pub fn upgrade_legacy_password(&mut self, password: &str) {
         let settings = self.db.settings.as_mut().expect("checked in State::new");
         if matches!(settings.password, Some(ServerPassword::Legacy(_))) {
@@ -757,6 +843,28 @@ impl State {
                 Ok(())
             }
             ClientMsg::DeletePrivilegeKey { key } => self.delete_key(id, &key),
+            ClientMsg::CreateInvite {
+                description,
+                lifetime_secs,
+                max_uses,
+            } => self.create_invite(id, description, lifetime_secs, max_uses),
+            ClientMsg::ListInvites => {
+                self.require(id, Permissions::CREATE_INVITES)?;
+                self.send_invites(id);
+                Ok(())
+            }
+            ClientMsg::DeleteInvite { token } => {
+                self.require(id, Permissions::CREATE_INVITES)?;
+                self.rate(id, |s| &mut s.channel_ops)?;
+                let before = self.db.invites.len();
+                self.db.invites.retain(|i| i.token != token);
+                if self.db.invites.len() == before {
+                    return deny(ErrorCode::NotFound, "Einladung existiert nicht");
+                }
+                self.save();
+                self.send_invites(id);
+                Ok(())
+            }
             ClientMsg::SetAway { message } => {
                 self.rate(id, |s| &mut s.text)?;
                 let away = message.map(|m| sanitize_reason(&m).chars().take(MAX_AWAY_MESSAGE_LEN).collect());
@@ -1294,6 +1402,7 @@ impl State {
         if !self.db.channels.contains_key(&u.default_channel) {
             return deny(ErrorCode::NotFound, "Standardkanal existiert nicht");
         }
+        let password_changed = !matches!(u.password, PasswordChange::Keep);
         let password = match u.password {
             PasswordChange::Keep => self.settings().password.clone(),
             PasswordChange::Remove => None,
@@ -1305,6 +1414,10 @@ impl State {
             }
         };
         // Everything validated; only now change state.
+        if password_changed {
+            // A new password locks out everyone an invite let in before.
+            self.db.admitted.clear();
+        }
         let default_changed = u.default_channel != self.db.default_channel;
         self.db.default_channel = u.default_channel;
         self.db.settings = Some(StoredSettings {
