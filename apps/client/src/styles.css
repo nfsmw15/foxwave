@@ -738,3 +738,19 @@ textarea {
   color: var(--muted);
   display: flex;
 }
+
+.status-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--text);
+}
+.status-icon.danger {
+  color: var(--danger);
+}
+.status-icon.muted {
+  color: var(--muted);
+}
+.status-icon.warn {
+  color: var(--warn);
+}

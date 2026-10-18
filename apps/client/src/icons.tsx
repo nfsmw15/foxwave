@@ -211,3 +211,23 @@ export function IconPicker(p: { value: Icon; fallback: string; onChange: (icon: 
     </div>
   );
 }
+
+/** Small status symbols for the channel tree (same look on every platform, unlike emoji). */
+const STATUS: Record<string, string> = {
+  micOff: "M2 2l20 20 M9 9v3a3 3 0 0 0 5.1 2.1 M15 9.3V5a3 3 0 0 0-5.9-.8 M17 16.9A7 7 0 0 1 5 12v-2 M19 10v2a7 7 0 0 1-.1 1.2 M12 19v3 M8 22h8",
+  soundOff: "M11 5L6 9H2v6h4l5 4V5z M23 9l-6 6 M17 9l6 6",
+  away: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z",
+  localMute: "M13.7 21a2 2 0 0 1-3.4 0 M18.6 13A17.9 17.9 0 0 1 18 8 M6.3 6.3A5.9 5.9 0 0 0 6 8c0 7-3 9-3 9h14 M18 8a6 6 0 0 0-9.3-5 M2 2l20 20",
+  lock: "M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4",
+  star: "M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z",
+};
+
+export type StatusIconName = keyof typeof STATUS;
+
+export function StatusIcon({ name, title, tone }: { name: StatusIconName; title: string; tone?: "danger" | "muted" | "warn" }) {
+  return (
+    <span className={`status-icon${tone ? ` ${tone}` : ""}`} title={title} aria-label={title}>
+      <Svg d={STATUS[name]} size={13} />
+    </span>
+  );
+}

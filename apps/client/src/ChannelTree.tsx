@@ -1,6 +1,6 @@
 import { codecLabel, parseSpacer } from "./api";
 import { SpacerLine } from "./Dialogs";
-import { IconView } from "./icons";
+import { IconView, StatusIcon } from "./icons";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
 
 interface Props {
@@ -63,7 +63,7 @@ export function ChannelTree(p: Props) {
           {spacer ? (
             <>
               <SpacerLine align={spacer.align} text={spacer.text} />
-              {ch.has_password && <span className="badge" title="Passwortgeschützt">🔒</span>}
+              {ch.has_password && <StatusIcon name="lock" title="Passwortgeschützt" tone="muted" />}
             </>
           ) : (
             <>
@@ -74,13 +74,13 @@ export function ChannelTree(p: Props) {
                 />
               </span>
               {ch.has_password && ch.icon !== "Default" && (
-                <span className="badge" title="Passwortgeschützt">🔒</span>
+                <StatusIcon name="lock" title="Passwortgeschützt" tone="muted" />
               )}
               <span className="name">{ch.name}</span>
               {ch.topic && <span className="topic">{ch.topic}</span>}
             </>
           )}
-          {ch.id === p.snap.default_channel && <span className="badge" title="Standardkanal für neue Nutzer">★</span>}
+          {ch.id === p.snap.default_channel && <StatusIcon name="star" title="Standardkanal für neue Nutzer" tone="warn" />}
         </div>
         {clients.length > 0 && (
           <ul>
@@ -101,10 +101,10 @@ export function ChannelTree(p: Props) {
                   <span className={c.away !== null ? "name away" : "name"} title={c.away ? `Abwesend: ${c.away}` : undefined}>
                     {c.nickname}
                   </span>
-                  {c.away !== null && <span className="badge" title={c.away || "Abwesend"}>🌙</span>}
-                  {p.localMutes.includes(c.uid) && <span className="badge" title="Von dir lokal stummgeschaltet">🔕</span>}
-                  {c.muted && <span className="badge" title="Mikrofon aus">🎙̸</span>}
-                  {c.deafened && <span className="badge" title="Ton aus">🔇</span>}
+                  {c.away !== null && <StatusIcon name="away" title={c.away ? `Abwesend: ${c.away}` : "Abwesend"} tone="muted" />}
+                  {p.localMutes.includes(c.uid) && <StatusIcon name="localMute" title="Von dir lokal stummgeschaltet" tone="muted" />}
+                  {c.muted && <StatusIcon name="micOff" title="Mikrofon aus" tone="danger" />}
+                  {c.deafened && <StatusIcon name="soundOff" title="Ton aus" tone="danger" />}
                   <span className="group">{p.groupName(c.group)}</span>
                 </div>
               </li>
@@ -131,7 +131,7 @@ export function ChannelTree(p: Props) {
           <IconView icon={p.snap.server_icon} fallback="server" />
         </span>
         <span className="name">{p.snap.server_name}</span>
-        {p.snap.has_password && <span className="badge" title="Privater Server">🔒</span>}
+        {p.snap.has_password && <StatusIcon name="lock" title="Privater Server" tone="muted" />}
       </div>
       <ul>{(children.get(null) ?? []).sort(byOrder).map((ch) => renderChannel(ch, 0))}</ul>
     </div>
