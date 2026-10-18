@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { PERMISSIONS, permissionBits, type ClientMsg, type GroupView, type PrivilegeKeyInfo, type Snapshot } from "./api";
 import { Modal } from "./Dialogs";
+import { CopyButton } from "./CopyButton";
 
 const date = (secs: number) =>
   secs ? new Date(secs * 1000).toLocaleDateString([], { dateStyle: "short" }) : "–";
@@ -154,7 +155,6 @@ function KeysTab(p: {
   const choices = p.snap.groups.filter((g) => g.assignable && g.id !== 3);
   const [group, setGroup] = useState<number>(choices[0]?.id ?? 0);
   const [description, setDescription] = useState("");
-  const [copied, setCopied] = useState(false);
   const groupName = (id: number) => p.snap.groups.find((g) => g.id === id)?.name ?? `#${id}`;
 
   return (
@@ -181,7 +181,6 @@ function KeysTab(p: {
           className="primary"
           disabled={!group}
           onClick={() => {
-            setCopied(false);
             p.onSend({ CreatePrivilegeKey: { group, description } });
             setDescription("");
           }}
@@ -192,12 +191,7 @@ function KeysTab(p: {
       {p.createdKey && (
         <div className="created-key">
           <span className="mono">{p.createdKey}</span>
-          <button
-            className="small"
-            onClick={() => navigator.clipboard.writeText(p.createdKey!).then(() => setCopied(true))}
-          >
-            {copied ? "Kopiert" : "Kopieren"}
-          </button>
+          <CopyButton text={p.createdKey} />
         </div>
       )}
       {p.keys === null ? (

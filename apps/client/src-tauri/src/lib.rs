@@ -1093,6 +1093,14 @@ fn set_local_mute(app: AppState, client: ClientId, uid: String, muted: bool) {
     app.save_settings_file();
 }
 
+/// Copies text to the system clipboard (the web clipboard API is blocked in
+/// the Linux webview).
+#[tauri::command]
+fn copy_text(handle: AppHandle, text: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    handle.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
 /// Opens a chat link in the default browser. Only web links: a link must not
 /// be able to start programs or open local files.
 #[tauri::command]
@@ -1242,6 +1250,7 @@ pub fn run() {
     }
     builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|tauri_app| {
             let app = Arc::new(App::new(tauri_app.handle().clone())?);
             tauri_app.manage(app.clone());
@@ -1284,6 +1293,7 @@ pub fn run() {
             request_icon,
             set_local_mute,
             open_link,
+            copy_text,
             audio_preview
         ])
         .run(tauri::generate_context!())

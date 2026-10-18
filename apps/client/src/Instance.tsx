@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import type { ClientMsg, InstanceSettings, VServerInfo, VServerQuota } from "./api";
 import { Modal } from "./Dialogs";
+import { CopyButton } from "./CopyButton";
 
 const DEFAULT_QUOTA: VServerQuota = {
   max_clients: 32,
@@ -184,9 +185,7 @@ function VServerEditor(p: {
         <div className="created-key">
           <span>Admin-Schlüssel:</span>
           <span className="mono">{p.createdKey}</span>
-          <button className="small" onClick={() => navigator.clipboard.writeText(p.createdKey!)}>
-            Kopieren
-          </button>
+          <CopyButton text={p.createdKey} />
         </div>
       )}
       {v && (

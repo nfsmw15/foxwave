@@ -319,6 +319,7 @@ export const api = {
   setLocalMute: (client: number, uid: string, muted: boolean) =>
     invoke<void>("set_local_mute", { client, uid, muted }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
+  copyText: (text: string) => invoke<void>("copy_text", { text }),
   setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
   setEchoTest: (on: boolean) => invoke<void>("set_echo_test", { on }),
 };
