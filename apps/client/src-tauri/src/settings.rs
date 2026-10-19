@@ -54,6 +54,8 @@ pub struct Settings {
     pub local_mutes: HashSet<String>,
     /// Profile sent to every server we connect to.
     pub profile: Profile,
+    /// Hear the servers in background tabs (we only ever talk in the front one).
+    pub hear_background: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -94,6 +96,7 @@ impl Default for Settings {
             close_to_tray: true,
             local_mutes: HashSet::new(),
             profile: Profile::default(),
+            hear_background: true,
         }
     }
 }

@@ -7,6 +7,7 @@ import {
   type BanInfo,
   type Bookmark,
   type ConnectionState,
+  type TabInfo,
   type PrivilegeKeyInfo,
   type InviteInfo,
   type InviteLink,
@@ -36,6 +37,7 @@ import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
+import { ServerTabs } from "./ServerTabs";
 import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
 import { ProfileEditDialog, ProfileViewDialog } from "./Profile";
 import { GroupsDialog } from "./Groups";
@@ -112,16 +114,54 @@ interface Toast extends Notice {
   id: number;
 }
 
+/** Everything that belongs to one server tab. */
+interface TabData {
+  snap: Snapshot;
+  chats: Record<string, ChatLine[]>;
+  unread: Record<string, number>;
+  mentioned: Set<string>;
+  /** The open chat tab ("server", "channel", "pm:<id>"). */
+  chatTab: string;
+  connection: ConnectionState;
+}
+
+const EMPTY_TAB: TabData = {
+  snap: EMPTY,
+  chats: {},
+  unread: {},
+  mentioned: new Set(),
+  chatTab: "server",
+  connection: { state: "disconnected" },
+};
+
+type Update<T> = T | ((old: T) => T);
+const apply = <T,>(u: Update<T>, old: T): T => (typeof u === "function" ? (u as (o: T) => T)(old) : u);
+
 export default function App() {
-  const [snap, setSnap] = useState<Snapshot>(EMPTY);
+  const [tabData, setTabData] = useState<Record<number, TabData>>({});
+  const [tabList, setTabList] = useState<TabInfo[]>([]);
+  const [focusedTab, setFocusedTab] = useState(1);
+  const tabDataRef = useRef(tabData);
+  tabDataRef.current = tabData;
+  const focusedRef = useRef(focusedTab);
+  focusedRef.current = focusedTab;
+  // The rest of the UI works on the tab in front.
+  const { snap, chats, unread, mentioned, chatTab: tab, connection } = tabData[focusedTab] ?? EMPTY_TAB;
+
+  const updateTab = useCallback(
+    (id: number, f: (t: TabData) => TabData) => setTabData((all) => ({ ...all, [id]: f(all[id] ?? EMPTY_TAB) })),
+    [],
+  );
+  const updateFocused = (f: (t: TabData) => TabData) => updateTab(focusedRef.current, f);
+  const setChats = (u: Update<Record<string, ChatLine[]>>) => updateFocused((t) => ({ ...t, chats: apply(u, t.chats) }));
+  const setUnread = (u: Update<Record<string, number>>) => updateFocused((t) => ({ ...t, unread: apply(u, t.unread) }));
+  const setMentioned = (u: Update<Set<string>>) => updateFocused((t) => ({ ...t, mentioned: apply(u, t.mentioned) }));
+  const setTab = (key: string) => updateFocused((t) => ({ ...t, chatTab: key }));
+
   const [settings, setSettings] = useState<Settings | null>(null);
   const [speaking, setSpeaking] = useState<Set<number>>(new Set());
   const [level, setLevel] = useState(-100);
   const [pttDown, setPttDown] = useState(false);
-  const [chats, setChats] = useState<Record<string, ChatLine[]>>({});
-  const [unread, setUnread] = useState<Record<string, number>>({});
-  const [mentioned, setMentioned] = useState<Set<string>>(new Set());
-  const [tab, setTab] = useState("server");
   const [dialog, setDialog] = useState<Dialog>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -137,7 +177,6 @@ export default function App() {
   const [profileInfo, setProfileInfo] = useState<{ client: number; about: string; connected_secs: number } | null>(
     null,
   );
-  const [connection, setConnection] = useState<ConnectionState>({ state: "disconnected" });
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
   /** Favorite we connected through, and its channel to join once connected. */
@@ -148,12 +187,7 @@ export default function App() {
   const [vserverKey, setVserverKey] = useState<{ id: number; key: string } | null>(null);
   const [instanceAdmins, setInstanceAdmins] = useState<InstanceAdminInfo[]>([]);
   const [instanceKey, setInstanceKey] = useState<string | null>(null);
-  const connectionRef = useRef<ConnectionState>({ state: "disconnected" });
 
-  const snapRef = useRef(snap);
-  snapRef.current = snap;
-  const tabRef = useRef(tab);
-  tabRef.current = tab;
 
   const toast = useCallback((n: Notice) => {
     const id = Date.now() + Math.random();
@@ -161,10 +195,20 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
   }, []);
 
-  const addChat = useCallback((key: string, line: ChatLine) => {
-    setChats((c) => ({ ...c, [key]: [...(c[key] ?? []), line].slice(-500) }));
-    if (key !== tabRef.current) setUnread((u) => ({ ...u, [key]: (u[key] ?? 0) + 1 }));
-  }, []);
+  /** A chat line for a tab; counts as unread unless it is the open chat of the tab in front. */
+  const addChat = useCallback(
+    (tabId: number, key: string, line: ChatLine, mention: boolean) =>
+      updateTab(tabId, (t) => {
+        const seen = tabId === focusedRef.current && key === t.chatTab;
+        return {
+          ...t,
+          chats: { ...t.chats, [key]: [...(t.chats[key] ?? []), line].slice(-500) },
+          unread: seen ? t.unread : { ...t.unread, [key]: (t.unread[key] ?? 0) + 1 },
+          mentioned: mention && !seen ? new Set(t.mentioned).add(key) : t.mentioned,
+        };
+      }),
+    [updateTab],
+  );
 
   /** Local history only for private chats (by the peer's identity); server
    * and channel chat history comes from the server. */
@@ -178,22 +222,42 @@ export default function App() {
     let off: (() => void) | undefined;
     let cancelled = false;
     subscribe({
-      snapshot: setSnap,
-      chat: (c: ChatEvent) => {
-        const s = snapRef.current;
+      snapshot: (tabId, s) => updateTab(tabId, (t) => ({ ...t, snap: s })),
+      tabs: (ev) => {
+        setTabList(ev.tabs);
+        setTabData((all) => {
+          const keep: Record<number, TabData> = {};
+          for (const t of ev.tabs) if (all[t.id]) keep[t.id] = all[t.id];
+          return keep;
+        });
+        if (ev.focused !== focusedRef.current) {
+          focusedRef.current = ev.focused;
+          setFocusedTab(ev.focused);
+          setSelectedChannel(null);
+          setSpeaking(new Set());
+          setPing(null);
+          // The open chat of the tab we switch to counts as read now.
+          updateTab(ev.focused, (t) => {
+            const unread = { ...t.unread, [t.chatTab]: 0 };
+            const mentioned = new Set(t.mentioned);
+            mentioned.delete(t.chatTab);
+            return { ...t, unread, mentioned };
+          });
+          api.tabSnapshot(ev.focused).then((s) => updateTab(ev.focused, (t) => ({ ...t, snap: s })), () => {});
+        }
+      },
+      chat: (tabId, c: ChatEvent) => {
+        const s = (tabDataRef.current[tabId] ?? EMPTY_TAB).snap;
         const key = chatKey(c.target, c.from, s.my_id);
+        let mention = false;
         if (!c.system && c.from !== s.my_id) {
           const myName = s.clients.find((x) => x.id === s.my_id)?.nickname ?? "";
-          if (mentions(c.text, myName)) {
-            sounds.mention();
-            if (key !== tabRef.current) setMentioned((m) => new Set(m).add(key));
-          } else {
-            sounds.message();
-          }
+          mention = mentions(c.text, myName);
+          (mention ? sounds.mention : sounds.message)();
         }
         const scope = historyScope(key, s);
         if (scope && !c.system && s.address) appendHistory(s.address, scope, c);
-        addChat(key, { ...c });
+        addChat(tabId, key, { ...c }, mention);
       },
       notice: toast,
       speaking: (ids) => setSpeaking(new Set(ids)),
@@ -205,13 +269,12 @@ export default function App() {
       iconUploaded,
       keys: setKeys,
       keyCreated: setCreatedKey,
-      connection: (c) => {
-        const prev = connectionRef.current;
+      connection: (tabId, c) => {
+        const prev = (tabDataRef.current[tabId] ?? EMPTY_TAB).connection;
         if (c.state === "reconnecting" && prev.state === "connected") sounds.connectionLost();
         if (c.state === "connected" && prev.state === "reconnecting") sounds.connected();
-        connectionRef.current = c;
-        setConnection(c);
-        if (c.state !== "connected") setPing(null);
+        updateTab(tabId, (t) => ({ ...t, connection: c }));
+        if (tabId === focusedRef.current && c.state !== "connected") setPing(null);
       },
       ping: setPing,
       vservers: (v) => {
@@ -220,8 +283,8 @@ export default function App() {
         setInstanceAdmins(v.admins);
       },
       instanceKey: setInstanceKey,
-      history: ({ channel, entries }) => {
-        const s = snapRef.current;
+      history: (tabId, { channel, entries }) => {
+        const s = (tabDataRef.current[tabId] ?? EMPTY_TAB).snap;
         const myUid = s.clients.find((c) => c.id === s.my_id)?.uid;
         const key = channel === null ? "server" : "channel";
         const lines: ChatLine[] = entries.map((e) => ({
@@ -236,9 +299,12 @@ export default function App() {
         }));
         // The server chat keeps lines that arrived meanwhile (e.g. the welcome
         // text); a channel's tab starts fresh with that channel's history.
-        setChats((c) => ({
-          ...c,
-          [key]: channel === null ? [...lines, ...(c.server ?? []).filter((l) => !l.old)] : lines,
+        updateTab(tabId, (t) => ({
+          ...t,
+          chats: {
+            ...t.chats,
+            [key]: channel === null ? [...lines, ...(t.chats.server ?? []).filter((l) => !l.old)] : lines,
+          },
         }));
       },
       vserverKey: setVserverKey,
@@ -262,7 +328,10 @@ export default function App() {
       .bootstrap()
       .then((b) => {
         setSettings(b.settings);
-        setSnap(b.snapshot);
+        setTabList(b.tabs.tabs);
+        focusedRef.current = b.tabs.focused;
+        setFocusedTab(b.tabs.focused);
+        updateTab(b.tabs.focused, (t) => ({ ...t, snap: b.snapshot }));
         return takeLink().then((link) => {
           if (link) setDialog({ kind: "connect", link });
           else if (!b.snapshot.connected) setDialog({ kind: "connect" });
@@ -273,7 +342,7 @@ export default function App() {
       cancelled = true;
       off?.();
     };
-  }, [addChat, toast]);
+  }, [addChat, toast, updateTab]);
 
   useEffect(() => {
     if (settings) configureSounds(settings.sounds_enabled, settings.sounds_volume);
@@ -283,7 +352,7 @@ export default function App() {
   useEffect(() => {
     const prev = prevSnap.current;
     prevSnap.current = snap;
-    if (!prev.connected || !snap.connected || prev.my_id !== snap.my_id) return;
+    if (!prev.connected || !snap.connected || prev.my_id !== snap.my_id || prev.address !== snap.address) return;
     const myChannel = (s: Snapshot) => s.clients.find((c) => c.id === s.my_id)?.channel;
     const channel = myChannel(snap);
     if (channel === undefined || channel !== myChannel(prev)) return;
@@ -426,7 +495,7 @@ export default function App() {
       items.push({
         label: muted ? "Lokal wieder hören" : "Lokal stummschalten",
         action: () => {
-          run(api.setLocalMute(c.id, c.uid, !muted));
+          run(api.setLocalMute(c.uid, !muted));
           if (settings)
             setSettings({
               ...settings,
@@ -571,7 +640,8 @@ export default function App() {
   const connectBookmark = async (b: Bookmark) => {
     setDialog(null);
     try {
-      await api.connect(b.address, b.nickname, b.password ?? null);
+      // A connected tab stays; the favorite opens next to it.
+      await api.connect(b.address, b.nickname, b.password ?? null, null, snap.connected);
       afterConnect(b);
     } catch (e) {
       const text = errorText(e);
@@ -625,6 +695,14 @@ export default function App() {
   const groupName = (id: number) => snap.groups.find((g) => g.id === id)?.name ?? "";
   const transmitting = speaking.has(snap.my_id);
 
+  /** An empty tab in front, then the connect dialog for it. */
+  const newServerTab = () =>
+    run(
+      api.newTab().then(() => {
+        setDialog({ kind: "connect" });
+      }),
+    );
+
   const bookmarkCurrent = () => {
     if (!settings || !snap.connected) return;
     const name = snap.server_name || snap.address;
@@ -645,7 +723,13 @@ export default function App() {
       label: "Verbindung",
       items: [
         { label: "Verbinden …", action: () => setDialog({ kind: "connect" }) },
+        { label: "Neuer Server-Tab", action: newServerTab },
         { label: "Trennen", disabled: !snap.connected, action: () => run(api.disconnect()) },
+        {
+          label: "Tab schließen",
+          disabled: tabList.length <= 1 && !snap.connected,
+          action: () => run(api.closeTab(focusedTab)),
+        },
         { separator: true },
         { label: "Beenden", action: () => run(api.quit()) },
       ],
@@ -779,6 +863,16 @@ export default function App() {
         <ToolButton icon="settings" label="Einstellungen" onClick={() => setDialog({ kind: "settings" })} />
       </header>
 
+      {(tabList.length > 1 || snap.connected) && (
+        <ServerTabs
+          tabs={tabList}
+          focused={focusedTab}
+          unread={(id) => Object.values(tabData[id]?.unread ?? {}).reduce((a, b) => a + b, 0)}
+          onFocus={(id) => run(api.focusTab(id))}
+          onClose={(id) => run(api.closeTab(id))}
+          onNew={newServerTab}
+        />
+      )}
       <main className="main">
         <section className="tree-pane">
           {snap.connected ? (
@@ -867,6 +961,7 @@ export default function App() {
       {dialog?.kind === "connect" && settings && (
         <ConnectDialog
           key={JSON.stringify([dialog.link, dialog.bookmark?.fingerprint])}
+          currentConnected={snap.connected}
           link={dialog.link ?? null}
           bookmark={dialog.bookmark}
           settings={settings}
@@ -998,7 +1093,7 @@ export default function App() {
           client={dialog.client}
           initial={settings.user_volumes[dialog.client.uid] ?? 1}
           onChange={(v) => {
-            run(api.setUserVolume(dialog.client.id, dialog.client.uid, v));
+            run(api.setUserVolume(dialog.client.uid, v));
             setSettings({ ...settings, user_volumes: { ...settings.user_volumes, [dialog.client.uid]: v } });
           }}
           onClose={() => setDialog(null)}

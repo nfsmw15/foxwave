@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use voicechat_client_core::protocol::*;
 use voicechat_client_core::{RecvStream, Session};
 
-use crate::{App, AppState};
+use crate::{App, AppState, TabId};
 
 /// Larger images are offered for saving instead of being shown.
 pub const MAX_INLINE_IMAGE: u64 = 8 * 1024 * 1024;
@@ -30,6 +30,8 @@ enum Destination {
 }
 
 struct PendingUpload {
+    /// The tab (server) the file was announced to.
+    tab: TabId,
     path: PathBuf,
     name: String,
     size: u64,
@@ -64,14 +66,13 @@ pub struct Transfers {
 }
 
 impl Transfers {
-    /// Forgets everything tied to the current connection.
-    pub fn reset(&self) {
-        self.upload.lock().unwrap().take();
-        self.downloads.lock().unwrap().clear();
-    }
-
-    pub fn cancel_upload(&self) {
-        self.upload.lock().unwrap().take();
+    /// Forgets an upload announced in this tab (its connection ended, or
+    /// the server refused).
+    pub fn reset(&self, tab: TabId) {
+        let mut upload = self.upload.lock().unwrap();
+        if upload.as_ref().is_some_and(|u| u.tab == tab) {
+            *upload = None;
+        }
     }
 }
 
@@ -135,6 +136,7 @@ pub async fn share_file(app: AppState<'_>, target: TextTarget, path: Option<Stri
     }
     let name = file_name_of(&path);
     *app.transfers.upload.lock().unwrap() = Some(PendingUpload {
+        tab: app.focused(),
         path,
         name: name.clone(),
         size: meta.len(),
@@ -147,9 +149,14 @@ pub async fn share_file(app: AppState<'_>, target: TextTarget, path: Option<Stri
 }
 
 /// The server accepted the announced upload: send it.
-pub fn start_upload(app: Arc<App>, session: Session, token: u64) {
-    let Some(upload) = app.transfers.upload.lock().unwrap().take() else {
-        return;
+pub fn start_upload(app: Arc<App>, tab: TabId, session: Session, token: u64) {
+    let upload = {
+        let mut pending = app.transfers.upload.lock().unwrap();
+        // Only the server the file was announced to gets it.
+        if pending.as_ref().is_none_or(|u| u.tab != tab) {
+            return;
+        }
+        pending.take().expect("checked above")
     };
     tauri::async_runtime::spawn(async move {
         let progress = |sent: u64, done: bool| UploadProgress {

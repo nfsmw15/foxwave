@@ -1190,3 +1190,69 @@ a.link {
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+
+/* Server tabs */
+.server-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 4px 8px 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.server-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.server-tab.active {
+  background: var(--panel-2);
+  color: var(--text);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.server-tab .icon {
+  display: inline-flex;
+}
+.server-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.server-tab .unread {
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+}
+.server-tab-close {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  color: var(--muted);
+  line-height: 1;
+}
+.server-tab-close:hover {
+  color: var(--text);
+}
+.server-tab-new {
+  border: none;
+  background: none;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: 16px;
+}
+.server-tab-new:hover {
+  color: var(--text);
+}

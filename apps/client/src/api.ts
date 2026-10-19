@@ -298,6 +298,27 @@ export interface Settings {
   close_to_tray: boolean;
   local_mutes: string[];
   profile: Profile;
+  /** Hear servers in background tabs (talking is only ever in the front one). */
+  hear_background: boolean;
+}
+
+/** An event that belongs to one server tab. */
+interface TabPayload<T> {
+  tab: number;
+  data: T;
+}
+
+export interface TabInfo {
+  id: number;
+  title: string;
+  connection: ConnectionState;
+  server_icon: Icon;
+}
+
+export interface TabsEvent {
+  tabs: TabInfo[];
+  /** The tab in front: the one we talk in. */
+  focused: number;
 }
 
 export type ConnectionState =
@@ -405,7 +426,11 @@ export const FINGERPRINT_MISMATCH = "FINGERPRINT_MISMATCH:";
 export const NEW_SERVER = "NEW_SERVER:";
 
 export const api = {
-  bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot }>("bootstrap"),
+  bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot; tabs: TabsEvent }>("bootstrap"),
+  newTab: () => invoke<number>("new_tab"),
+  focusTab: (tab: number) => invoke<void>("focus_tab", { tab }),
+  closeTab: (tab: number) => invoke<void>("close_tab", { tab }),
+  tabSnapshot: (tab: number) => invoke<Snapshot>("tab_snapshot", { tab }),
   listDevices: () => invoke<{ inputs: Device[]; outputs: Device[] }>("list_devices"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   connect: (
@@ -413,6 +438,7 @@ export const api = {
     nickname: string,
     password: string | null,
     link: { fingerprint: string | null; invite: string | null } | null = null,
+    newTab = false,
   ) =>
     invoke<void>("connect_server", {
       address,
@@ -420,6 +446,7 @@ export const api = {
       password,
       fingerprint: link?.fingerprint ?? null,
       invite: link?.invite ?? null,
+      newTab,
     }),
   parseLink: (text: string) => invoke<InviteLink | null>("parse_link", { text }),
   takeInviteLink: () => invoke<string | null>("take_invite_link"),
@@ -433,13 +460,11 @@ export const api = {
   send: (msg: ClientMsg) => invoke<void>("send", { msg }),
   setVoiceState: (muted: boolean, deafened: boolean) => invoke<void>("set_voice_state", { muted, deafened }),
   setPtt: (pressed: boolean) => invoke<void>("set_ptt", { pressed }),
-  setUserVolume: (client: number, uid: string, volume: number) =>
-    invoke<void>("set_user_volume", { client, uid, volume }),
+  setUserVolume: (uid: string, volume: number) => invoke<void>("set_user_volume", { uid, volume }),
   audioPreview: (on: boolean) => invoke<void>("audio_preview", { on }),
   requestIcon: (id: string) => invoke<string | null>("request_icon", { id }),
   requestAvatar: (id: string) => invoke<string | null>("request_avatar", { id }),
-  setLocalMute: (client: number, uid: string, muted: boolean) =>
-    invoke<void>("set_local_mute", { client, uid, muted }),
+  setLocalMute: (uid: string, muted: boolean) => invoke<void>("set_local_mute", { uid, muted }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   quit: () => invoke<void>("quit_app"),
@@ -448,8 +473,9 @@ export const api = {
 };
 
 export interface Handlers {
-  snapshot: (s: Snapshot) => void;
-  chat: (c: ChatEvent) => void;
+  snapshot: (tab: number, s: Snapshot) => void;
+  chat: (tab: number, c: ChatEvent) => void;
+  tabs: (t: TabsEvent) => void;
   notice: (n: Notice) => void;
   speaking: (ids: number[]) => void;
   level: (db: number) => void;
@@ -460,12 +486,12 @@ export interface Handlers {
   iconUploaded: (id: string) => void;
   keys: (keys: PrivilegeKeyInfo[]) => void;
   keyCreated: (key: string) => void;
-  connection: (state: ConnectionState) => void;
+  connection: (tab: number, state: ConnectionState) => void;
   ping: (ms: number) => void;
   poke: (p: { from: number; from_name: string; message: string }) => void;
   vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }) => void;
   instanceKey: (key: string) => void;
-  history: (h: { channel: number | null; entries: HistoryEntry[] }) => void;
+  history: (tab: number, h: { channel: number | null; entries: HistoryEntry[] }) => void;
   vserverKey: (k: { id: number; key: string }) => void;
   invites: (list: InviteInfo[]) => void;
   inviteCreated: (token: string) => void;
@@ -478,8 +504,9 @@ export interface Handlers {
 
 export async function subscribe(h: Handlers): Promise<UnlistenFn> {
   const offs = await Promise.all([
-    listen<Snapshot>("snapshot", (e) => h.snapshot(e.payload)),
-    listen<ChatEvent>("chat", (e) => h.chat(e.payload)),
+    listen<TabPayload<Snapshot>>("snapshot", (e) => h.snapshot(e.payload.tab, e.payload.data)),
+    listen<TabPayload<ChatEvent>>("chat", (e) => h.chat(e.payload.tab, e.payload.data)),
+    listen<TabsEvent>("tabs", (e) => h.tabs(e.payload)),
     listen<Notice>("notice", (e) => h.notice(e.payload)),
     listen<number[]>("speaking", (e) => h.speaking(e.payload)),
     listen<number>("level", (e) => h.level(e.payload)),
@@ -490,14 +517,16 @@ export async function subscribe(h: Handlers): Promise<UnlistenFn> {
     listen<string>("icon-uploaded", (e) => h.iconUploaded(e.payload)),
     listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys(e.payload)),
     listen<string>("key-created", (e) => h.keyCreated(e.payload)),
-    listen<ConnectionState>("connection", (e) => h.connection(e.payload)),
+    listen<TabPayload<ConnectionState>>("connection", (e) => h.connection(e.payload.tab, e.payload.data)),
     listen<number>("ping", (e) => h.ping(e.payload)),
     listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke(e.payload)),
     listen<{ vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }>("vservers", (e) =>
       h.vservers(e.payload),
     ),
     listen<string>("instance-key", (e) => h.instanceKey(e.payload)),
-    listen<{ channel: number | null; entries: HistoryEntry[] }>("history", (e) => h.history(e.payload)),
+    listen<TabPayload<{ channel: number | null; entries: HistoryEntry[] }>>("history", (e) =>
+      h.history(e.payload.tab, e.payload.data),
+    ),
     listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
     listen<InviteInfo[]>("invites", (e) => h.invites(e.payload)),
     listen<string>("invite-created", (e) => h.inviteCreated(e.payload)),

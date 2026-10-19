@@ -173,10 +173,13 @@ pub mod sni {
                 ksni::MenuItem::Separator,
                 item("Mikrofon an/aus", |t| app(t).toggle_voice(true)),
                 item("Ton an/aus", |t| app(t).toggle_voice(false)),
-                item("Trennen", |t| app(t).disconnect()),
+                item("Trennen", |t| {
+                    let app = app(t);
+                    app.disconnect(app.focused());
+                }),
                 ksni::MenuItem::Separator,
                 item("Beenden", |t| {
-                    app(t).disconnect();
+                    app(t).disconnect_all();
                     t.handle.exit(0);
                 }),
             ]

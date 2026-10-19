@@ -7,6 +7,8 @@ const isLink = (text: string) => text.trim().toLowerCase().startsWith("voicechat
 export function ConnectDialog(p: {
   /** An invite link to fill in (opened from outside the app). */
   link: InviteLink | null;
+  /** The tab in front already has a connection (offer a new tab then). */
+  currentConnected: boolean;
   /** Favorite whose connection needs confirming a new server's fingerprint. */
   bookmark?: { bookmark: Bookmark; fingerprint: string };
   settings: Settings;
@@ -23,6 +25,7 @@ export function ConnectDialog(p: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
+  const [newTab, setNewTab] = useState(p.currentConnected);
   const [unknown, setUnknown] = useState<string | null>(p.bookmark?.fingerprint ?? null);
   const [link, setLink] = useState<InviteLink | null>(p.link);
 
@@ -51,7 +54,7 @@ export function ConnectDialog(p: {
     setMismatch(null);
     setUnknown(null);
     try {
-      await api.connect(address, nickname, password || null, activeLink);
+      await api.connect(address, nickname, password || null, activeLink, newTab);
       p.onConnected(p.settings.bookmarks.find((b) => b.address === address) ?? null);
     } catch (e) {
       const text = errorText(e);
@@ -141,6 +144,12 @@ export function ConnectDialog(p: {
           onKeyDown={(e) => e.key === "Enter" && valid && !busy && connect()}
         />
       </label>
+      {p.currentConnected && (
+        <label className="check">
+          <input type="checkbox" checked={newTab} onChange={(e) => setNewTab(e.target.checked)} />
+          In neuem Tab öffnen (die bestehende Verbindung bleibt)
+        </label>
+      )}
       {error && <p className="error">{error}</p>}
       {mismatch && (
         <div className="warning">

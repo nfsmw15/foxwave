@@ -240,6 +240,14 @@ export function SettingsDialog(p: {
         <input type="checkbox" checked={s.close_to_tray} onChange={(e) => set("close_to_tray", e.target.checked)} />
         Beim Schließen im Systembereich weiterlaufen (Beenden über das Tray-Symbol)
       </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={s.hear_background}
+          onChange={(e) => set("hear_background", e.target.checked)}
+        />
+        Server in Hintergrund-Tabs weiter hören (gesprochen wird immer nur im Tab vorne)
+      </label>
 
       <div className="grid">
         <label>

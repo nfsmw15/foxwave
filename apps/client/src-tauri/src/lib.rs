@@ -193,6 +193,7 @@ struct Bootstrap {
     settings: Settings,
     uid: String,
     snapshot: Snapshot,
+    tabs: TabsEvent,
 }
 
 struct Active {
@@ -288,6 +289,72 @@ impl Active {
     }
 }
 
+/// Server tabs are numbered from 1; 0 never names a tab.
+pub type TabId = u32;
+
+/// One server tab: its connection (or a reconnect in progress) and state.
+#[derive(Default)]
+struct Tab {
+    active: Option<Active>,
+    /// Set while connected (or reconnecting) by the user's choice.
+    resume: Option<Resume>,
+    /// Bumped whenever the user connects or disconnects in this tab,
+    /// cancelling its reconnect loop.
+    epoch: u64,
+    /// The server removed us on purpose; don't reconnect.
+    kicked: bool,
+    connected_since: Option<Instant>,
+    /// Consecutive short-lived connections; the next backoff starts here.
+    reconnect_streak: u32,
+    /// Microphone state before going away, restored on return.
+    muted_before_away: Option<bool>,
+    connection: ConnectionState,
+}
+
+impl Tab {
+    fn info(&self, id: TabId) -> TabInfo {
+        let title = match (&self.active, &self.resume) {
+            (Some(a), _) if !a.server.name.is_empty() => a.server.name.clone(),
+            (Some(a), _) => a.address.clone(),
+            (None, Some(r)) => r.address.clone(),
+            (None, None) => "Nicht verbunden".into(),
+        };
+        TabInfo {
+            id,
+            title,
+            connection: self.connection.clone(),
+            server_icon: self.active.as_ref().map(|a| a.server.icon.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct TabInfo {
+    id: TabId,
+    title: String,
+    connection: ConnectionState,
+    server_icon: Icon,
+}
+
+#[derive(Clone, Serialize)]
+struct TabsEvent {
+    tabs: Vec<TabInfo>,
+    focused: TabId,
+}
+
+/// An event that belongs to one tab.
+#[derive(Clone, Serialize)]
+struct TabPayload<T> {
+    tab: TabId,
+    data: T,
+}
+
+/// Speakers of all tabs share one audio engine; their ids are kept apart
+/// by putting the tab number in the high bits.
+fn speaker_key(tab: TabId, client: ClientId) -> u32 {
+    ((tab & 0xFFF) << 20) | (client & 0xF_FFFF)
+}
+
 pub struct App {
     handle: AppHandle,
     identity: Identity,
@@ -295,28 +362,28 @@ pub struct App {
     settings: Mutex<Settings>,
     /// Pinned certificate fingerprints by server address.
     known_servers: Mutex<HashMap<String, String>>,
-    conn: Mutex<Option<Active>>,
+    /// Lock order: `tabs`, then `audio`; never the other way round.
+    tabs: Mutex<BTreeMap<TabId, Tab>>,
+    /// The tab in front: the only one we talk in.
+    focused: AtomicU32,
+    next_tab: AtomicU32,
     generation: AtomicU64,
     audio: Mutex<Option<AudioEngine>>,
+    /// Where captured voice goes: the focused tab's session. Read by the
+    /// audio thread, so it never needs the `tabs` lock.
+    voice_target: Arc<Mutex<Option<Session>>>,
+    /// Settings dialog wants the microphone level without a connection.
+    preview: AtomicBool,
     /// Microphone test active; reapplied when the engine restarts.
     loopback: AtomicBool,
-    /// Server echo test active for the current connection.
+    /// Server echo test active in the focused tab.
     echo_test: AtomicBool,
-    speaking: Mutex<HashMap<ClientId, Instant>>,
+    speaking: Mutex<HashMap<(TabId, ClientId), Instant>>,
     /// Custom icons as data URLs, keyed by content hash (valid across servers).
     icons: Mutex<HashMap<String, String>>,
     /// Icons we asked for; anything else a server sends is dropped.
     icon_requests: Mutex<HashSet<String>>,
     avatar_requests: Mutex<HashSet<String>>,
-    /// Set while connected (or reconnecting) by the user's choice.
-    resume: Mutex<Option<Resume>>,
-    /// Bumped whenever the user connects or disconnects, cancelling a running reconnect loop.
-    reconnect_epoch: AtomicU64,
-    /// The server removed us on purpose; don't reconnect.
-    kicked: AtomicBool,
-    connected_since: Mutex<Option<Instant>>,
-    /// Consecutive short-lived connections; the next backoff starts here.
-    reconnect_streak: AtomicU32,
     /// The tray icon exists, so hiding the window on close is safe.
     tray_ok: AtomicBool,
     tray_state: Mutex<tray::TrayState>,
@@ -325,8 +392,6 @@ pub struct App {
     window_focused: AtomicBool,
     /// An invite link that opened the app, until the UI picks it up.
     pending_link: Mutex<Option<String>>,
-    /// Microphone state before going away, restored on return.
-    muted_before_away: Mutex<Option<bool>>,
     transfers: files::Transfers,
 }
 
@@ -343,12 +408,16 @@ struct Resume {
     deafened: bool,
 }
 
-/// Connection state shown in the status bar.
-#[derive(Clone, Serialize)]
+/// Connection state shown in the status bar and on the tab.
+#[derive(Clone, Default, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum ConnectionState {
     Connected,
-    Reconnecting { attempt: u32, delay_secs: u64 },
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+    },
+    #[default]
     Disconnected,
 }
 
@@ -363,6 +432,8 @@ const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 /// A connection must hold this long before the reconnect backoff resets, so
 /// a server that drops us right after connecting can't force a tight loop.
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// Server tabs open at once.
+const MAX_TABS: usize = 16;
 
 /// Cached custom icons at most (each up to ~22 KB as data URL).
 const MAX_CACHED_ICONS: usize = 512;
@@ -411,27 +482,25 @@ impl App {
             dir,
             settings: Mutex::new(settings),
             known_servers: Mutex::new(known_servers),
-            conn: Mutex::new(None),
+            tabs: Mutex::new(BTreeMap::from([(1, Tab::default())])),
+            focused: AtomicU32::new(1),
+            next_tab: AtomicU32::new(2),
             generation: AtomicU64::new(0),
             audio: Mutex::new(None),
+            voice_target: Arc::new(Mutex::new(None)),
+            preview: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
             echo_test: AtomicBool::new(false),
             speaking: Mutex::new(HashMap::new()),
             icons: Mutex::new(HashMap::new()),
             icon_requests: Mutex::new(HashSet::new()),
             avatar_requests: Mutex::new(HashSet::new()),
-            resume: Mutex::new(None),
-            reconnect_epoch: AtomicU64::new(0),
-            kicked: AtomicBool::new(false),
-            connected_since: Mutex::new(None),
-            reconnect_streak: AtomicU32::new(0),
             tray_ok: AtomicBool::new(false),
             tray_state: Mutex::new(tray::TrayState::default()),
             #[cfg(target_os = "linux")]
             sni: Mutex::new(None),
             window_focused: AtomicBool::new(true),
             pending_link: Mutex::new(None),
-            muted_before_away: Mutex::new(None),
             transfers: files::Transfers::default(),
         })
     }
@@ -442,26 +511,56 @@ impl App {
         }
     }
 
+    fn emit_tab<S: Serialize + Clone>(&self, tab: TabId, event: &str, data: S) {
+        self.emit(event, TabPayload { tab, data });
+    }
+
     fn notice(&self, level: &'static str, text: impl Into<String>) {
         self.emit("notice", Notice { level, text: text.into() });
     }
 
-    fn snapshot(&self) -> Snapshot {
-        self.conn
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(Active::snapshot)
-            .unwrap_or_default()
+    fn focused(&self) -> TabId {
+        self.focused.load(Ordering::SeqCst)
     }
 
-    fn emit_snapshot(&self) {
-        let snap = self.snapshot();
-        self.emit("snapshot", snap);
+    /// Runs `f` on a tab's live connection, if it has one.
+    fn with_active<R>(&self, tab: TabId, f: impl FnOnce(&mut Active) -> R) -> Option<R> {
+        self.tabs.lock().unwrap().get_mut(&tab).and_then(|t| t.active.as_mut()).map(f)
     }
 
-    fn system_chat(&self, text: String) {
-        self.emit(
+    fn snapshot(&self, tab: TabId) -> Snapshot {
+        self.with_active(tab, |a| a.snapshot()).unwrap_or_default()
+    }
+
+    fn emit_snapshot(&self, tab: TabId) {
+        let snap = self.snapshot(tab);
+        self.emit_tab(tab, "snapshot", snap);
+    }
+
+    fn tabs_event(&self) -> TabsEvent {
+        let tabs = self.tabs.lock().unwrap();
+        TabsEvent {
+            tabs: tabs.iter().map(|(id, t)| t.info(*id)).collect(),
+            focused: self.focused(),
+        }
+    }
+
+    fn emit_tabs(&self) {
+        let ev = self.tabs_event();
+        self.emit("tabs", ev);
+    }
+
+    fn set_connection(&self, tab: TabId, state: ConnectionState) {
+        if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
+            t.connection = state.clone();
+        }
+        self.emit_tab(tab, "connection", state);
+        self.emit_tabs();
+    }
+
+    fn system_chat(&self, tab: TabId, text: String) {
+        self.emit_tab(
+            tab,
             "chat",
             ChatEvent {
                 target: TextTarget::Server,
@@ -482,45 +581,40 @@ impl App {
         }
     }
 
-    /// (Re)starts the audio engine, sending voice to the current session if any.
-    /// Lock order everywhere is conn -> audio, so `audio` is never held while taking `conn`.
+    /// (Re)starts the audio engine. Voice goes to whatever `voice_target`
+    /// names, so switching tabs never needs a restart.
     fn start_audio(&self) {
         // Release the devices before reopening them.
         let old = self.audio.lock().unwrap().take();
         drop(old);
         let settings = self.settings.lock().unwrap().clone();
-        let (session, me, volumes, codec) = {
-            let conn = self.conn.lock().unwrap();
-            match conn.as_ref() {
-                Some(a) => {
-                    let volumes: Vec<(ClientId, f32)> = a
-                        .clients
-                        .values()
-                        .filter_map(|c| settings.volume_for(&c.uid).map(|v| (c.id, v)))
-                        .collect();
-                    (Some(a.session.clone()), a.clients.get(&a.my_id).cloned(), volumes, a.my_codec())
-                }
-                None => (None, None, Vec::new(), Codec::DEFAULT),
-            }
-        };
+        let volumes: Vec<(u32, f32)> = self
+            .tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(tab, t)| {
+                t.active.iter().flat_map(move |a| {
+                    a.clients.values().map(move |c| (*tab, c.id, c.uid.clone())).collect::<Vec<_>>()
+                })
+            })
+            .filter_map(|(tab, id, uid)| settings.volume_for(&uid).map(|v| (speaker_key(tab, id), v)))
+            .collect();
+        let target = self.voice_target.clone();
         let engine = AudioEngine::start(&settings.audio(), move |frame| {
-            if let Some(s) = &session {
+            if let Some(s) = target.lock().unwrap().as_ref() {
                 let _ = s.send_voice(frame.seq, frame.flags, frame.opus);
             }
         });
         match engine {
             Ok(engine) => {
-                if let Some(me) = me {
-                    engine.set_muted(me.muted);
-                    engine.set_deafened(me.deafened);
+                for (key, v) in volumes {
+                    engine.set_user_volume(key, v);
                 }
-                for (id, v) in volumes {
-                    engine.set_user_volume(id, v);
-                }
-                engine.set_codec(codec.kind == CodecKind::Music, codec.bitrate());
                 engine.set_loopback(self.loopback.load(Ordering::Relaxed));
                 engine.set_echo_test(self.echo_test.load(Ordering::Relaxed));
                 *self.audio.lock().unwrap() = Some(engine);
+                self.apply_focus_to_audio();
             }
             Err(e) => {
                 self.notice("error", format!("Audio konnte nicht gestartet werden: {e:#}"));
@@ -533,19 +627,117 @@ impl App {
         self.speaking.lock().unwrap().clear();
     }
 
+    /// Runs the engine while any tab is connected (or the settings preview
+    /// needs it) and points it at the focused tab.
+    fn sync_audio(&self) {
+        let any = self.tabs.lock().unwrap().values().any(|t| t.active.is_some());
+        let running = self.audio.lock().unwrap().is_some();
+        if (any || self.preview.load(Ordering::Relaxed)) && !running {
+            self.start_audio();
+        } else if !any && running && !self.preview.load(Ordering::Relaxed) {
+            *self.voice_target.lock().unwrap() = None;
+            self.stop_audio();
+        } else {
+            self.apply_focus_to_audio();
+        }
+    }
+
+    /// Microphone, mute state and codec follow the focused tab. Without a
+    /// connection there, nothing is sent.
+    fn apply_focus_to_audio(&self) {
+        let focused = self.focused();
+        let state = self
+            .with_active(focused, |a| {
+                let me = a.clients.get(&a.my_id).cloned();
+                (a.session.clone(), me, a.my_codec())
+            });
+        let (session, muted, deafened, codec) = match state {
+            Some((session, me, codec)) => (
+                Some(session),
+                me.as_ref().is_some_and(|m| m.muted),
+                me.as_ref().is_some_and(|m| m.deafened),
+                codec,
+            ),
+            // Nothing is sent without a session; the meter keeps working.
+            None => (None, false, false, Codec::DEFAULT),
+        };
+        *self.voice_target.lock().unwrap() = session;
+        if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+            audio.set_muted(muted);
+            audio.set_deafened(deafened);
+            audio.set_codec(codec.kind == CodecKind::Music, codec.bitrate());
+        }
+    }
+
+    /// Opens an empty tab and brings it to the front.
+    fn new_tab(&self) -> Result<TabId, String> {
+        let id = {
+            let mut tabs = self.tabs.lock().unwrap();
+            if tabs.len() >= MAX_TABS {
+                return Err(format!("Höchstens {MAX_TABS} Server-Tabs"));
+            }
+            let id = self.next_tab.fetch_add(1, Ordering::SeqCst);
+            tabs.insert(id, Tab::default());
+            id
+        };
+        self.focus_tab(id);
+        Ok(id)
+    }
+
+    /// Brings a tab to the front: from now on we talk there.
+    fn focus_tab(&self, tab: TabId) {
+        if !self.tabs.lock().unwrap().contains_key(&tab) {
+            return;
+        }
+        let old = self.focused.swap(tab, Ordering::SeqCst);
+        if old != tab && self.echo_test.swap(false, Ordering::Relaxed) {
+            // The echo test belongs to the tab we leave.
+            let _ = self.send_to(old, ClientMsg::SetEchoTest { on: false });
+            if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                audio.set_echo_test(false);
+            }
+        }
+        self.apply_focus_to_audio();
+        self.emit_tabs();
+    }
+
+    /// Disconnects and removes a tab; there is always at least one.
+    fn close_tab(&self, tab: TabId) {
+        self.disconnect(tab);
+        let next = {
+            let mut tabs = self.tabs.lock().unwrap();
+            if tabs.len() > 1 {
+                tabs.remove(&tab);
+            }
+            let after = tabs.range(tab..).next().or_else(|| tabs.range(..tab).next_back());
+            after.map(|(id, _)| *id)
+        };
+        if self.focused() == tab || !self.tabs.lock().unwrap().contains_key(&self.focused()) {
+            if let Some(next) = next {
+                self.focus_tab(next);
+            }
+        }
+        self.emit_tabs();
+    }
+
     /// Connects on the user's request; cancels any reconnect in progress.
     async fn connect(
         self: &Arc<Self>,
+        tab: TabId,
         address: String,
         nickname: String,
         password: Option<String>,
         fingerprint: Option<String>,
         invite: Option<String>,
     ) -> Result<(), String> {
-        self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
-        self.reconnect_streak.store(0, Ordering::SeqCst);
-        *self.resume.lock().unwrap() = None;
-        self.drop_connection();
+        {
+            let mut tabs = self.tabs.lock().unwrap();
+            let t = tabs.get_mut(&tab).ok_or("Tab existiert nicht")?;
+            t.epoch += 1;
+            t.reconnect_streak = 0;
+            t.resume = None;
+        }
+        self.drop_connection(tab);
         let address = address.trim().to_string();
         // From an invite link: the expected certificate, if none is pinned yet.
         let fingerprint = fingerprint
@@ -558,23 +750,27 @@ impl App {
             let seen = fetch_fingerprint(&address).await.map_err(|e| format!("{e:#}"))?;
             return Err(format!("NEW_SERVER:{seen}"));
         }
-        self.connect_inner(address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
+        self.connect_inner(tab, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
             .map_err(|f| f.message)?;
-        *self.resume.lock().unwrap() = Some(Resume {
-            address,
-            nickname,
-            password,
-            channel: None,
-            channel_passwords: HashMap::new(),
-            muted: false,
-            deafened: false,
-        });
+        if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
+            t.resume = Some(Resume {
+                address,
+                nickname,
+                password,
+                channel: None,
+                channel_passwords: HashMap::new(),
+                muted: false,
+                deafened: false,
+            });
+        }
+        self.emit_tabs();
         Ok(())
     }
 
     async fn connect_inner(
         self: &Arc<Self>,
+        tab: TabId,
         address: String,
         nickname: String,
         password: Option<String>,
@@ -624,8 +820,6 @@ impl App {
                 fatal: false,
             },
         })?;
-        self.kicked.store(false, Ordering::SeqCst);
-        *self.connected_since.lock().unwrap() = Some(Instant::now());
 
         if newly_pinned {
             let mut known = self.known_servers.lock().unwrap();
@@ -641,34 +835,52 @@ impl App {
         }
         self.save_settings_file();
 
-        self.echo_test.store(false, Ordering::Relaxed);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let w = connected.welcome;
-        *self.conn.lock().unwrap() = Some(Active {
-            generation,
-            session: connected.session,
-            address,
-            server: w.server.clone(),
-            instance_admin: w.instance_admin,
-            my_id: w.your_id,
-            default_channel: w.default_channel,
-            channels: w.channels.into_iter().map(|c| (c.id, c)).collect(),
-            clients: w.clients.into_iter().map(|c| (c.id, c)).collect(),
-            groups: w.groups.into_iter().map(|g| (g.id, g)).collect(),
-        });
-        self.start_audio();
-        self.send_profile(false);
-        self.emit_snapshot();
-        self.emit("connection", ConnectionState::Connected);
+        let installed = {
+            let mut tabs = self.tabs.lock().unwrap();
+            match tabs.get_mut(&tab) {
+                Some(t) => {
+                    t.kicked = false;
+                    t.connected_since = Some(Instant::now());
+                    t.active = Some(Active {
+                        generation,
+                        session: connected.session.clone(),
+                        address,
+                        server: w.server.clone(),
+                        instance_admin: w.instance_admin,
+                        my_id: w.your_id,
+                        default_channel: w.default_channel,
+                        channels: w.channels.into_iter().map(|c| (c.id, c)).collect(),
+                        clients: w.clients.into_iter().map(|c| (c.id, c)).collect(),
+                        groups: w.groups.into_iter().map(|g| (g.id, g)).collect(),
+                    });
+                    true
+                }
+                None => false,
+            }
+        };
+        if !installed {
+            // The tab was closed while we were connecting.
+            connected.session.close();
+            return Err(ConnectFailure {
+                message: "Tab geschlossen".into(),
+                fatal: true,
+            });
+        }
+        self.sync_audio();
+        self.send_profile(tab, false);
+        self.emit_snapshot(tab);
+        self.set_connection(tab, ConnectionState::Connected);
         if !w.server.description.is_empty() {
-            self.system_chat(w.server.description);
+            self.system_chat(tab, w.server.description);
         }
 
         let app = self.clone();
         let mut events = connected.events;
         tauri::async_runtime::spawn(async move {
             while let Some(ev) = events.recv().await {
-                if !app.handle_event(generation, ev) {
+                if !app.handle_event(tab, generation, ev) {
                     break;
                 }
             }
@@ -687,60 +899,95 @@ impl App {
         self.emit("invite-link", ());
     }
 
-    /// Disconnects on the user's request; stops reconnecting.
-    fn disconnect(&self) {
-        self.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
-        *self.resume.lock().unwrap() = None;
-        self.drop_connection();
-        self.emit("connection", ConnectionState::Disconnected);
+    /// Disconnects a tab on the user's request; stops reconnecting.
+    fn disconnect(&self, tab: TabId) {
+        if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
+            t.epoch += 1;
+            t.resume = None;
+        }
+        self.drop_connection(tab);
+        self.set_connection(tab, ConnectionState::Disconnected);
     }
 
-    fn drop_connection(&self) {
+    fn disconnect_all(&self) {
+        let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
+        for tab in ids {
+            self.disconnect(tab);
+        }
+    }
+
+    fn drop_connection(&self, tab: TabId) {
         // Nothing announced to one server may go to another.
-        self.transfers.reset();
-        let old = self.conn.lock().unwrap().take();
+        self.transfers.reset(tab);
+        let old = self.tabs.lock().unwrap().get_mut(&tab).and_then(|t| t.active.take());
         if let Some(a) = old {
             a.session.close();
-            self.stop_audio();
-            self.emit_snapshot();
+            self.speaking.lock().unwrap().retain(|(t, _), _| *t != tab);
+            if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                for id in a.clients.keys() {
+                    audio.remove_speaker(speaker_key(tab, *id));
+                }
+            }
+            self.sync_audio();
+            self.emit_snapshot(tab);
         }
+    }
+
+    fn tab_epoch(&self, tab: TabId) -> Option<u64> {
+        self.tabs.lock().unwrap().get(&tab).map(|t| t.epoch)
     }
 
     /// Retries with growing delays until it works, the user cancels, or the
     /// server refuses for good.
-    async fn reconnect_loop(self: Arc<Self>, epoch: u64) {
-        let mut attempt = self.reconnect_streak.load(Ordering::SeqCst);
+    async fn reconnect_loop(self: Arc<Self>, tab: TabId, epoch: u64) {
+        let mut attempt = self.tabs.lock().unwrap().get(&tab).map_or(0, |t| t.reconnect_streak);
         loop {
             let delay_secs = (1u64 << attempt.min(5)).min(MAX_RECONNECT_DELAY_SECS);
-            self.emit(
-                "connection",
+            self.set_connection(
+                tab,
                 ConnectionState::Reconnecting {
                     attempt: attempt + 1,
                     delay_secs,
                 },
             );
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            let current = || self.reconnect_epoch.load(Ordering::SeqCst) == epoch;
-            let Some(resume) = self.resume.lock().unwrap().clone().filter(|_| current()) else {
+            let current = || self.tab_epoch(tab) == Some(epoch);
+            let resume = self
+                .tabs
+                .lock()
+                .unwrap()
+                .get(&tab)
+                .and_then(|t| t.resume.clone())
+                .filter(|_| current());
+            let Some(resume) = resume else {
                 return;
             };
             match self
-                .connect_inner(resume.address.clone(), resume.nickname.clone(), resume.password.clone(), None, None)
+                .connect_inner(
+                    tab,
+                    resume.address.clone(),
+                    resume.nickname.clone(),
+                    resume.password.clone(),
+                    None,
+                    None,
+                )
                 .await
             {
                 Ok(()) if !current() => {
                     // The user disconnected while we were connecting.
-                    self.drop_connection();
+                    self.drop_connection(tab);
                     return;
                 }
                 Ok(()) => {
-                    self.restore_session(&resume);
+                    self.restore_session(tab, &resume);
                     self.notice("info", "Wieder verbunden");
                     return;
                 }
                 Err(f) if f.fatal => {
-                    *self.resume.lock().unwrap() = None;
-                    self.emit("connection", ConnectionState::Disconnected);
+                    if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
+                        t.resume = None;
+                    }
+                    self.set_connection(tab, ConnectionState::Disconnected);
                     self.notice("error", format!("Neu verbinden nicht möglich: {}", f.message));
                     return;
                 }
@@ -750,65 +997,72 @@ impl App {
     }
 
     /// Back to the previous channel and voice state after reconnecting.
-    fn restore_session(&self, resume: &Resume) {
+    fn restore_session(&self, tab: TabId, resume: &Resume) {
         if let Some(channel) = resume.channel {
             let password = resume.channel_passwords.get(&channel).cloned();
-            let _ = self.send(ClientMsg::JoinChannel { channel, password });
+            let _ = self.send_to(tab, ClientMsg::JoinChannel { channel, password });
         }
         if resume.muted || resume.deafened {
-            let _ = self.set_voice_state(resume.muted, resume.deafened);
+            let _ = self.set_voice_state_in(tab, resume.muted, resume.deafened);
         }
     }
 
     /// Returns false once this connection is gone.
-    fn handle_event(self: &Arc<Self>, generation: u64, ev: Event) -> bool {
+    fn handle_event(self: &Arc<Self>, tab: TabId, generation: u64, ev: Event) -> bool {
         match ev {
             Event::Voice(p) => {
-                let allowed = self
-                    .conn
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|a| a.generation == generation && a.may_speak_to_us(p.from));
-                if !allowed {
+                let focused = tab == self.focused();
+                let hear_background = self.settings.lock().unwrap().hear_background;
+                let allowed = self.with_active(tab, |a| {
+                    a.generation == generation
+                        && a.may_speak_to_us(p.from)
+                        && (focused || (hear_background && !a.clients.get(&a.my_id).is_some_and(|m| m.deafened)))
+                });
+                if allowed != Some(true) {
                     return true;
                 }
                 if let Some(audio) = self.audio.lock().unwrap().as_ref() {
-                    audio.push_packet(p.from, p.seq, p.flags, &p.payload);
+                    audio.push_packet(speaker_key(tab, p.from), p.seq, p.flags, &p.payload);
                 }
                 let mut speaking = self.speaking.lock().unwrap();
                 if p.flags & FLAG_END != 0 {
-                    speaking.remove(&p.from);
+                    speaking.remove(&(tab, p.from));
                 } else {
-                    speaking.insert(p.from, Instant::now());
+                    speaking.insert((tab, p.from), Instant::now());
                 }
                 true
             }
             Event::Disconnected(reason) => {
-                let mut conn = self.conn.lock().unwrap();
-                if conn.as_ref().is_some_and(|a| a.generation == generation) {
-                    *conn = None;
-                    drop(conn);
-                    self.stop_audio();
-                    self.emit_snapshot();
-                    let kicked = self.kicked.swap(false, Ordering::SeqCst);
-                    let stable = self
-                        .connected_since
-                        .lock()
-                        .unwrap()
-                        .is_some_and(|t| t.elapsed() >= STABLE_CONNECTION);
-                    if stable {
-                        self.reconnect_streak.store(0, Ordering::SeqCst);
-                    } else {
-                        self.reconnect_streak.fetch_add(1, Ordering::SeqCst);
+                let lost = {
+                    let mut tabs = self.tabs.lock().unwrap();
+                    match tabs.get_mut(&tab) {
+                        Some(t) if t.active.as_ref().is_some_and(|a| a.generation == generation) => {
+                            t.active = None;
+                            let kicked = std::mem::take(&mut t.kicked);
+                            let stable = t.connected_since.is_some_and(|s| s.elapsed() >= STABLE_CONNECTION);
+                            if stable {
+                                t.reconnect_streak = 0;
+                            } else {
+                                t.reconnect_streak += 1;
+                            }
+                            let resume = !kicked && t.resume.is_some();
+                            if !resume {
+                                t.resume = None;
+                            }
+                            Some((kicked, resume, t.epoch))
+                        }
+                        _ => None,
                     }
-                    if !kicked && self.resume.lock().unwrap().is_some() {
+                };
+                if let Some((kicked, resume, epoch)) = lost {
+                    self.speaking.lock().unwrap().retain(|(t, _), _| *t != tab);
+                    self.sync_audio();
+                    self.emit_snapshot(tab);
+                    if resume {
                         self.notice("error", format!("Verbindung verloren ({reason}), verbinde neu …"));
-                        let epoch = self.reconnect_epoch.load(Ordering::SeqCst);
-                        tauri::async_runtime::spawn(self.clone().reconnect_loop(epoch));
+                        tauri::async_runtime::spawn(self.clone().reconnect_loop(tab, epoch));
                     } else {
-                        *self.resume.lock().unwrap() = None;
-                        self.emit("connection", ConnectionState::Disconnected);
+                        self.set_connection(tab, ConnectionState::Disconnected);
                         if !kicked {
                             self.notice("error", format!("Verbindung getrennt: {reason}"));
                         }
@@ -816,7 +1070,7 @@ impl App {
                 }
                 false
             }
-            Event::Message(msg) => self.handle_message(generation, msg),
+            Event::Message(msg) => self.handle_message(tab, generation, msg),
             Event::File { id, size, stream } => {
                 files::receive(self.clone(), id, size, stream);
                 true
@@ -824,12 +1078,23 @@ impl App {
         }
     }
 
-    fn handle_message(&self, generation: u64, msg: ServerMsg) -> bool {
-        let mut conn = self.conn.lock().unwrap();
-        let Some(a) = conn.as_mut().filter(|a| a.generation == generation) else {
+    fn handle_message(&self, tab: TabId, generation: u64, msg: ServerMsg) -> bool {
+        let focused = tab == self.focused();
+        let mut tabs = self.tabs.lock().unwrap();
+        let Some(Tab {
+            active: Some(a),
+            resume,
+            kicked,
+            ..
+        }) = tabs.get_mut(&tab)
+        else {
             return false;
         };
+        if a.generation != generation {
+            return false;
+        }
         let mut changed = true;
+        let mut tabs_changed = false;
         match msg {
             ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => {
                 a.channels.insert(c.id, c);
@@ -840,20 +1105,20 @@ impl App {
             ServerMsg::ClientJoined(c) => {
                 let volume = self.settings.lock().unwrap().volume_for(&c.uid);
                 if let (Some(v), Some(audio)) = (volume, self.audio.lock().unwrap().as_ref()) {
-                    audio.set_user_volume(c.id, v);
+                    audio.set_user_volume(speaker_key(tab, c.id), v);
                 }
-                self.system_chat(format!("{} hat den Server betreten", c.nickname));
+                self.system_chat(tab, format!("{} hat den Server betreten", c.nickname));
                 a.clients.insert(c.id, c);
             }
             ServerMsg::ClientUpdated(c) if c.id == a.my_id => {
-                if let Some(r) = self.resume.lock().unwrap().as_mut() {
+                if let Some(r) = resume.as_mut() {
                     r.channel = Some(c.channel);
                     r.muted = c.muted;
                     r.deafened = c.deafened;
                 }
                 if let Some(audio) = self.audio.lock().unwrap().as_ref() {
                     if a.clients.get(&c.id).is_some_and(|old| old.channel != c.channel) {
-                        audio.remove_speaker(c.id);
+                        audio.remove_speaker(speaker_key(tab, c.id));
                     }
                 }
                 a.clients.insert(c.id, c);
@@ -862,7 +1127,7 @@ impl App {
                 if let Some(old) = a.clients.get(&c.id) {
                     if old.channel != c.channel {
                         if let Some(audio) = self.audio.lock().unwrap().as_ref() {
-                            audio.remove_speaker(c.id);
+                            audio.remove_speaker(speaker_key(tab, c.id));
                         }
                     }
                 }
@@ -875,12 +1140,12 @@ impl App {
                         LeaveReason::Banned => "wurde gebannt",
                         LeaveReason::Disconnected => "hat den Server verlassen",
                     };
-                    self.system_chat(format!("{} {how}", c.nickname));
+                    self.system_chat(tab, format!("{} {how}", c.nickname));
                 }
                 if let Some(audio) = self.audio.lock().unwrap().as_ref() {
-                    audio.remove_speaker(id);
+                    audio.remove_speaker(speaker_key(tab, id));
                 }
-                self.speaking.lock().unwrap().remove(&id);
+                self.speaking.lock().unwrap().remove(&(tab, id));
             }
             ServerMsg::Text {
                 from,
@@ -897,7 +1162,8 @@ impl App {
                         self.desktop_notification(&format!("{from_name} hat dich erwähnt"), &text);
                     }
                 }
-                self.emit(
+                self.emit_tab(
+                    tab,
                     "chat",
                     ChatEvent {
                         target,
@@ -912,24 +1178,25 @@ impl App {
             }
             ServerMsg::UploadReady { upload } => {
                 changed = false;
-                files::start_upload(files::app_arc(self), a.session.clone(), upload);
+                files::start_upload(files::app_arc(self), tab, a.session.clone(), upload);
             }
             ServerMsg::Error { message, .. } => {
                 changed = false;
                 // If it was the answer to an announced upload, that upload is off.
-                self.transfers.cancel_upload();
+                self.transfers.reset(tab);
                 self.notice("error", message);
             }
             ServerMsg::ServerUpdated(info) => {
                 if info.name != a.server.name {
-                    self.system_chat(format!("Der Server heißt jetzt „{}“", info.name));
+                    self.system_chat(tab, format!("Der Server heißt jetzt „{}“", info.name));
                 }
                 a.server = info;
+                tabs_changed = true;
             }
             ServerMsg::InstanceAdmin(yes) => {
                 a.instance_admin = yes;
                 if yes {
-                    self.notice("info", "Du bist jetzt Instanz-Admin (Rechtsklick auf den Server: „Instanz verwalten“)");
+                    self.notice("info", "Du bist jetzt Instanz-Admin (Menü „Server“: „Instanz verwalten“)");
                 } else {
                     self.notice("info", "Deine Instanz-Admin-Rechte wurden entfernt");
                 }
@@ -948,7 +1215,7 @@ impl App {
             }
             ServerMsg::History { channel, entries } => {
                 changed = false;
-                self.emit("history", HistoryEvent { channel, entries });
+                self.emit_tab(tab, "history", HistoryEvent { channel, entries });
             }
             ServerMsg::VServerAdminKey { id, key } => {
                 changed = false;
@@ -1058,7 +1325,7 @@ impl App {
             }
             ServerMsg::Kicked { reason } => {
                 changed = false;
-                self.kicked.store(true, Ordering::SeqCst);
+                *kicked = true;
                 let text = if reason.contains("gebannt") {
                     reason
                 } else if reason.is_empty() {
@@ -1072,71 +1339,82 @@ impl App {
                 changed = false;
             }
         }
-        if changed {
+        let snap = changed.then(|| a.snapshot());
+        drop(tabs);
+        if let Some(s) = snap {
+            self.emit_tab(tab, "snapshot", s);
             // Our channel or its codec may have changed.
-            if let Some(audio) = self.audio.lock().unwrap().as_ref() {
-                let codec = a.my_codec();
-                audio.set_codec(codec.kind == CodecKind::Music, codec.bitrate());
+            if focused {
+                self.apply_focus_to_audio();
             }
         }
-        let snap = changed.then(|| a.snapshot());
-        drop(conn);
-        if let Some(s) = snap {
-            self.emit("snapshot", s);
+        if tabs_changed {
+            self.emit_tabs();
         }
         true
     }
 
+    /// Sends to the focused tab.
     fn send(&self, msg: ClientMsg) -> Result<(), String> {
+        self.send_to(self.focused(), msg)
+    }
+
+    fn send_to(&self, tab: TabId, msg: ClientMsg) -> Result<(), String> {
         if let ClientMsg::SetAway { message } = &msg {
-            self.away_changed(message.is_some())?;
+            self.away_changed(tab, message.is_some())?;
         }
+        let mut tabs = self.tabs.lock().unwrap();
+        let t = tabs.get_mut(&tab).ok_or("Nicht verbunden")?;
         if let ClientMsg::JoinChannel {
             channel,
             password: Some(p),
         } = &msg
         {
-            if let Some(r) = self.resume.lock().unwrap().as_mut() {
+            if let Some(r) = t.resume.as_mut() {
                 r.channel_passwords.insert(*channel, p.clone());
             }
         }
-        let conn = self.conn.lock().unwrap();
-        let a = conn.as_ref().ok_or("Nicht verbunden")?;
+        let a = t.active.as_ref().ok_or("Nicht verbunden")?;
         a.session.send(msg).map_err(|e| e.to_string())
     }
 
     /// Going away mutes the microphone; coming back restores what it was.
-    fn away_changed(&self, away: bool) -> Result<(), String> {
-        let (muted, deafened, was_away) = {
-            let conn = self.conn.lock().unwrap();
-            let a = conn.as_ref().ok_or("Nicht verbunden")?;
+    fn away_changed(&self, tab: TabId, away: bool) -> Result<(), String> {
+        let (muted, deafened, restore) = {
+            let mut tabs = self.tabs.lock().unwrap();
+            let t = tabs.get_mut(&tab).ok_or("Nicht verbunden")?;
+            let a = t.active.as_ref().ok_or("Nicht verbunden")?;
             let me = a.clients.get(&a.my_id).ok_or("Nicht verbunden")?;
-            (me.muted, me.deafened, me.away.is_some())
+            let (muted, deafened, was_away) = (me.muted, me.deafened, me.away.is_some());
+            let restore = if away && !was_away {
+                t.muted_before_away = Some(muted);
+                Some(true)
+            } else if !away {
+                t.muted_before_away.take()
+            } else {
+                None
+            };
+            (muted, deafened, restore)
         };
-        let mut before = self.muted_before_away.lock().unwrap();
-        if away && !was_away {
-            *before = Some(muted);
-            drop(before);
-            if !muted {
-                self.set_voice_state(true, deafened)?;
-            }
-        } else if !away {
-            if let Some(prev) = before.take() {
-                drop(before);
-                if prev != muted {
-                    self.set_voice_state(prev, deafened)?;
-                }
-            }
+        match restore {
+            Some(target) if target != muted => self.set_voice_state_in(tab, target, deafened),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
+    /// Mute/deafen in the focused tab.
     fn set_voice_state(&self, muted: bool, deafened: bool) -> Result<(), String> {
-        if let Some(audio) = self.audio.lock().unwrap().as_ref() {
-            audio.set_muted(muted);
-            audio.set_deafened(deafened);
+        self.set_voice_state_in(self.focused(), muted, deafened)
+    }
+
+    fn set_voice_state_in(&self, tab: TabId, muted: bool, deafened: bool) -> Result<(), String> {
+        if tab == self.focused() {
+            if let Some(audio) = self.audio.lock().unwrap().as_ref() {
+                audio.set_muted(muted);
+                audio.set_deafened(deafened);
+            }
         }
-        self.send(ClientMsg::SetVoiceState { muted, deafened })
+        self.send_to(tab, ClientMsg::SetVoiceState { muted, deafened })
     }
 
     /// Changes the tray icon's state and redraws it if anything changed.
@@ -1192,15 +1470,10 @@ impl App {
         }
     }
 
-    /// Mute/deafen toggles for the tray menu, based on our current state.
+    /// Mute/deafen toggles for the tray menu, based on the focused tab.
     fn toggle_voice(&self, mute: bool) {
-        let me = self
-            .conn
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|a| a.clients.get(&a.my_id).map(|c| (c.muted, c.deafened)));
-        if let Some((muted, deafened)) = me {
+        let me = self.with_active(self.focused(), |a| a.clients.get(&a.my_id).map(|c| (c.muted, c.deafened)));
+        if let Some(Some((muted, deafened))) = me {
             let result = if mute {
                 self.set_voice_state(!muted, deafened)
             } else {
@@ -1222,7 +1495,10 @@ impl App {
         let old = std::mem::replace(&mut *self.settings.lock().unwrap(), new.clone());
         self.save_settings_file();
         if old.profile != new.profile {
-            self.send_profile(true);
+            let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
+            for tab in ids {
+                self.send_profile(tab, true);
+            }
         }
         let devices_changed = old.input_device != new.input_device || old.output_device != new.output_device;
         let running = self.audio.lock().unwrap().is_some();
@@ -1234,11 +1510,11 @@ impl App {
         self.register_ptt()
     }
 
-    /// Tells the server our profile (after connecting, unless there is none,
+    /// Tells a server our profile (after connecting, unless there is none,
     /// and whenever it changes).
-    fn send_profile(&self, changed: bool) {
+    fn send_profile(&self, tab: TabId, changed: bool) {
         let profile = self.settings.lock().unwrap().profile.clone();
-        if (profile.is_empty() && !changed) || self.conn.lock().unwrap().is_none() {
+        if (profile.is_empty() && !changed) || self.with_active(tab, |_| ()).is_none() {
             return;
         }
         use base64::Engine;
@@ -1246,11 +1522,14 @@ impl App {
             .avatar
             .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
             .filter(|data| validate_avatar(data).is_ok());
-        let _ = self.send(ClientMsg::SetProfile {
-            status: profile.status,
-            about: profile.about,
-            avatar,
-        });
+        let _ = self.send_to(
+            tab,
+            ClientMsg::SetProfile {
+                status: profile.status,
+                about: profile.about,
+                avatar,
+            },
+        );
     }
 
     /// The global hotkey is only grabbed in push-to-talk mode, so the key
@@ -1276,7 +1555,8 @@ impl App {
         Ok(())
     }
 
-    /// Periodically pushes speaking indicators and the input level to the UI.
+    /// Periodically pushes speaking indicators (of the focused tab) and the
+    /// input level to the UI.
     async fn ticker(self: Arc<Self>) {
         let mut last: Vec<ClientId> = Vec::new();
         let mut ticks: u64 = 0;
@@ -1284,11 +1564,17 @@ impl App {
         loop {
             interval.tick().await;
             ticks += 1;
-            let (my_id, rtt) = match self.conn.lock().unwrap().as_ref() {
-                Some(a) => (Some(a.my_id), Some(a.session.rtt())),
-                None => (None, None),
+            let focused = self.focused();
+            let (me, rtt, any_connected) = {
+                let tabs = self.tabs.lock().unwrap();
+                let active = tabs.get(&focused).and_then(|t| t.active.as_ref());
+                (
+                    active.and_then(|a| a.clients.get(&a.my_id).map(|c| (c.id, c.muted))),
+                    active.map(|a| a.session.rtt()),
+                    tabs.values().any(|t| t.active.is_some()),
+                )
             };
-            if ticks % 10 == 0 {
+            if ticks.is_multiple_of(10) {
                 if let Some(rtt) = rtt {
                     self.emit("ping", rtt.as_millis() as u64);
                 }
@@ -1297,23 +1583,17 @@ impl App {
                 Some(a) => (a.is_transmitting(), Some(a.input_level_db())),
                 None => (false, None),
             };
-            let muted = self
-                .conn
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|a| a.clients.get(&a.my_id).map(|c| c.muted));
             self.update_tray(|s| {
-                s.connected = muted.is_some();
-                s.muted = muted.unwrap_or(false);
-                s.transmitting = transmitting;
+                s.connected = any_connected;
+                s.muted = me.is_some_and(|(_, muted)| muted);
+                s.transmitting = transmitting && me.is_some();
             });
             let mut now: Vec<ClientId> = {
                 let mut speaking = self.speaking.lock().unwrap();
                 speaking.retain(|_, t| t.elapsed() < SPEAKING_TIMEOUT);
-                speaking.keys().copied().collect()
+                speaking.keys().filter(|(t, _)| *t == focused).map(|(_, c)| *c).collect()
             };
-            if let (true, Some(id)) = (transmitting, my_id) {
+            if let (true, Some((id, _))) = (transmitting, me) {
                 now.push(id);
             }
             now.sort_unstable();
@@ -1332,10 +1612,12 @@ type AppState<'a> = State<'a, Arc<App>>;
 
 #[tauri::command]
 fn bootstrap(app: AppState) -> Bootstrap {
+    let tabs = app.tabs_event();
     Bootstrap {
         settings: app.settings.lock().unwrap().clone(),
         uid: app.identity.uid(),
-        snapshot: app.snapshot(),
+        snapshot: app.snapshot(tabs.focused),
+        tabs,
     }
 }
 
@@ -1358,7 +1640,9 @@ fn save_settings(app: AppState, settings: Settings) -> Result<(), String> {
     app.apply_settings(settings)
 }
 
+/// Connects in the focused tab, or in a new one.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn connect_server(
     app: AppState<'_>,
     address: String,
@@ -1366,9 +1650,37 @@ async fn connect_server(
     password: Option<String>,
     fingerprint: Option<String>,
     invite: Option<String>,
+    new_tab: bool,
 ) -> Result<(), String> {
     let app = app.inner().clone();
-    app.connect(address, nickname, password, fingerprint, invite).await
+    let tab = if new_tab { app.new_tab()? } else { app.focused() };
+    let result = app.connect(tab, address, nickname, password, fingerprint, invite).await;
+    if result.is_err() && new_tab && app.with_active(tab, |_| ()).is_none() {
+        // Don't leave an empty tab behind for a failed attempt.
+        app.close_tab(tab);
+    }
+    result
+}
+
+#[tauri::command]
+fn new_tab(app: AppState) -> Result<TabId, String> {
+    app.new_tab()
+}
+
+#[tauri::command]
+fn focus_tab(app: AppState, tab: TabId) {
+    app.focus_tab(tab);
+}
+
+#[tauri::command]
+fn close_tab(app: AppState, tab: TabId) {
+    app.close_tab(tab);
+}
+
+/// Current state of a tab (after switching to it).
+#[tauri::command]
+fn tab_snapshot(app: AppState, tab: TabId) -> Snapshot {
+    app.snapshot(tab)
 }
 
 #[tauri::command]
@@ -1382,12 +1694,11 @@ fn take_invite_link(app: AppState) -> Option<String> {
     app.pending_link.lock().unwrap().take()
 }
 
-/// A link to the current server; with a token it also gets past the password.
+/// A link to the focused tab's server; with a token it also gets past the password.
 #[tauri::command]
 fn make_invite_link(app: AppState, token: Option<String>) -> Result<String, String> {
-    let conn = app.conn.lock().unwrap();
-    let a = conn.as_ref().ok_or("Nicht verbunden")?;
-    Ok(invite_link(&a.address, &a.session.fingerprint, token.as_deref()))
+    app.with_active(app.focused(), |a| invite_link(&a.address, &a.session.fingerprint, token.as_deref()))
+        .ok_or_else(|| "Nicht verbunden".to_string())
 }
 
 #[tauri::command]
@@ -1397,16 +1708,17 @@ fn trust_fingerprint(app: AppState, address: String, fingerprint: String) -> Res
     save_json(&app.dir.join("known_servers.json"), &*known).map_err(|e| format!("{e:#}"))
 }
 
-/// Leaves the server and ends the program (also when it would stay in the tray).
+/// Leaves all servers and ends the program (also when it would stay in the tray).
 #[tauri::command]
 fn quit_app(app: AppState) {
-    app.disconnect();
+    app.disconnect_all();
     app.handle.exit(0);
 }
 
+/// Disconnects the focused tab.
 #[tauri::command]
 fn disconnect(app: AppState) {
-    app.disconnect();
+    app.disconnect(app.focused());
 }
 
 #[tauri::command]
@@ -1424,22 +1736,41 @@ fn set_ptt(app: AppState, pressed: bool) {
     app.set_ptt(pressed);
 }
 
+/// Applies a per-user volume to every tab where that identity is online.
+fn apply_user_volume(app: &App, uid: &str, volume: f32) {
+    let keys: Vec<u32> = app
+        .tabs
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|(tab, t)| {
+            t.active
+                .iter()
+                .flat_map(|a| a.clients.values().filter(|c| c.uid == uid).map(|c| speaker_key(*tab, c.id)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+        for key in keys {
+            audio.set_user_volume(key, volume);
+        }
+    }
+}
+
 #[tauri::command]
-fn set_user_volume(app: AppState, client: ClientId, uid: String, volume: f32) {
+fn set_user_volume(app: AppState, uid: String, volume: f32) {
     let effective = {
         let mut s = app.settings.lock().unwrap();
         s.user_volumes.insert(uid.clone(), volume);
         s.volume_for(&uid).unwrap_or(volume)
     };
-    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
-        audio.set_user_volume(client, effective);
-    }
+    apply_user_volume(&app, &uid, effective);
     app.save_settings_file();
 }
 
 /// Mutes a user for us only; the server and others don't know.
 #[tauri::command]
-fn set_local_mute(app: AppState, client: ClientId, uid: String, muted: bool) {
+fn set_local_mute(app: AppState, uid: String, muted: bool) {
     let volume = {
         let mut s = app.settings.lock().unwrap();
         if muted {
@@ -1449,9 +1780,7 @@ fn set_local_mute(app: AppState, client: ClientId, uid: String, muted: bool) {
         }
         s.volume_for(&uid).unwrap_or(1.0)
     };
-    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
-        audio.set_user_volume(client, volume);
-    }
+    apply_user_volume(&app, &uid, volume);
     app.save_settings_file();
 }
 
@@ -1484,7 +1813,7 @@ fn set_loopback(app: AppState, on: bool) {
 
 #[tauri::command]
 fn set_echo_test(app: AppState, on: bool) -> Result<(), String> {
-    if app.conn.lock().unwrap().is_none() {
+    if app.with_active(app.focused(), |_| ()).is_none() {
         app.echo_test.store(false, Ordering::Relaxed);
         return if on { Err("Nicht verbunden".into()) } else { Ok(()) };
     }
@@ -1531,14 +1860,8 @@ fn request_avatar(app: AppState, id: String) -> Option<String> {
 /// Opens the audio devices without a connection so the settings dialog can show the input level.
 #[tauri::command]
 fn audio_preview(app: AppState, on: bool) {
-    if app.conn.lock().unwrap().is_some() {
-        return;
-    }
-    if on {
-        app.start_audio();
-    } else {
-        app.stop_audio();
-    }
+    app.preview.store(on, Ordering::Relaxed);
+    app.sync_audio();
 }
 
 pub(crate) fn show_main_window(handle: &AppHandle) {
@@ -1578,9 +1901,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 "show" => show_main_window(handle),
                 "mute" => app.toggle_voice(true),
                 "deafen" => app.toggle_voice(false),
-                "disconnect" => app.disconnect(),
+                "disconnect" => app.disconnect(app.focused()),
                 "quit" => {
-                    app.disconnect();
+                    app.disconnect_all();
                     handle.exit(0);
                 }
                 _ => {}
@@ -1712,6 +2035,10 @@ pub fn run() {
             list_devices,
             save_settings,
             connect_server,
+            new_tab,
+            focus_tab,
+            close_tab,
+            tab_snapshot,
             parse_link,
             take_invite_link,
             make_invite_link,
