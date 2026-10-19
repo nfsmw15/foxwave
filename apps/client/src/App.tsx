@@ -36,7 +36,7 @@ import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
-import { AboutDialog } from "./About";
+import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
 import { ProfileEditDialog, ProfileViewDialog } from "./Profile";
 import { GroupsDialog } from "./Groups";
 import { InviteDialog } from "./Invite";
@@ -97,6 +97,8 @@ type Dialog =
   | { kind: "invite" }
   | { kind: "profile" }
   | { kind: "about" }
+  | { kind: "license" }
+  | { kind: "thirdParty" }
   | { kind: "viewProfile"; client: ClientInfo }
   | null;
 
@@ -658,7 +660,7 @@ export default function App() {
       ],
     },
     {
-      label: "Ich",
+      label: "Nutzer",
       items: [
         { label: "Mikrofon stumm", checked: !!me?.muted, disabled: !me, action: toggleMute },
         { label: "Ton aus", checked: !!me?.deafened, disabled: !me, action: toggleDeafen },
@@ -685,7 +687,12 @@ export default function App() {
     },
     {
       label: "Hilfe",
-      items: [{ label: "Über VoiceChat …", action: () => setDialog({ kind: "about" }) }],
+      items: [
+        { label: "Lizenz (AGPL-3.0) …", action: () => setDialog({ kind: "license" }) },
+        { label: "Drittanbieter-Lizenzen …", action: () => setDialog({ kind: "thirdParty" }) },
+        { separator: true },
+        { label: "Über VoiceChat …", action: () => setDialog({ kind: "about" }) },
+      ],
     },
   ];
 
@@ -950,7 +957,11 @@ export default function App() {
           onClose={() => setDialog(null)}
         />
       )}
-      {dialog?.kind === "about" && <AboutDialog onClose={() => setDialog(null)} />}
+      {dialog?.kind === "about" && (
+        <AboutDialog onClose={() => setDialog(null)} onLicense={() => setDialog({ kind: "license" })} />
+      )}
+      {dialog?.kind === "license" && <LicenseDialog onClose={() => setDialog(null)} />}
+      {dialog?.kind === "thirdParty" && <ThirdPartyDialog onClose={() => setDialog(null)} />}
       {dialog?.kind === "profile" && settings && (
         <ProfileEditDialog settings={settings} onSave={saveSettings} onClose={() => setDialog(null)} />
       )}

@@ -1,12 +1,14 @@
 {
   "name": "voicechat-client",
   "private": true,
+  "license": "AGPL-3.0-only",
   "version": "0.11.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "licenses": "node ../../scripts/licenses.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

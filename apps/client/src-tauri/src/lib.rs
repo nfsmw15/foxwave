@@ -325,6 +325,8 @@ pub struct App {
     window_focused: AtomicBool,
     /// An invite link that opened the app, until the UI picks it up.
     pending_link: Mutex<Option<String>>,
+    /// Microphone state before going away, restored on return.
+    muted_before_away: Mutex<Option<bool>>,
     transfers: files::Transfers,
 }
 
@@ -429,6 +431,7 @@ impl App {
             sni: Mutex::new(None),
             window_focused: AtomicBool::new(true),
             pending_link: Mutex::new(None),
+            muted_before_away: Mutex::new(None),
             transfers: files::Transfers::default(),
         })
     }
@@ -1085,6 +1088,9 @@ impl App {
     }
 
     fn send(&self, msg: ClientMsg) -> Result<(), String> {
+        if let ClientMsg::SetAway { message } = &msg {
+            self.away_changed(message.is_some())?;
+        }
         if let ClientMsg::JoinChannel {
             channel,
             password: Some(p),
@@ -1097,6 +1103,32 @@ impl App {
         let conn = self.conn.lock().unwrap();
         let a = conn.as_ref().ok_or("Nicht verbunden")?;
         a.session.send(msg).map_err(|e| e.to_string())
+    }
+
+    /// Going away mutes the microphone; coming back restores what it was.
+    fn away_changed(&self, away: bool) -> Result<(), String> {
+        let (muted, deafened, was_away) = {
+            let conn = self.conn.lock().unwrap();
+            let a = conn.as_ref().ok_or("Nicht verbunden")?;
+            let me = a.clients.get(&a.my_id).ok_or("Nicht verbunden")?;
+            (me.muted, me.deafened, me.away.is_some())
+        };
+        let mut before = self.muted_before_away.lock().unwrap();
+        if away && !was_away {
+            *before = Some(muted);
+            drop(before);
+            if !muted {
+                self.set_voice_state(true, deafened)?;
+            }
+        } else if !away {
+            if let Some(prev) = before.take() {
+                drop(before);
+                if prev != muted {
+                    self.set_voice_state(prev, deafened)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_voice_state(&self, muted: bool, deafened: bool) -> Result<(), String> {

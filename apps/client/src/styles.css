@@ -1134,3 +1134,42 @@ textarea {
 .profile-btn {
   padding: 0 5px;
 }
+
+/* Licenses */
+.license-text {
+  max-height: 340px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+.license-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+.license-list details {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.license-list summary {
+  cursor: pointer;
+}
+.license-packages {
+  margin: 6px 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+a.link {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}

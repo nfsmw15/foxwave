@@ -2125,7 +2125,8 @@ impl State {
             return Some(vec![session.conn.clone()]);
         }
         let me = &session.info;
-        if me.muted || !self.can_talk(id) {
+        // Away means not at the computer: nothing they "say" should go out.
+        if me.muted || me.away.is_some() || !self.can_talk(id) {
             return None;
         }
         Some(

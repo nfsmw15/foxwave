@@ -2532,3 +2532,20 @@ async fn profiles_with_status_text_and_picture() {
     b.session.send(ClientMsg::GetAvatar { id: avatar }).unwrap();
     expect_msg(&mut b.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NotFound, .. })).await;
 }
+
+#[tokio::test]
+async fn away_clients_are_not_heard() {
+    let server = start_server().await;
+    let mut a = join(&server, "anna").await;
+    let mut b = join(&server, "bernd").await;
+    let a_id = a.welcome.your_id;
+    a.session.send(ClientMsg::SetAway { message: Some("Bin essen".into()) }).unwrap();
+    expect_msg(&mut b.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == a_id && c.away.is_some())).await;
+    a.session.send_voice(1, 0, b"x").unwrap();
+    assert!(!voice_within(&mut b, Duration::from_millis(400)).await);
+
+    a.session.send(ClientMsg::SetAway { message: None }).unwrap();
+    expect_msg(&mut b.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == a_id && c.away.is_none())).await;
+    a.session.send_voice(2, 0, b"y").unwrap();
+    assert!(voice_within(&mut b, Duration::from_secs(5)).await);
+}
