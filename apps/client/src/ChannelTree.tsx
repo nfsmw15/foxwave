@@ -1,4 +1,4 @@
-import { codecLabel, parseSpacer } from "./api";
+import { codecLabel, parseSpacer, SILENT_CHANNEL } from "./api";
 import { SpacerLine } from "./Dialogs";
 import { AvatarView, IconView, StatusIcon } from "./icons";
 import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
@@ -84,8 +84,12 @@ export function ChannelTree(p: Props) {
               {ch.topic && <span className="topic">{ch.topic}</span>}
             </>
           )}
-          {ch.needed_talk_power > 0 && (
-            <StatusIcon name="talker" title={`Moderiert: Sprechkraft ${ch.needed_talk_power} nötig`} tone="warn" />
+          {ch.needed_talk_power === SILENT_CHANNEL ? (
+            <StatusIcon name="noTalk" title="Stiller Kanal: hier spricht niemand" tone="muted" />
+          ) : (
+            ch.needed_talk_power > 0 && (
+              <StatusIcon name="talker" title={`Moderiert: Sprechkraft ${ch.needed_talk_power} nötig`} tone="warn" />
+            )
           )}
           {ch.access.join !== null && <StatusIcon name="shieldSmall" title="Nur für bestimmte Gruppen" tone="muted" />}
           {ch.id === p.snap.default_channel && <StatusIcon name="star" title="Standardkanal für neue Nutzer" tone="warn" />}
@@ -119,8 +123,11 @@ export function ChannelTree(p: Props) {
                       tone="warn"
                     />
                   )}
-                  {c.talker && <StatusIcon name="talker" title="Hat Sprecherlaubnis" />}
-                  {!c.talker &&
+                  {c.talker && ch.needed_talk_power !== SILENT_CHANNEL && (
+                    <StatusIcon name="talker" title="Hat Sprecherlaubnis" />
+                  )}
+                  {ch.needed_talk_power !== SILENT_CHANNEL &&
+                    !c.talker &&
                     !p.groupFull(c.group) &&
                     p.groupTalkPower(c.group) < ch.needed_talk_power && (
                       <StatusIcon name="noTalk" title="Zu wenig Sprechkraft für diesen Kanal" tone="muted" />

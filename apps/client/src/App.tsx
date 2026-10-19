@@ -33,7 +33,7 @@ import {
   SpacerDialog,
   VolumeDialog,
 } from "./Dialogs";
-import { parseSpacer } from "./api";
+import { parseSpacer, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
@@ -384,6 +384,7 @@ export default function App() {
   }, [snap.connected]);
 
   const me = snap.clients.find((c) => c.id === snap.my_id);
+  const inSilentChannel = snap.channels.find((c) => c.id === me?.channel)?.needed_talk_power === SILENT_CHANNEL;
   const clientsById = useMemo(() => new Map(snap.clients.map((c) => [c.id, c])), [snap.clients]);
 
   const run = (p: Promise<unknown>) => p.catch((e) => toast({ level: "error", text: errorText(e) }));
@@ -462,13 +463,13 @@ export default function App() {
       items.push({ label: "Mein Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) });
       if (c.talk_request !== null)
         items.push({ label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) });
-      else if (!snap.can_talk_here) items.push({ label: "Ums Wort bitten …", action: requestTalk });
+      else if (!snap.can_talk_here && !inSilentChannel) items.push({ label: "Ums Wort bitten …", action: requestTalk });
     }
     if (snap.perms.grant_talk) {
       const ch = snap.channels.find((x) => x.id === c.channel);
       if (c.talker)
         items.push({ label: "Sprecherlaubnis entziehen", action: () => run(api.send({ SetTalker: { client: c.id, talker: false } })) });
-      else if (c.talk_request !== null || (ch?.needed_talk_power ?? 0) > 0) {
+      else if (ch?.needed_talk_power !== SILENT_CHANNEL && (c.talk_request !== null || (ch?.needed_talk_power ?? 0) > 0)) {
         items.push({ label: "Sprecherlaubnis erteilen", action: () => run(api.send({ SetTalker: { client: c.id, talker: true } })) });
         if (c.talk_request !== null)
           items.push({
@@ -752,7 +753,7 @@ export default function App() {
         { separator: true },
         me?.talk_request != null
           ? { label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) }
-          : { label: "Ums Wort bitten …", disabled: !me || snap.can_talk_here, action: requestTalk },
+          : { label: "Ums Wort bitten …", disabled: !me || snap.can_talk_here || inSilentChannel, action: requestTalk },
         { separator: true },
         { label: "Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) },
         { label: "Berechtigungsschlüssel einlösen …", disabled: !snap.connected, action: redeemKey },
@@ -835,7 +836,7 @@ export default function App() {
             <span className="icon-btn-text">Sprechen</span>
           </button>
         )}
-        {snap.connected && !snap.can_talk_here && me && (
+        {snap.connected && !snap.can_talk_here && me && !inSilentChannel && (
           <ToolButton
             icon="hand"
             label={

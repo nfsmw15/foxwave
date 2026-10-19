@@ -2549,3 +2549,21 @@ async fn away_clients_are_not_heard() {
     a.session.send_voice(2, 0, b"y").unwrap();
     assert!(voice_within(&mut b, Duration::from_secs(5)).await);
 }
+
+#[tokio::test]
+async fn silent_channels_silence_even_admins() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let afk = new_channel(&mut admin, "AFK", SILENT_CHANNEL, ChannelAccess::default()).await;
+    let mut listener = join(&server, "hoerer").await;
+    enter(&mut admin, afk).await;
+    enter(&mut listener, afk).await;
+    let admin_id = admin.welcome.your_id;
+    // Not even a granted permission helps.
+    admin.session.send(ClientMsg::SetTalker { client: admin_id, talker: true }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == admin_id && c.talker)).await;
+    admin.session.send_voice(1, 0, b"x").unwrap();
+    assert!(!voice_within(&mut listener, Duration::from_millis(400)).await);
+    listener.session.send(ClientMsg::RequestTalk { message: Some("hallo".into()) }).unwrap();
+    expect_msg(&mut listener.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+}

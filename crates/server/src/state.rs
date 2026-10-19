@@ -909,6 +909,9 @@ impl State {
             return false;
         }
         let needed = self.db.channels.get(&s.info.channel).map_or(0, |c| c.needed_talk_power);
+        if needed == SILENT_CHANNEL {
+            return false; // nobody talks here, whatever their rights
+        }
         s.info.talker || self.talk_power(id) >= needed
     }
 
@@ -1134,6 +1137,11 @@ impl State {
                     message.map(|m| sanitize_reason(&m).chars().take(MAX_TALK_REQUEST_LEN).collect());
                 if message.is_some() && self.can_talk(id) {
                     return deny(ErrorCode::InvalidRequest, "Du darfst hier schon sprechen");
+                }
+                let channel = self.sessions[&id].info.channel;
+                let silent = self.db.channels.get(&channel).is_some_and(|c| c.needed_talk_power == SILENT_CHANNEL);
+                if message.is_some() && silent {
+                    return deny(ErrorCode::InvalidRequest, "In diesem Kanal spricht niemand");
                 }
                 self.update_client(id, |c| c.talk_request = message);
                 Ok(())
@@ -1421,7 +1429,7 @@ impl State {
                 return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf hier keine Unterkanäle anlegen");
             }
         }
-        if needed_talk_power > MAX_TALK_POWER {
+        if !valid_needed_talk_power(needed_talk_power) {
             return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
         }
         let access = self.clean_access(access)?;
@@ -1530,7 +1538,7 @@ impl State {
         if icon.as_ref().is_some_and(|i| !self.valid_icon(i)) {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
         }
-        if needed_talk_power.is_some_and(|p| p > MAX_TALK_POWER) {
+        if needed_talk_power.is_some_and(|p| !valid_needed_talk_power(p)) {
             return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
         }
         let access = access.map(|a| self.clean_access(a)).transpose()?;

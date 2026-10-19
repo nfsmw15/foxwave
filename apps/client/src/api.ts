@@ -67,6 +67,9 @@ export interface ChannelAccess {
   subchannels: number[] | null;
 }
 
+/** `needed_talk_power` of a channel where nobody can talk, admins included. */
+export const SILENT_CHANNEL = 4294967295;
+
 export const OPEN_ACCESS: ChannelAccess = { join: null, text: null, subchannels: null };
 
 export interface Profile {

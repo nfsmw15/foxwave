@@ -234,10 +234,13 @@ impl Active {
         if !perms.contains(Permissions::TALK) {
             return false;
         }
+        let needed = self.channels.get(&me.channel).map_or(0, |c| c.needed_talk_power);
+        if needed == SILENT_CHANNEL {
+            return false;
+        }
         if perms == Permissions::ALL || me.talker {
             return true;
         }
-        let needed = self.channels.get(&me.channel).map_or(0, |c| c.needed_talk_power);
         self.groups.get(&me.group).map_or(0, |g| g.talk_power) >= needed
     }
 
@@ -646,13 +649,18 @@ impl App {
     /// connection there, nothing is sent.
     fn apply_focus_to_audio(&self) {
         let focused = self.focused();
-        let state = self
-            .with_active(focused, |a| {
-                let me = a.clients.get(&a.my_id).cloned();
-                (a.session.clone(), me, a.my_codec())
-            });
+        let state = self.with_active(focused, |a| {
+            let me = a.clients.get(&a.my_id).cloned();
+            let silent = me
+                .as_ref()
+                .and_then(|m| a.channels.get(&m.channel))
+                .is_some_and(|c| c.needed_talk_power == SILENT_CHANNEL);
+            (a.session.clone(), me, a.my_codec(), silent)
+        });
         let (session, muted, deafened, codec) = match state {
-            Some((session, me, codec)) => (
+            // In a silent channel nothing is sent (the server would drop it anyway).
+            Some((_, me, codec, true)) => (None, true, me.as_ref().is_some_and(|m| m.deafened), codec),
+            Some((session, me, codec, false)) => (
                 Some(session),
                 me.as_ref().is_some_and(|m| m.muted),
                 me.as_ref().is_some_and(|m| m.deafened),

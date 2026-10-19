@@ -30,6 +30,14 @@ pub const MAX_PRIVILEGE_KEYS: usize = 100;
 pub const MAX_INVITES: usize = 100;
 pub const MAX_FILE_NAME_LEN: usize = 128;
 pub const MAX_TALK_POWER: u32 = 10_000;
+/// `needed_talk_power` of a channel where nobody can talk, admins included
+/// (AFK, waiting rooms).
+pub const SILENT_CHANNEL: u32 = u32::MAX;
+
+/// A valid `needed_talk_power`: a level up to [`MAX_TALK_POWER`] or silent.
+pub fn valid_needed_talk_power(p: u32) -> bool {
+    p <= MAX_TALK_POWER || p == SILENT_CHANNEL
+}
 pub const MAX_TALK_REQUEST_LEN: usize = 100;
 /// Groups named in one of a channel's access lists.
 pub const MAX_ACCESS_GROUPS: usize = 32;

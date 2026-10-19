@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { codecKbps, DEFAULT_CODEC, OPEN_ACCESS, parseSpacer, spacerName, type SpacerAlign } from "./api";
+import { codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type SpacerAlign } from "./api";
 import type {
   BanInfo,
   ChannelAccess,
@@ -226,19 +226,39 @@ export function ChannelDialog(p: {
       <fieldset>
         <legend>Rechte</legend>
         <label>
-          Benötigte Sprechkraft (0 = alle dürfen sprechen)
-          <input
-            type="number"
-            min={0}
-            max={10000}
-            value={talkPower}
-            onChange={(e) => setTalkPower(Math.max(0, Math.min(10000, Math.round(Number(e.target.value) || 0))))}
-          />
+          Wer darf sprechen?
+          <select
+            value={talkPower === SILENT_CHANNEL ? "silent" : talkPower > 0 ? "power" : "all"}
+            onChange={(e) =>
+              setTalkPower(e.target.value === "silent" ? SILENT_CHANNEL : e.target.value === "power" ? 50 : 0)
+            }
+          >
+            <option value="all">Alle</option>
+            <option value="power">Nur mit genügend Sprechkraft (moderiert)</option>
+            <option value="silent">Niemand – stiller Kanal (z. B. AFK oder Lobby)</option>
+          </select>
         </label>
-        <p className="hint">
-          Wer weniger Sprechkraft hat als hier eingestellt, ist im Kanal nicht zu hören, bis ein Moderator ihm
-          Sprecherlaubnis gibt. Die Sprechkraft einer Gruppe stellst du unter „Gruppen & Rechte“ ein.
-        </p>
+        {talkPower !== SILENT_CHANNEL && talkPower > 0 && (
+          <>
+            <label>
+              Benötigte Sprechkraft
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                value={talkPower}
+                onChange={(e) => setTalkPower(Math.max(1, Math.min(10000, Math.round(Number(e.target.value) || 1))))}
+              />
+            </label>
+            <p className="hint">
+              Wer weniger Sprechkraft hat, ist hier nicht zu hören, bis ein Moderator ihm Sprecherlaubnis gibt. Die
+              Sprechkraft einer Gruppe stellst du unter „Gruppen & Rechte“ ein. Admins dürfen immer sprechen.
+            </p>
+          </>
+        )}
+        {talkPower === SILENT_CHANNEL && (
+          <p className="hint">Hier ist niemand zu hören – auch keine Admins. Zuhören und schreiben geht weiter.</p>
+        )}
         <AccessEditor value={access} groups={p.groups} isDefault={p.isDefault} onChange={setAccess} />
       </fieldset>
       <fieldset>
