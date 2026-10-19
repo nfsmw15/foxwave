@@ -69,6 +69,14 @@ interface ThirdPartyLicense {
   packages: string[];
 }
 
+/** All texts of one license kind (e.g. every MIT notice). */
+interface LicenseKind {
+  id: string;
+  name: string;
+  texts: ThirdPartyLicense[];
+  count: number;
+}
+
 export function ThirdPartyDialog({ onClose }: { onClose: () => void }) {
   const [licenses, setLicenses] = useState<ThirdPartyLicense[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -78,37 +86,49 @@ export function ThirdPartyDialog({ onClose }: { onClose: () => void }) {
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then(setLicenses, () => setFailed(true));
   }, []);
-  const shown = useMemo(() => {
+  const kinds = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!licenses) return [];
-    if (!q) return licenses;
-    return licenses
-      .map((l) => ({ ...l, packages: l.packages.filter((p) => p.toLowerCase().includes(q)) }))
-      .filter((l) => l.packages.length > 0 || l.name.toLowerCase().includes(q));
+    const byId = new Map<string, LicenseKind>();
+    for (const l of licenses ?? []) {
+      const packages = q && !l.name.toLowerCase().includes(q) ? l.packages.filter((p) => p.toLowerCase().includes(q)) : l.packages;
+      if (packages.length === 0) continue;
+      const kind = byId.get(l.id) ?? { id: l.id, name: l.name, texts: [], count: 0 };
+      kind.texts.push({ ...l, packages });
+      kind.count += packages.length;
+      byId.set(l.id, kind);
+    }
+    return [...byId.values()].sort((a, b) => b.count - a.count);
   }, [licenses, filter]);
   const total = licenses?.reduce((n, l) => n + l.packages.length, 0) ?? 0;
 
   return (
     <Modal title="Drittanbieter-Lizenzen" onClose={onClose} wide>
       <p className="hint">
-        VoiceChat enthält {total || "viele"} Bibliotheken anderer Projekte. Ihre Lizenzen und Urheberrechtshinweise
-        stehen hier; ein Klick zeigt Pakete und Lizenztext.
+        VoiceChat enthält {total || "viele"} Bibliotheken anderer Projekte unter {kinds.length || "mehreren"}{" "}
+        Lizenzarten. Jedes Projekt hat einen eigenen Urheberrechtshinweis, der mitgeliefert werden muss; deshalb steht
+        unter einer Lizenzart jeder Hinweis einzeln.
       </p>
       <input placeholder="Paket oder Lizenz suchen …" value={filter} onChange={(e) => setFilter(e.target.value)} />
       {failed && <p className="error">Die Lizenzliste fehlt in dieser Version.</p>}
       {!licenses && !failed && <p className="hint">Lade …</p>}
       <div className="license-list">
-        {shown.map((l, i) => (
-          <details key={`${l.id}-${i}`}>
+        {kinds.map((k) => (
+          <details key={k.id} open={!!filter.trim() && kinds.length === 1}>
             <summary>
-              <strong>{l.name}</strong>
+              <strong>{k.name}</strong>
               <span className="hint">
                 {" "}
-                · {l.packages.length} {l.packages.length === 1 ? "Paket" : "Pakete"}
+                · {k.count} {k.count === 1 ? "Paket" : "Pakete"}
               </span>
             </summary>
-            <p className="license-packages">{l.packages.join(", ")}</p>
-            <pre className="license-text">{l.text}</pre>
+            <div className="license-kind">
+              {k.texts.map((t, i) => (
+                <details key={i} className="license-notice">
+                  <summary>{t.packages.join(", ")}</summary>
+                  <pre className="license-text">{t.text}</pre>
+                </details>
+              ))}
+            </div>
           </details>
         ))}
       </div>
