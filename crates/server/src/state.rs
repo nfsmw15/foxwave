@@ -73,6 +73,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::BanList(list) => list.len() * 512 + 16,
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
         ServerMsg::Invites(list) => list.len() * 256 + 16,
+        ServerMsg::GroupMembers { members, .. } => members.len() * 200 + 16,
         ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
         ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
@@ -1094,13 +1095,15 @@ impl State {
                 name,
                 permissions,
                 talk_power,
-            } => self.create_group(id, name, permissions, talk_power),
+                icon,
+            } => self.create_group(id, name, permissions, talk_power, icon),
             ClientMsg::EditGroup {
                 group,
                 name,
                 permissions,
                 talk_power,
-            } => self.edit_group(id, group, name, permissions, talk_power),
+                icon,
+            } => self.edit_group(id, group, name, permissions, talk_power, icon),
             ClientMsg::DeleteGroup { group } => self.delete_group(id, group),
             ClientMsg::CreatePrivilegeKey { group, description } => self.create_key(id, group, description),
             ClientMsg::ListPrivilegeKeys => {
@@ -1162,6 +1165,15 @@ impl State {
                 Ok(())
             }
             ClientMsg::SetProfile { status, about, avatar } => self.set_profile(id, status, about, avatar),
+            ClientMsg::ListGroupMembers { group } => {
+                let p = self.permissions(id);
+                if !p.contains(Permissions::ASSIGN_GROUPS) && !p.contains(Permissions::MANAGE_GROUPS) {
+                    return deny(ErrorCode::PermissionDenied, "Keine Berechtigung");
+                }
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                self.send_members(id, group)
+            }
+            ClientMsg::SetUserGroup { uid, group } => self.set_user_group(id, &uid, group),
             ClientMsg::GetProfile { client } => {
                 self.rate(id, |s| &mut s.icon_fetches)?;
                 let Some(s) = self.sessions.get(&client) else {
@@ -1707,7 +1719,13 @@ impl State {
     /// Deletes uploaded icons that no channel and not the server uses.
     fn collect_unused_icons(&mut self) {
         let mut used = std::collections::HashSet::new();
-        let icons = self.db.channels.values().map(|c| &c.icon).chain(std::iter::once(&self.settings().icon));
+        let icons = self
+            .db
+            .channels
+            .values()
+            .map(|c| &c.icon)
+            .chain(self.db.groups.values().map(|g| &g.icon))
+            .chain(std::iter::once(&self.settings().icon));
         for icon in icons {
             if let Icon::Custom(id) = icon {
                 used.insert(id.clone());
@@ -1829,7 +1847,14 @@ impl State {
         Ok(())
     }
 
-    fn create_group(&mut self, id: ClientId, name: String, permissions: Permissions, talk_power: u32) -> Reply {
+    fn create_group(
+        &mut self,
+        id: ClientId,
+        name: String,
+        permissions: Permissions,
+        talk_power: u32,
+        icon: Icon,
+    ) -> Reply {
         self.require(id, Permissions::MANAGE_GROUPS)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         let Some(name) = clean_name(&name, MAX_GROUP_NAME_LEN) else {
@@ -1846,11 +1871,15 @@ impl State {
             return deny(ErrorCode::PermissionDenied, "Die Gruppe hätte so viele Rechte wie du oder mehr");
         }
         self.check_talk_power(id, talk_power)?;
+        if !self.valid_icon(&icon) {
+            return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
+        }
         let group = GroupInfo {
             id: self.db.groups.keys().max().copied().unwrap_or(0) + 1,
             name,
             permissions,
             talk_power,
+            icon,
         };
         self.db.groups.insert(group.id, group.clone());
         self.save();
@@ -1878,8 +1907,12 @@ impl State {
         name: Option<String>,
         permissions: Option<Permissions>,
         talk_power: Option<u32>,
+        icon: Option<Icon>,
     ) -> Reply {
         self.require(id, Permissions::MANAGE_GROUPS)?;
+        if icon.as_ref().is_some_and(|i| !self.valid_icon(i)) {
+            return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
+        }
         self.rate(id, |s| &mut s.channel_ops)?;
         self.require_group_rank(id, group)?;
         let name = match name {
@@ -1908,6 +1941,9 @@ impl State {
         let g = self.db.groups.get_mut(&group).expect("checked by require_group_rank");
         if let Some(p) = talk_power {
             g.talk_power = p;
+        }
+        if let Some(i) = icon {
+            g.icon = i;
         }
         if let Some(n) = name {
             g.name = n;
@@ -2087,6 +2123,81 @@ impl State {
         }
         self.require_rank(id, client)?;
         self.assign_group(client, group)
+    }
+
+    fn send_members(&mut self, id: ClientId, group: GroupId) -> Reply {
+        if !self.db.groups.contains_key(&group) {
+            return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
+        }
+        let mut members: Vec<GroupMember> = self
+            .sessions
+            .values()
+            .filter(|s| s.info.group == group)
+            .map(|s| GroupMember {
+                uid: s.info.uid.clone(),
+                nickname: s.info.nickname.clone(),
+                online: true,
+            })
+            .collect();
+        members.sort_by(|a, b| a.uid.cmp(&b.uid));
+        members.dedup_by(|a, b| a.uid == b.uid);
+        if group != self.db.default_group {
+            let offline = self
+                .db
+                .users
+                .iter()
+                .filter(|(uid, u)| u.group == group && !members.iter().any(|m| &m.uid == *uid))
+                .map(|(uid, u)| GroupMember {
+                    uid: uid.clone(),
+                    nickname: u.last_nickname.clone(),
+                    online: false,
+                })
+                .collect::<Vec<_>>();
+            members.extend(offline);
+        }
+        members.sort_by(|a, b| b.online.cmp(&a.online).then(a.nickname.to_lowercase().cmp(&b.nickname.to_lowercase())));
+        members.truncate(MAX_LISTED_MEMBERS);
+        self.send_to(id, ServerMsg::GroupMembers { group, members });
+        Ok(())
+    }
+
+    /// Changes the group of an identity, online or not.
+    fn set_user_group(&mut self, id: ClientId, uid: &str, group: GroupId) -> Reply {
+        self.require(id, Permissions::ASSIGN_GROUPS)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        if self.sessions.get(&id).is_some_and(|s| s.info.uid == uid) {
+            return deny(ErrorCode::InvalidRequest, "Eigene Gruppe kann nicht geändert werden");
+        }
+        let Some(new_perms) = self.db.groups.get(&group).map(|g| g.permissions) else {
+            return deny(ErrorCode::NotFound, "Gruppe existiert nicht");
+        };
+        if !self.may_grant(id, new_perms) {
+            return deny(ErrorCode::PermissionDenied, "Gruppe steht nicht unter deinem Rang");
+        }
+        let online: Vec<ClientId> = self.sessions.values().filter(|s| s.info.uid == uid).map(|s| s.info.id).collect();
+        for &client in &online {
+            self.require_rank(id, client)?;
+        }
+        if online.is_empty() {
+            let Some(current) = self.db.users.get(uid).map(|u| u.group) else {
+                return deny(ErrorCode::NotFound, "Nutzer ist in keiner besonderen Gruppe");
+            };
+            // The same rank rule as for online clients, judged by the stored group.
+            let (theirs, mine) = (self.db.group_permissions(current), self.permissions(id));
+            if !(theirs.is_subset_of(mine) && (theirs != mine || mine == Permissions::ALL)) {
+                return deny(ErrorCode::PermissionDenied, "Ziel hat denselben oder einen höheren Rang");
+            }
+            if group == self.db.default_group {
+                self.db.users.remove(uid);
+            } else if let Some(u) = self.db.users.get_mut(uid) {
+                u.group = group;
+            }
+            self.save();
+        }
+        for client in online {
+            self.assign_group(client, group)?;
+        }
+        Ok(())
     }
 
     fn assign_group(&mut self, client: ClientId, group: GroupId) -> Reply {

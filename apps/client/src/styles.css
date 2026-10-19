@@ -1292,3 +1292,60 @@ body.dialog-window #root {
   border-radius: 6px;
   cursor: pointer;
 }
+
+/* Groups: icons and members */
+.group-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.group-actions {
+  display: flex;
+  gap: 8px;
+}
+.group-list button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.group-list-icon,
+.group.group-icon {
+  display: inline-flex;
+  color: var(--warn);
+}
+.members h3 {
+  margin: 0 0 6px;
+}
+.member-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.member-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border);
+}
+.member-list li:first-child {
+  border-top: none;
+}
+.member-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.member-uid {
+  color: var(--muted);
+}
+.member-list .dot:not(.online) {
+  background: var(--muted);
+}

@@ -1,7 +1,7 @@
 import { codecLabel, parseSpacer, SILENT_CHANNEL } from "./api";
 import { SpacerLine } from "./Dialogs";
 import { AvatarView, IconView, StatusIcon } from "./icons";
-import type { ChannelInfo, ClientInfo, Snapshot } from "./api";
+import type { ChannelInfo, ClientInfo, GroupView, Snapshot } from "./api";
 
 interface Props {
   snap: Snapshot;
@@ -136,7 +136,7 @@ export function ChannelTree(p: Props) {
                   {p.localMutes.includes(c.uid) && <StatusIcon name="localMute" title="Von dir lokal stummgeschaltet" tone="muted" />}
                   {c.muted && <StatusIcon name="micOff" title="Mikrofon aus" tone="danger" />}
                   {c.deafened && <StatusIcon name="soundOff" title="Ton aus" tone="danger" />}
-                  <span className="group">{p.groupName(c.group)}</span>
+                  <GroupBadge group={p.snap.groups.find((g) => g.id === c.group)} />
                 </div>
               </li>
             ))}
@@ -166,5 +166,16 @@ export function ChannelTree(p: Props) {
       </div>
       <ul>{(children.get(null) ?? []).sort(byOrder).map((ch) => renderChannel(ch, 0))}</ul>
     </div>
+  );
+}
+
+/** The group's icon (its name as tooltip), or the name if it has no icon. */
+function GroupBadge({ group }: { group: GroupView | undefined }) {
+  if (!group) return null;
+  if (group.icon === "Default") return <span className="group">{group.name}</span>;
+  return (
+    <span className="group group-icon" title={group.name} aria-label={group.name}>
+      <IconView icon={group.icon} fallback="team" size={14} />
+    </span>
   );
 }

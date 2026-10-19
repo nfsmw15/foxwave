@@ -127,6 +127,8 @@ export interface GroupView {
   talk_power: number;
   /** All rights (Admin): never restricted by channel rules. */
   full: boolean;
+  /** Shown next to members' names; "Default" shows the group name instead. */
+  icon: Icon;
 }
 
 /** Same bits as `Permissions` in the protocol crate. */
@@ -150,6 +152,12 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
 
 export function permissionBits(names: string[]): number {
   return PERMISSIONS.filter((p) => names.includes(p.name)).reduce((bits, p) => bits | p.bit, 0);
+}
+
+export interface GroupMember {
+  uid: string;
+  nickname: string;
+  online: boolean;
 }
 
 export interface PrivilegeKeyInfo {
@@ -315,6 +323,7 @@ export type WindowKind =
   | "channel"
   | "server"
   | "groups"
+  | "keys"
   | "banlist"
   | "instance"
   | "invite";
@@ -403,11 +412,21 @@ export type ClientMsg =
   | "GetServerSettings"
   | { SetServerSettings: ServerSettingsUpdate }
   | { UploadIcon: { data: number[] } }
-  | { CreateGroup: { name: string; permissions: number; talk_power: number } }
-  | { EditGroup: { group: number; name: string | null; permissions: number | null; talk_power: number | null } }
+  | { CreateGroup: { name: string; permissions: number; talk_power: number; icon: Icon } }
+  | {
+      EditGroup: {
+        group: number;
+        name: string | null;
+        permissions: number | null;
+        talk_power: number | null;
+        icon: Icon | null;
+      };
+    }
   | { RequestTalk: { message: string | null } }
   | { SetTalker: { client: number; talker: boolean } }
   | { GetProfile: { client: number } }
+  | { ListGroupMembers: { group: number } }
+  | { SetUserGroup: { uid: string; group: number } }
   | { DeleteGroup: { group: number } }
   | { CreatePrivilegeKey: { group: number; description: string } }
   | "ListPrivilegeKeys"
@@ -511,6 +530,7 @@ export interface Handlers {
   icon: (id: string, url: string) => void;
   iconUploaded: (id: string) => void;
   keys: (keys: PrivilegeKeyInfo[]) => void;
+  groupMembers: (m: { group: number; members: GroupMember[] }) => void;
   keyCreated: (key: string) => void;
   connection: (tab: number, state: ConnectionState) => void;
   ping: (ms: number) => void;
@@ -543,6 +563,7 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
     listen<{ id: string; url: string }>("icon", (e) => h.icon?.(e.payload.id, e.payload.url)),
     listen<string>("icon-uploaded", (e) => h.iconUploaded?.(e.payload)),
     listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys?.(e.payload)),
+    listen<{ group: number; members: GroupMember[] }>("group-members", (e) => h.groupMembers?.(e.payload)),
     listen<string>("key-created", (e) => h.keyCreated?.(e.payload)),
     listen<TabPayload<ConnectionState>>("connection", (e) => h.connection?.(e.payload.tab, e.payload.data)),
     listen<number>("ping", (e) => h.ping?.(e.payload)),

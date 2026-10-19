@@ -35,6 +35,7 @@ struct GroupView {
     talk_power: u32,
     /// All rights (Admin): never restricted by channel rules.
     full: bool,
+    icon: Icon,
 }
 
 /// Permission bits by the names the UI uses.
@@ -129,6 +130,12 @@ struct ChatEvent {
     time_ms: u64,
     system: bool,
     attachment: Option<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+struct GroupMembersEvent {
+    group: GroupId,
+    members: Vec<GroupMember>,
 }
 
 #[derive(Clone, Serialize)]
@@ -284,6 +291,7 @@ impl Active {
                         && (g.permissions != perms || perms == Permissions::ALL),
                     talk_power: g.talk_power,
                     full: g.permissions == Permissions::ALL,
+                    icon: g.icon.clone(),
                 })
                 .collect(),
             perms: perms.into(),
@@ -1261,6 +1269,10 @@ impl App {
                 changed = false;
                 self.emit("keys", keys);
             }
+            ServerMsg::GroupMembers { group, members } => {
+                changed = false;
+                self.emit("group-members", GroupMembersEvent { group, members });
+            }
             ServerMsg::InviteCreated { token } => {
                 changed = false;
                 self.emit("invite-created", token);
@@ -1888,7 +1900,8 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("about", "Über VoiceChat", 460.0, 320.0, false),
     ("channel", "Kanal", 560.0, 720.0, true),
     ("server", "Server bearbeiten", 600.0, 760.0, true),
-    ("groups", "Gruppen & Rechte", 780.0, 640.0, true),
+    ("groups", "Gruppen & Rechte", 820.0, 700.0, true),
+    ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
     ("invite", "Einladen", 680.0, 600.0, true),

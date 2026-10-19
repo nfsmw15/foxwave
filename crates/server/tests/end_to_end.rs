@@ -1285,7 +1285,7 @@ async fn new_group(admin: &mut Connected, name: &str, permissions: Permissions) 
         .send(ClientMsg::CreateGroup {
             name: name.into(),
             permissions,
-            talk_power: 0,
+            talk_power: 0, icon: Icon::Default,
         })
         .unwrap();
     let ServerMsg::GroupCreated(g) = expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::GroupCreated(_))).await
@@ -1313,7 +1313,7 @@ async fn admin_manages_groups() {
             group: g.id,
             name: Some("VIP".into()),
             permissions: Some(more),
-            talk_power: None,
+            talk_power: None, icon: None,
         })
         .unwrap();
     let ServerMsg::GroupUpdated(updated) =
@@ -1350,18 +1350,18 @@ async fn group_management_cannot_escalate() {
     let denied = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
     // Create a group with rights the manager doesn't have.
     m.session
-        .send(ClientMsg::CreateGroup { name: "Bann".into(), permissions: Permissions::BAN_CLIENTS, talk_power: 0 })
+        .send(ClientMsg::CreateGroup { name: "Bann".into(), permissions: Permissions::BAN_CLIENTS, talk_power: 0, icon: Icon::Default })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // Edit their own group, the admin group, or lift a group to their own level.
     for group in [managers.id, 1] {
         m.session
-            .send(ClientMsg::EditGroup { group, name: Some("x".into()), permissions: None, talk_power: None })
+            .send(ClientMsg::EditGroup { group, name: Some("x".into()), permissions: None, talk_power: None, icon: None })
             .unwrap();
         expect_msg(&mut m.events, denied).await;
     }
     m.session
-        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(manager_perms), talk_power: None })
+        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(manager_perms), talk_power: None, icon: None })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // Group changes are rate limited (burst 5); continue in a fresh session.
@@ -1376,7 +1376,7 @@ async fn group_management_cannot_escalate() {
     expect_msg(&mut m.events, denied).await;
     // But lower groups are fine.
     m.session
-        .send(ClientMsg::EditGroup { group: 3, name: Some("Mitglied".into()), permissions: None, talk_power: None })
+        .send(ClientMsg::EditGroup { group: 3, name: Some("Mitglied".into()), permissions: None, talk_power: None, icon: None })
         .unwrap();
     expect_msg(&mut m.events, |x| matches!(x, ServerMsg::GroupUpdated(g) if g.name == "Mitglied")).await;
 }
@@ -1444,7 +1444,7 @@ async fn managers_cannot_mint_peers_but_full_admins_can_make_co_admins() {
     let denied = |x: &ServerMsg| matches!(x, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. });
     // A group equal to the manager's own rights...
     m.session
-        .send(ClientMsg::CreateGroup { name: "Klon".into(), permissions: manager_perms, talk_power: 0 })
+        .send(ClientMsg::CreateGroup { name: "Klon".into(), permissions: manager_perms, talk_power: 0, icon: Icon::Default })
         .unwrap();
     expect_msg(&mut m.events, denied).await;
     // ...keys for the manager's own group...
@@ -2566,4 +2566,42 @@ async fn silent_channels_silence_even_admins() {
     assert!(!voice_within(&mut listener, Duration::from_millis(400)).await);
     listener.session.send(ClientMsg::RequestTalk { message: Some("hallo".into()) }).unwrap();
     expect_msg(&mut listener.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+}
+
+async fn members(c: &mut Connected, group: GroupId) -> Vec<GroupMember> {
+    c.session.send(ClientMsg::ListGroupMembers { group }).unwrap();
+    let ServerMsg::GroupMembers { members, .. } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::GroupMembers { group: g, .. } if *g == group)).await
+    else {
+        unreachable!()
+    };
+    members
+}
+
+#[tokio::test]
+async fn group_members_are_listed_and_managed_offline() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mod_id = test_identity();
+    let mut moderator = connect(&server.addr, "moddi", &mod_id, Some(&server.fingerprint), None, None).await.unwrap();
+    let mod_client = moderator.welcome.your_id;
+    admin.session.send(ClientMsg::SetClientGroup { client: mod_client, group: 2 }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == mod_client && c.group == 2)).await;
+
+    let list = members(&mut admin, 2).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].nickname.as_str(), list[0].online), ("moddi", true));
+
+    // Still listed while offline, and can be taken out of the group then.
+    moderator.session.close();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientLeft { id, .. } if *id == mod_client)).await;
+    let list = members(&mut admin, 2).await;
+    assert_eq!((list[0].uid.as_str(), list[0].online), (mod_id.uid().as_str(), false));
+    admin.session.send(ClientMsg::SetUserGroup { uid: mod_id.uid(), group: 3 }).unwrap();
+    assert!(members(&mut admin, 2).await.is_empty());
+
+    // Normal users may not look.
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::ListGroupMembers { group: 1 }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }

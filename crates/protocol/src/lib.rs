@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -334,6 +334,9 @@ pub struct GroupInfo {
     /// Compared with a channel's `needed_talk_power`.
     #[serde(default)]
     pub talk_power: u32,
+    /// Shown next to members' names instead of the group name.
+    #[serde(default)]
+    pub icon: Icon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,12 +453,14 @@ pub enum ClientMsg {
         name: String,
         permissions: Permissions,
         talk_power: u32,
+        icon: Icon,
     },
     EditGroup {
         group: GroupId,
         name: Option<String>,
         permissions: Option<Permissions>,
         talk_power: Option<u32>,
+        icon: Option<Icon>,
     },
     /// Members fall back to the default group.
     DeleteGroup {
@@ -488,6 +493,18 @@ pub enum ClientMsg {
         target: TextTarget,
         name: String,
         size: u64,
+    },
+    /// Who is in a group. Requires ASSIGN_GROUPS or MANAGE_GROUPS; answered
+    /// with `GroupMembers`.
+    ListGroupMembers {
+        group: GroupId,
+    },
+    /// Puts an identity (online or not) into a group. Same rules as
+    /// `SetClientGroup`: both its current and the new group must be below
+    /// the actor's rank.
+    SetUserGroup {
+        uid: String,
+        group: GroupId,
     },
     /// Ask to speak in the current channel (`None` withdraws the request).
     RequestTalk {
@@ -770,6 +787,17 @@ pub struct PrivilegeKeyInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub uid: String,
+    /// Current nickname if online, else the last one seen.
+    pub nickname: String,
+    pub online: bool,
+}
+
+/// Group members listed at most in one reply.
+pub const MAX_LISTED_MEMBERS: usize = 2000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteInfo {
     pub token: String,
     pub description: String,
@@ -950,6 +978,12 @@ pub enum ServerMsg {
     },
     /// Reply to `ListInvites` and after creating/deleting an invite.
     Invites(Vec<InviteInfo>),
+    /// Reply to `ListGroupMembers`. For the default group only the members
+    /// online are listed (everyone else is in it too).
+    GroupMembers {
+        group: GroupId,
+        members: Vec<GroupMember>,
+    },
     /// Reply to `GetProfile`.
     Profile {
         client: ClientId,
@@ -1308,6 +1342,7 @@ mod tests {
                     name: wide(MAX_CHANNEL_NAME_LEN),
                     permissions: Permissions::ALL,
                     talk_power: u32::MAX,
+                    icon: Icon::Custom("a".repeat(64)),
                 })
                 .collect(),
         });

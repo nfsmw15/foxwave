@@ -1,6 +1,16 @@
 // Group and privilege key management.
-import { useState } from "react";
-import { PERMISSIONS, permissionBits, type ClientMsg, type GroupView, type PrivilegeKeyInfo, type Snapshot } from "./api";
+import { useEffect, useState } from "react";
+import {
+  PERMISSIONS,
+  permissionBits,
+  type ClientMsg,
+  type GroupMember,
+  type GroupView,
+  type Icon,
+  type PrivilegeKeyInfo,
+  type Snapshot,
+} from "./api";
+import { IconPicker, IconView } from "./icons";
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
@@ -9,34 +19,14 @@ const date = (secs: number) =>
 
 export function GroupsDialog(p: {
   snap: Snapshot;
-  keys: PrivilegeKeyInfo[] | null;
-  createdKey: string | null;
+  /** Members of the selected group, as last reported; null while loading. */
+  members: { group: number; list: GroupMember[] } | null;
   onSend: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
-  const canManage = p.snap.perms.manage_groups;
-  const canKeys = p.snap.perms.assign_groups;
-  const [tab, setTab] = useState<"groups" | "keys">(canManage ? "groups" : "keys");
-
   return (
     <Modal title="Gruppen & Rechte" onClose={p.onClose} wide>
-      <div className="tabs inline">
-        {canManage && (
-          <button className={tab === "groups" ? "tab active" : "tab"} onClick={() => setTab("groups")}>
-            Gruppen
-          </button>
-        )}
-        {canKeys && (
-          <button className={tab === "keys" ? "tab active" : "tab"} onClick={() => setTab("keys")}>
-            Berechtigungsschlüssel
-          </button>
-        )}
-      </div>
-      {tab === "groups" ? (
-        <GroupsTab snap={p.snap} onSend={p.onSend} />
-      ) : (
-        <KeysTab snap={p.snap} keys={p.keys} createdKey={p.createdKey} onSend={p.onSend} />
-      )}
+      <GroupsTab snap={p.snap} members={p.members} onSend={p.onSend} />
       <div className="actions">
         <button className="primary" onClick={p.onClose}>
           Schließen
@@ -46,12 +36,47 @@ export function GroupsDialog(p: {
   );
 }
 
-function GroupsTab({ snap, onSend }: { snap: Snapshot; onSend: (msg: ClientMsg) => void }) {
+export function KeysDialog(p: {
+  snap: Snapshot;
+  keys: PrivilegeKeyInfo[] | null;
+  createdKey: string | null;
+  onSend: (msg: ClientMsg) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal title="Berechtigungsschlüssel" onClose={p.onClose} wide>
+      <KeysTab snap={p.snap} keys={p.keys} createdKey={p.createdKey} onSend={p.onSend} />
+      <div className="actions">
+        <button className="primary" onClick={p.onClose}>
+          Schließen
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function GroupsTab({
+  snap,
+  members,
+  onSend,
+}: {
+  snap: Snapshot;
+  members: { group: number; list: GroupMember[] } | null;
+  onSend: (msg: ClientMsg) => void;
+}) {
   const [selected, setSelected] = useState<number | "new">(snap.groups[0]?.id ?? "new");
   const group = selected === "new" ? null : snap.groups.find((g) => g.id === selected) ?? null;
   const myGroup = snap.groups.find((g) => g.id === snap.clients.find((c) => c.id === snap.my_id)?.group);
   const mine = new Set(myGroup?.permissions ?? []);
   const myTalkPower = snap.instance_admin || myGroup?.full ? 10000 : (myGroup?.talk_power ?? 0);
+  const canManage = snap.perms.manage_groups;
+
+  // Members change when people join, leave or move between groups.
+  const membership = snap.clients.map((c) => `${c.uid}:${c.group}`).join(",");
+  useEffect(() => {
+    if (typeof selected === "number") onSend({ ListGroupMembers: { group: selected } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, membership]);
 
   return (
     <div className="groups">
@@ -59,28 +84,89 @@ function GroupsTab({ snap, onSend }: { snap: Snapshot; onSend: (msg: ClientMsg) 
         {snap.groups.map((g) => (
           <li key={g.id}>
             <button className={selected === g.id ? "selected" : undefined} onClick={() => setSelected(g.id)}>
+              {g.icon !== "Default" && (
+                <span className="group-list-icon">
+                  <IconView icon={g.icon} fallback="team" size={14} />
+                </span>
+              )}
               {g.name}
               {!g.editable && <span className="hint"> 🔒</span>}
             </button>
           </li>
         ))}
-        <li>
-          <button className={selected === "new" ? "selected" : undefined} onClick={() => setSelected("new")}>
-            + Neue Gruppe
-          </button>
-        </li>
+        {canManage && (
+          <li>
+            <button className={selected === "new" ? "selected" : undefined} onClick={() => setSelected("new")}>
+              + Neue Gruppe
+            </button>
+          </li>
+        )}
       </ul>
-      <GroupEditor
-        key={selected}
-        group={group}
-        mine={mine}
-        isDefault={group?.id === 3}
-        myTalkPower={myTalkPower}
-        onSend={(msg) => {
-          onSend(msg);
-          if (selected === "new") setSelected(snap.groups[0]?.id ?? "new");
-        }}
-      />
+      <div className="group-main">
+        <GroupEditor
+          key={selected}
+          group={group}
+          mine={mine}
+          canManage={canManage}
+          isDefault={group?.id === 3}
+          myTalkPower={myTalkPower}
+          onSend={(msg) => {
+            onSend(msg);
+            if (selected === "new") setSelected(snap.groups[0]?.id ?? "new");
+          }}
+        />
+        {group && (
+          <MemberList
+            group={group}
+            isDefault={group.id === 3}
+            myUid={snap.clients.find((c) => c.id === snap.my_id)?.uid ?? ""}
+            canAssign={snap.perms.assign_groups}
+            members={members?.group === group.id ? members.list : null}
+            onRemove={(uid) => {
+              onSend({ SetUserGroup: { uid, group: 3 } });
+              onSend({ ListGroupMembers: { group: group.id } });
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MemberList(p: {
+  group: GroupView;
+  isDefault: boolean;
+  myUid: string;
+  canAssign: boolean;
+  members: GroupMember[] | null;
+  onRemove: (uid: string) => void;
+}) {
+  return (
+    <div className="members">
+      <h3>Mitglieder</h3>
+      {p.isDefault && <p className="hint">Alle, die keiner anderen Gruppe angehören. Hier stehen nur die gerade Verbundenen.</p>}
+      {p.members === null ? (
+        <p className="hint">Lade …</p>
+      ) : p.members.length === 0 ? (
+        <p className="hint">Niemand ist in dieser Gruppe.</p>
+      ) : (
+        <ul className="member-list">
+          {p.members.map((m) => (
+            <li key={m.uid}>
+              <span className={m.online ? "dot online" : "dot"} title={m.online ? "Verbunden" : "Nicht verbunden"} />
+              <span className="member-name">{m.nickname || "–"}</span>
+              <span className="mono member-uid" title={m.uid}>
+                {m.uid.slice(0, 12)}…
+              </span>
+              {p.canAssign && !p.isDefault && p.group.assignable && m.uid !== p.myUid && (
+                <button className="small" title="Zurück in die Standardgruppe" onClick={() => p.onRemove(m.uid)}>
+                  Entfernen
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -88,14 +174,16 @@ function GroupsTab({ snap, onSend }: { snap: Snapshot; onSend: (msg: ClientMsg) 
 function GroupEditor(p: {
   group: GroupView | null;
   mine: Set<string>;
+  canManage: boolean;
   isDefault: boolean;
   myTalkPower: number;
   onSend: (msg: ClientMsg) => void;
 }) {
   const [name, setName] = useState(p.group?.name ?? "");
   const [talkPower, setTalkPower] = useState(p.group?.talk_power ?? 0);
+  const [icon, setIcon] = useState<Icon>(p.group?.icon ?? "Default");
   const [perms, setPerms] = useState<Set<string>>(new Set(p.group?.permissions ?? ["talk", "send_text"]));
-  const editable = p.group ? p.group.editable : true;
+  const editable = p.canManage && (p.group ? p.group.editable : true);
   const toggle = (perm: string) => {
     const next = new Set(perms);
     if (next.has(perm)) next.delete(perm);
@@ -111,15 +199,16 @@ function GroupEditor(p: {
           name: name !== p.group.name ? name : null,
           permissions,
           talk_power: talkPower !== p.group.talk_power ? talkPower : null,
+          icon: JSON.stringify(icon) !== JSON.stringify(p.group.icon) ? icon : null,
         },
       });
     } else {
-      p.onSend({ CreateGroup: { name, permissions, talk_power: talkPower } });
+      p.onSend({ CreateGroup: { name, permissions, talk_power: talkPower, icon } });
     }
   };
   return (
     <div className="group-editor">
-      {!editable && (
+      {!editable && p.canManage && (
         <p className="hint">Diese Gruppe hat so viele Rechte wie du oder mehr und kann von dir nicht geändert werden.</p>
       )}
       <label>
@@ -137,6 +226,12 @@ function GroupEditor(p: {
           onChange={(e) => setTalkPower(Math.max(0, Math.min(p.myTalkPower, Math.round(Number(e.target.value) || 0))))}
         />
       </label>
+      {editable && (
+        <fieldset>
+          <legend>Icon (steht hinter dem Namen der Mitglieder; ohne Icon der Gruppenname)</legend>
+          <IconPicker value={icon} fallback="team" onChange={setIcon} />
+        </fieldset>
+      )}
       <div className="perm-grid">
         {PERMISSIONS.map((perm) => (
           <label key={perm.name} className="check" title={perm.description}>
@@ -151,19 +246,19 @@ function GroupEditor(p: {
           </label>
         ))}
       </div>
-      <div className="actions">
-        {p.group && editable && !p.isDefault && (
-          <button className="danger" onClick={() => p.onSend({ DeleteGroup: { group: p.group!.id } })}>
-            Gruppe löschen
-          </button>
-        )}
-        <span className="grow" />
-        {editable && (
+      {editable && (
+        <div className="group-actions">
+          {p.group && !p.isDefault && (
+            <button className="danger" onClick={() => p.onSend({ DeleteGroup: { group: p.group!.id } })}>
+              Gruppe löschen
+            </button>
+          )}
+          <span className="grow" />
           <button className="primary" disabled={!name.trim()} onClick={save}>
             {p.group ? "Speichern" : "Gruppe anlegen"}
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

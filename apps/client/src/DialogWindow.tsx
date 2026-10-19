@@ -8,6 +8,7 @@ import {
   type BanInfo,
   type Bookmark,
   type ClientMsg,
+  type GroupMember,
   type InstanceAdminInfo,
   type InstanceSettings,
   type InviteInfo,
@@ -24,7 +25,7 @@ import { SettingsDialog } from "./SettingsDialog";
 import { ProfileEditDialog } from "./Profile";
 import { FavoritesDialog } from "./Favorites";
 import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
-import { GroupsDialog } from "./Groups";
+import { GroupsDialog, KeysDialog } from "./Groups";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
@@ -59,6 +60,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
   const [bans, setBans] = useState<BanInfo[] | null>(null);
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
   const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
+  const [members, setMembers] = useState<{ group: number; list: GroupMember[] } | null>(null);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
@@ -90,6 +92,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       banlist: setBans,
       serverSettings: setServerSettings,
       keys: setKeys,
+      groupMembers: (m) => setMembers({ group: m.group, list: m.members }),
       keyCreated: setCreatedKey,
       invites: setInvites,
       inviteCreated: setCreatedInvite,
@@ -112,7 +115,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
         setSettings(b.settings);
         setSnap(b.snapshot);
         for (const msg of INITIAL_REQUESTS[kind] ?? []) api.send(msg).catch((e) => setError(errorText(e)));
-        if (kind === "groups" && b.snapshot.perms.assign_groups) api.send("ListPrivilegeKeys").catch(() => {});
+        if (kind === "keys") api.send("ListPrivilegeKeys").catch((e) => setError(errorText(e)));
         if (kind === "invite" && b.snapshot.has_password && b.snapshot.perms.create_invites)
           api.send("ListInvites").catch(() => {});
       })
@@ -182,7 +185,9 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
           <p className="hint window-loading">Lade …</p>
         );
       case "groups":
-        return <GroupsDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;
+        return <GroupsDialog snap={snap} members={members} onSend={send} onClose={close} />;
+      case "keys":
+        return <KeysDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;
       case "banlist":
         return <BanListDialog bans={bans} onUnban={(id) => send({ Unban: { ban: id } })} onClose={close} />;
       case "instance":

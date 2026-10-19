@@ -524,6 +524,7 @@ export default function App() {
     }
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
+    if (snap.perms.assign_groups) items.push({ label: "Berechtigungsschlüssel …", action: () => openWindow("keys") });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste …", action: openBanList });
     return items;
   };

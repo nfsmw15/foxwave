@@ -267,17 +267,18 @@ impl Persisted {
             .union(Permissions::GRANT_TALK);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
-            (GROUP_ADMIN, "Admin", Permissions::ALL, 100),
-            (GROUP_MODERATOR, "Moderator", moderator, 50),
+            (GROUP_ADMIN, "Admin", Permissions::ALL, 100, Icon::Builtin("crown".into())),
+            (GROUP_MODERATOR, "Moderator", moderator, 50, Icon::Builtin("shield".into())),
             (
                 GROUP_NORMAL,
                 "Normal",
                 Permissions::TALK.union(Permissions::SEND_TEXT),
                 0,
+                Icon::Default,
             ),
         ]
         .into_iter()
-        .map(|(id, name, permissions, talk_power)| {
+        .map(|(id, name, permissions, talk_power, icon)| {
             (
                 id,
                 GroupInfo {
@@ -285,6 +286,7 @@ impl Persisted {
                     name: name.into(),
                     permissions,
                     talk_power,
+                    icon,
                 },
             )
         })
