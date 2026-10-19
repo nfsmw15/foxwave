@@ -1,0 +1,217 @@
+// A dialog in its own window. It loads what it needs from the client core,
+// listens to the same events as the main window and sends its own requests.
+import { useEffect, useState } from "react";
+import { emit } from "@tauri-apps/api/event";
+import {
+  api,
+  errorText,
+  type BanInfo,
+  type Bookmark,
+  type ClientMsg,
+  type InstanceAdminInfo,
+  type InstanceSettings,
+  type InviteInfo,
+  type PrivilegeKeyInfo,
+  type ServerSettings,
+  type Settings,
+  type Snapshot,
+  type VServerInfo,
+  type WindowKind,
+  subscribe,
+} from "./api";
+import { BanListDialog, ChannelDialog, InWindow, ServerSettingsDialog } from "./Dialogs";
+import { SettingsDialog } from "./SettingsDialog";
+import { ProfileEditDialog } from "./Profile";
+import { FavoritesDialog } from "./Favorites";
+import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
+import { GroupsDialog } from "./Groups";
+import { InstanceDialog } from "./Instance";
+import { InviteDialog } from "./Invite";
+import { avatarArrived, iconArrived, iconUploaded } from "./icons";
+
+/** Which dialog this window shows, from its URL (`#window=kind&p=…`). */
+export function windowRoute(): { kind: WindowKind; params: Record<string, unknown> } | null {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const kind = hash.get("window") as WindowKind | null;
+  if (!kind) return null;
+  let params: Record<string, unknown> = {};
+  try {
+    params = JSON.parse(hash.get("p") || "{}") ?? {};
+  } catch {
+    params = {};
+  }
+  return { kind, params };
+}
+
+/** Requests a dialog sends when it opens; the replies arrive as events. */
+const INITIAL_REQUESTS: Partial<Record<WindowKind, ClientMsg[]>> = {
+  server: ["GetServerSettings"],
+  banlist: ["ListBans"],
+  instance: ["ListVServers"],
+};
+
+export function DialogWindow({ kind, params }: { kind: WindowKind; params: Record<string, unknown> }) {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [focused, setFocused] = useState<number | null>(null);
+  const [level, setLevel] = useState(-100);
+  const [error, setError] = useState<string | null>(null);
+  const [bans, setBans] = useState<BanInfo[] | null>(null);
+  const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
+  const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
+  const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [invites, setInvites] = useState<InviteInfo[] | null>(null);
+  const [createdInvite, setCreatedInvite] = useState<string | null>(null);
+  const [vservers, setVservers] = useState<VServerInfo[] | null>(null);
+  const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
+  const [instanceAdmins, setInstanceAdmins] = useState<InstanceAdminInfo[]>([]);
+  const [vserverKey, setVserverKey] = useState<{ id: number; key: string } | null>(null);
+  const [instanceKey, setInstanceKey] = useState<string | null>(null);
+
+  const close = () => {
+    api.closeWindow().catch(() => window.close());
+  };
+  const send = (msg: ClientMsg) => api.send(msg).catch((e) => setError(errorText(e)));
+
+  useEffect(() => {
+    document.body.classList.add("dialog-window");
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    let tab: number | null = null;
+    subscribe({
+      settings: setSettings,
+      tabs: (ev) => {
+        tab = ev.focused;
+        setFocused(ev.focused);
+      },
+      snapshot: (t, s) => t === tab && setSnap(s),
+      level: setLevel,
+      notice: (n) => n.level === "error" && setError(n.text),
+      banlist: setBans,
+      serverSettings: setServerSettings,
+      keys: setKeys,
+      keyCreated: setCreatedKey,
+      invites: setInvites,
+      inviteCreated: setCreatedInvite,
+      vservers: (v) => {
+        setVservers(v.vservers);
+        setInstanceSettings(v.settings);
+        setInstanceAdmins(v.admins);
+      },
+      vserverKey: setVserverKey,
+      instanceKey: setInstanceKey,
+      icon: iconArrived,
+      iconUploaded,
+      avatar: avatarArrived,
+    }).then((u) => (cancelled ? u() : (off = u)));
+    api
+      .bootstrap()
+      .then((b) => {
+        tab = b.tabs.focused;
+        setFocused(b.tabs.focused);
+        setSettings(b.settings);
+        setSnap(b.snapshot);
+        for (const msg of INITIAL_REQUESTS[kind] ?? []) api.send(msg).catch((e) => setError(errorText(e)));
+        if (kind === "groups" && b.snapshot.perms.assign_groups) api.send("ListPrivilegeKeys").catch(() => {});
+        if (kind === "invite" && b.snapshot.has_password && b.snapshot.perms.create_invites)
+          api.send("ListInvites").catch(() => {});
+      })
+      .catch((e) => setError(errorText(e)));
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [kind]);
+
+  const saveSettings = async (s: Settings) => {
+    await api.saveSettings(s);
+    setSettings(s);
+  };
+
+  if (!settings || !snap || focused === null) return <p className="hint window-loading">Lade …</p>;
+
+  const content = (() => {
+    switch (kind) {
+      case "settings":
+        return <SettingsDialog settings={settings} level={level} connected={snap.connected} onSave={saveSettings} onClose={close} />;
+      case "profile":
+        return <ProfileEditDialog settings={settings} onSave={saveSettings} onClose={close} />;
+      case "favorites":
+        return (
+          <FavoritesDialog
+            settings={settings}
+            onSave={saveSettings}
+            // Connecting is the main window's job (dialogs for new servers etc.).
+            onConnect={(b: Bookmark) => emit("connect-bookmark", b).then(close)}
+            onClose={close}
+          />
+        );
+      case "license":
+        return <LicenseDialog onClose={close} />;
+      case "thirdparty":
+        return <ThirdPartyDialog onClose={close} />;
+      case "about":
+        return <AboutDialog onClose={close} onLicense={() => api.openWindow("license")} />;
+      case "channel": {
+        const editId = typeof params.edit === "number" ? params.edit : null;
+        const parent = typeof params.parent === "number" ? params.parent : null;
+        const edit = editId === null ? undefined : snap.channels.find((c) => c.id === editId);
+        if (editId !== null && !edit) return <p className="hint">Der Kanal existiert nicht mehr.</p>;
+        return (
+          <ChannelDialog
+            parent={parent}
+            edit={edit}
+            parentName={snap.channels.find((c) => c.id === parent)?.name}
+            groups={snap.groups}
+            isDefault={edit?.id === snap.default_channel}
+            onSubmit={send}
+            onClose={close}
+          />
+        );
+      }
+      case "server":
+        return serverSettings ? (
+          <ServerSettingsDialog
+            channels={snap.channels}
+            instanceAdmin={snap.instance_admin}
+            current={serverSettings}
+            onSubmit={send}
+            onClose={close}
+          />
+        ) : (
+          <p className="hint window-loading">Lade …</p>
+        );
+      case "groups":
+        return <GroupsDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;
+      case "banlist":
+        return <BanListDialog bans={bans} onUnban={(id) => send({ Unban: { ban: id } })} onClose={close} />;
+      case "instance":
+        return (
+          <InstanceDialog
+            vservers={vservers}
+            settings={instanceSettings}
+            createdKey={vserverKey}
+            admins={instanceAdmins}
+            instanceKey={instanceKey}
+            myUid={snap.clients.find((c) => c.id === snap.my_id)?.uid ?? ""}
+            host={snap.address.split("/")[0]}
+            onSend={send}
+            onClose={close}
+          />
+        );
+      case "invite":
+        return <InviteDialog snap={snap} invites={invites} createdToken={createdInvite} onSend={send} onClose={close} />;
+    }
+  })();
+
+  return (
+    <InWindow.Provider value={true}>
+      {content}
+      {error && (
+        <p className="error window-error" onClick={() => setError(null)}>
+          {error}
+        </p>
+      )}
+    </InWindow.Provider>
+  );
+}

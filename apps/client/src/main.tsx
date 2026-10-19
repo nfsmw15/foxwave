@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { DialogWindow, windowRoute } from "./DialogWindow";
 import "./styles.css";
 
 // No browser context menu ("Neu laden", "Untersuchen", …): the app has its own
@@ -12,8 +13,8 @@ document.addEventListener("contextmenu", (e) => {
   if (!editable && !hasSelection) e.preventDefault();
 });
 
+// Dialog windows load the same page with `#window=…` in the URL.
+const route = windowRoute();
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
+  <StrictMode>{route ? <DialogWindow kind={route.kind} params={route.params} /> : <App />}</StrictMode>,
 );

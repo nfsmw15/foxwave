@@ -1256,3 +1256,39 @@ a.link {
 .server-tab-new:hover {
   color: var(--text);
 }
+
+/* Dialogs in their own window */
+body.dialog-window,
+body.dialog-window #root {
+  overflow: auto;
+  background: var(--panel);
+}
+.modal.in-window {
+  width: 100%;
+  min-height: 100vh;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+.modal.in-window > .actions {
+  position: sticky;
+  bottom: 0;
+  margin: 0 -20px -18px;
+  padding: 12px 20px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.window-loading {
+  padding: 20px;
+}
+.window-error {
+  position: fixed;
+  left: 20px;
+  right: 20px;
+  bottom: 72px;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  cursor: pointer;
+}

@@ -698,6 +698,9 @@ impl App {
             return;
         }
         let old = self.focused.swap(tab, Ordering::SeqCst);
+        if old != tab {
+            close_tab_windows(&self.handle);
+        }
         if old != tab && self.echo_test.swap(false, Ordering::Relaxed) {
             // The echo test belongs to the tab we leave.
             let _ = self.send_to(old, ClientMsg::SetEchoTest { on: false });
@@ -1502,6 +1505,8 @@ impl App {
     fn apply_settings(&self, new: Settings) -> Result<(), String> {
         let old = std::mem::replace(&mut *self.settings.lock().unwrap(), new.clone());
         self.save_settings_file();
+        // Every window shows the same settings.
+        self.emit("settings", new.clone());
         if old.profile != new.profile {
             let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
             for tab in ids {
@@ -1872,6 +1877,74 @@ fn audio_preview(app: AppState, on: bool) {
     app.sync_audio();
 }
 
+/// Dialogs that open as their own window: kind, title, size, and whether
+/// they belong to the server tab they were opened for.
+const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
+    ("settings", "Einstellungen", 660.0, 760.0, false),
+    ("profile", "Mein Profil", 480.0, 600.0, false),
+    ("favorites", "Favoriten", 620.0, 520.0, false),
+    ("license", "Lizenz", 720.0, 720.0, false),
+    ("thirdparty", "Drittanbieter-Lizenzen", 760.0, 720.0, false),
+    ("about", "Über VoiceChat", 460.0, 320.0, false),
+    ("channel", "Kanal", 560.0, 720.0, true),
+    ("server", "Server bearbeiten", 600.0, 760.0, true),
+    ("groups", "Gruppen & Rechte", 780.0, 640.0, true),
+    ("banlist", "Bannliste", 720.0, 520.0, true),
+    ("instance", "Instanz verwalten", 800.0, 700.0, true),
+    ("invite", "Einladen", 680.0, 600.0, true),
+];
+
+/// Opens a dialog in its own window (or brings an open one to the front).
+/// `params` is already URL-encoded by the UI.
+#[tauri::command]
+fn open_window(app: AppState, kind: String, params: Option<String>) -> Result<(), String> {
+    let &(kind, title, width, height, _) =
+        WINDOWS.iter().find(|w| w.0 == kind).ok_or("Unbekanntes Fenster")?;
+    let label = format!("dlg-{kind}");
+    if let Some(existing) = app.handle.get_webview_window(&label) {
+        if params.is_none() {
+            let _ = existing.unminimize();
+            return existing.set_focus().map_err(|e| e.to_string());
+        }
+        // Same kind with other content (e.g. another channel): replace it.
+        let _ = existing.destroy();
+    }
+    let params = params.unwrap_or_default();
+    if !params.bytes().all(|b| b.is_ascii_alphanumeric() || b"%-_.~".contains(&b)) {
+        return Err("Ungültige Fensterdaten".into());
+    }
+    let url = format!("index.html#window={kind}&p={params}");
+    let mut builder = tauri::WebviewWindowBuilder::new(&app.handle, label, tauri::WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(width, height)
+        .min_inner_size(width.min(420.0), height.min(320.0));
+    #[cfg(desktop)]
+    if let Some(main) = app.handle.get_webview_window("main") {
+        builder = builder.parent(&main).map_err(|e| e.to_string())?;
+    }
+    builder.build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Closes the dialog window that calls it.
+#[tauri::command]
+fn close_window(window: tauri::WebviewWindow) {
+    if window.label() != "main" {
+        let _ = window.close();
+    }
+}
+
+/// Dialogs about one server close when another tab comes to the front, so
+/// they never act on the wrong server.
+fn close_tab_windows(handle: &AppHandle) {
+    for (kind, .., per_tab) in WINDOWS {
+        if *per_tab {
+            if let Some(w) = handle.get_webview_window(&format!("dlg-{kind}")) {
+                let _ = w.close();
+            }
+        }
+    }
+}
+
 pub(crate) fn show_main_window(handle: &AppHandle) {
     if let Some(w) = handle.get_webview_window("main") {
         let _ = w.unminimize();
@@ -2021,6 +2094,26 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                // The settings window may have left the microphone tests or
+                // the level preview running; closing it ends them.
+                if window.label() == "dlg-settings" && matches!(event, tauri::WindowEvent::Destroyed) {
+                    let app = window.state::<Arc<App>>();
+                    app.preview.store(false, Ordering::Relaxed);
+                    app.loopback.store(false, Ordering::Relaxed);
+                    if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+                        audio.set_loopback(false);
+                    }
+                    if app.echo_test.swap(false, Ordering::Relaxed) {
+                        let _ = app.send(ClientMsg::SetEchoTest { on: false });
+                        if let Some(audio) = app.audio.lock().unwrap().as_ref() {
+                            audio.set_echo_test(false);
+                        }
+                    }
+                    app.sync_audio();
+                }
+                return; // dialog windows simply close
+            }
             // Keep running in the tray instead of quitting, if enabled.
             if let tauri::WindowEvent::Focused(focused) = event {
                 let app = window.state::<Arc<App>>();
@@ -2047,6 +2140,8 @@ pub fn run() {
             focus_tab,
             close_tab,
             tab_snapshot,
+            open_window,
+            close_window,
             parse_link,
             take_invite_link,
             make_invite_link,

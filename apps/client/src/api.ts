@@ -305,6 +305,20 @@ export interface Settings {
   hear_background: boolean;
 }
 
+export type WindowKind =
+  | "settings"
+  | "profile"
+  | "favorites"
+  | "license"
+  | "thirdparty"
+  | "about"
+  | "channel"
+  | "server"
+  | "groups"
+  | "banlist"
+  | "instance"
+  | "invite";
+
 /** An event that belongs to one server tab. */
 interface TabPayload<T> {
   tab: number;
@@ -471,6 +485,13 @@ export const api = {
   openLink: (url: string) => invoke<void>("open_link", { url }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   quit: () => invoke<void>("quit_app"),
+  /** Opens a dialog in its own window; `params` travels in the window's URL. */
+  openWindow: (kind: WindowKind, params?: unknown) =>
+    invoke<void>("open_window", {
+      kind,
+      params: params === undefined ? null : encodeURIComponent(JSON.stringify(params)),
+    }),
+  closeWindow: () => invoke<void>("close_window"),
   setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
   setEchoTest: (on: boolean) => invoke<void>("set_echo_test", { on }),
 };
@@ -479,6 +500,8 @@ export interface Handlers {
   snapshot: (tab: number, s: Snapshot) => void;
   chat: (tab: number, c: ChatEvent) => void;
   tabs: (t: TabsEvent) => void;
+  /** Settings changed (in any window). */
+  settings: (s: Settings) => void;
   notice: (n: Notice) => void;
   speaking: (ids: number[]) => void;
   level: (db: number) => void;
@@ -505,39 +528,40 @@ export interface Handlers {
   uploadProgress: (p: UploadProgress) => void;
 }
 
-export async function subscribe(h: Handlers): Promise<UnlistenFn> {
+export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
   const offs = await Promise.all([
-    listen<TabPayload<Snapshot>>("snapshot", (e) => h.snapshot(e.payload.tab, e.payload.data)),
-    listen<TabPayload<ChatEvent>>("chat", (e) => h.chat(e.payload.tab, e.payload.data)),
-    listen<TabsEvent>("tabs", (e) => h.tabs(e.payload)),
-    listen<Notice>("notice", (e) => h.notice(e.payload)),
-    listen<number[]>("speaking", (e) => h.speaking(e.payload)),
-    listen<number>("level", (e) => h.level(e.payload)),
-    listen<boolean>("ptt", (e) => h.ptt(e.payload)),
-    listen<BanInfo[]>("banlist", (e) => h.banlist(e.payload)),
-    listen<ServerSettings>("server-settings", (e) => h.serverSettings(e.payload)),
-    listen<{ id: string; url: string }>("icon", (e) => h.icon(e.payload.id, e.payload.url)),
-    listen<string>("icon-uploaded", (e) => h.iconUploaded(e.payload)),
-    listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys(e.payload)),
-    listen<string>("key-created", (e) => h.keyCreated(e.payload)),
-    listen<TabPayload<ConnectionState>>("connection", (e) => h.connection(e.payload.tab, e.payload.data)),
-    listen<number>("ping", (e) => h.ping(e.payload)),
-    listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke(e.payload)),
+    listen<TabPayload<Snapshot>>("snapshot", (e) => h.snapshot?.(e.payload.tab, e.payload.data)),
+    listen<TabPayload<ChatEvent>>("chat", (e) => h.chat?.(e.payload.tab, e.payload.data)),
+    listen<TabsEvent>("tabs", (e) => h.tabs?.(e.payload)),
+    listen<Settings>("settings", (e) => h.settings?.(e.payload)),
+    listen<Notice>("notice", (e) => h.notice?.(e.payload)),
+    listen<number[]>("speaking", (e) => h.speaking?.(e.payload)),
+    listen<number>("level", (e) => h.level?.(e.payload)),
+    listen<boolean>("ptt", (e) => h.ptt?.(e.payload)),
+    listen<BanInfo[]>("banlist", (e) => h.banlist?.(e.payload)),
+    listen<ServerSettings>("server-settings", (e) => h.serverSettings?.(e.payload)),
+    listen<{ id: string; url: string }>("icon", (e) => h.icon?.(e.payload.id, e.payload.url)),
+    listen<string>("icon-uploaded", (e) => h.iconUploaded?.(e.payload)),
+    listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys?.(e.payload)),
+    listen<string>("key-created", (e) => h.keyCreated?.(e.payload)),
+    listen<TabPayload<ConnectionState>>("connection", (e) => h.connection?.(e.payload.tab, e.payload.data)),
+    listen<number>("ping", (e) => h.ping?.(e.payload)),
+    listen<{ from: number; from_name: string; message: string }>("poke", (e) => h.poke?.(e.payload)),
     listen<{ vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }>("vservers", (e) =>
-      h.vservers(e.payload),
+      h.vservers?.(e.payload),
     ),
-    listen<string>("instance-key", (e) => h.instanceKey(e.payload)),
+    listen<string>("instance-key", (e) => h.instanceKey?.(e.payload)),
     listen<TabPayload<{ channel: number | null; entries: HistoryEntry[] }>>("history", (e) =>
-      h.history(e.payload.tab, e.payload.data),
+      h.history?.(e.payload.tab, e.payload.data),
     ),
-    listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey(e.payload)),
-    listen<InviteInfo[]>("invites", (e) => h.invites(e.payload)),
-    listen<string>("invite-created", (e) => h.inviteCreated(e.payload)),
-    listen<null>("invite-link", () => h.inviteLink()),
-    listen<{ id: string; url: string }>("avatar", (e) => h.avatar(e.payload.id, e.payload.url)),
-    listen<{ client: number; about: string; connected_secs: number }>("profile", (e) => h.profile(e.payload)),
-    listen<{ id: string; url: string | null }>("file-image", (e) => h.fileImage(e.payload)),
-    listen<UploadProgress>("upload-progress", (e) => h.uploadProgress(e.payload)),
+    listen<{ id: number; key: string }>("vserver-key", (e) => h.vserverKey?.(e.payload)),
+    listen<InviteInfo[]>("invites", (e) => h.invites?.(e.payload)),
+    listen<string>("invite-created", (e) => h.inviteCreated?.(e.payload)),
+    listen<null>("invite-link", () => h.inviteLink?.()),
+    listen<{ id: string; url: string }>("avatar", (e) => h.avatar?.(e.payload.id, e.payload.url)),
+    listen<{ client: number; about: string; connected_secs: number }>("profile", (e) => h.profile?.(e.payload)),
+    listen<{ id: string; url: string | null }>("file-image", (e) => h.fileImage?.(e.payload)),
+    listen<UploadProgress>("upload-progress", (e) => h.uploadProgress?.(e.payload)),
   ]);
   return () => offs.forEach((off) => off());
 }

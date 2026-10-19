@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type SpacerAlign } from "./api";
 import type {
   BanInfo,
@@ -14,7 +14,19 @@ import type {
 } from "./api";
 import { IconPicker } from "./icons";
 
+/** True inside a dialog's own window: dialogs fill it instead of floating over the app. */
+export const InWindow = createContext(false);
+
 export function Modal(p: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const inWindow = useContext(InWindow);
+  if (inWindow) {
+    return (
+      <div className="modal in-window" onKeyDown={(e) => e.key === "Escape" && p.onClose()}>
+        <h2>{p.title}</h2>
+        {p.children}
+      </div>
+    );
+  }
   return (
     <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && p.onClose()}>
       <div className={p.wide ? "modal wide" : "modal"} onKeyDown={(e) => e.key === "Escape" && p.onClose()}>

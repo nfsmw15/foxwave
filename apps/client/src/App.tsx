@@ -1,52 +1,36 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   api,
   errorText,
   NEW_SERVER,
   subscribe,
-  type BanInfo,
   type Bookmark,
   type ConnectionState,
   type TabInfo,
-  type PrivilegeKeyInfo,
-  type InviteInfo,
   type InviteLink,
   type UploadProgress,
   type ChannelInfo,
   type ChatEvent,
   type ClientInfo,
   type Notice,
-  type ServerSettings,
   type Settings,
   type Snapshot,
+  type WindowKind,
 } from "./api";
 import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
-import { SettingsDialog } from "./SettingsDialog";
-import {
-  BanDialog,
-  BanListDialog,
-  ChannelDialog,
-  PromptDialog,
-  ServerSettingsDialog,
-  SpacerDialog,
-  VolumeDialog,
-} from "./Dialogs";
+import { BanDialog, PromptDialog, SpacerDialog, VolumeDialog } from "./Dialogs";
 import { parseSpacer, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
 import { ServerTabs } from "./ServerTabs";
-import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
-import { ProfileEditDialog, ProfileViewDialog } from "./Profile";
-import { GroupsDialog } from "./Groups";
-import { InviteDialog } from "./Invite";
+import { ProfileViewDialog } from "./Profile";
 import { configureSounds, sounds } from "./sounds";
-import { channelPath, FavoritesDialog, findChannelByPath } from "./Favorites";
+import { channelPath, findChannelByPath } from "./Favorites";
 import { appendHistory, loadHistory } from "./history";
-import { InstanceDialog } from "./Instance";
-import type { InstanceAdminInfo, InstanceSettings, VServerInfo } from "./api";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -85,22 +69,10 @@ const EMPTY: Snapshot = {
 
 type Dialog =
   | { kind: "connect"; link?: InviteLink; bookmark?: { bookmark: Bookmark; fingerprint: string } }
-  | { kind: "settings" }
-  | { kind: "channel"; parent: number | null; edit?: ChannelInfo }
   | { kind: "spacer"; parent: number | null; edit?: ChannelInfo }
   | { kind: "prompt"; title: string; label: string; secret?: boolean; onOk: (v: string) => void }
   | { kind: "volume"; client: ClientInfo }
   | { kind: "ban"; client: ClientInfo }
-  | { kind: "banlist" }
-  | { kind: "server" }
-  | { kind: "groups" }
-  | { kind: "favorites" }
-  | { kind: "instance" }
-  | { kind: "invite" }
-  | { kind: "profile" }
-  | { kind: "about" }
-  | { kind: "license" }
-  | { kind: "thirdParty" }
   | { kind: "viewProfile"; client: ClientInfo }
   | null;
 
@@ -166,12 +138,6 @@ export default function App() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
-  const [bans, setBans] = useState<BanInfo[] | null>(null);
-  const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
-  const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
-  const [createdKey, setCreatedKey] = useState<string | null>(null);
-  const [invites, setInvites] = useState<InviteInfo[] | null>(null);
-  const [createdInvite, setCreatedInvite] = useState<string | null>(null);
   const [images, setImages] = useState<Record<string, string | null>>({});
   const [upload, setUpload] = useState<UploadProgress | null>(null);
   const [profileInfo, setProfileInfo] = useState<{ client: number; about: string; connected_secs: number } | null>(
@@ -182,11 +148,6 @@ export default function App() {
   /** Favorite we connected through, and its channel to join once connected. */
   const [activeBookmark, setActiveBookmark] = useState<Bookmark | null>(null);
   const pendingChannel = useRef<string | null>(null);
-  const [vservers, setVservers] = useState<VServerInfo[] | null>(null);
-  const [instanceSettings, setInstanceSettings] = useState<InstanceSettings | null>(null);
-  const [vserverKey, setVserverKey] = useState<{ id: number; key: string } | null>(null);
-  const [instanceAdmins, setInstanceAdmins] = useState<InstanceAdminInfo[]>([]);
-  const [instanceKey, setInstanceKey] = useState<string | null>(null);
 
 
   const toast = useCallback((n: Notice) => {
@@ -263,12 +224,8 @@ export default function App() {
       speaking: (ids) => setSpeaking(new Set(ids)),
       level: setLevel,
       ptt: setPttDown,
-      banlist: setBans,
-      serverSettings: setServerSettings,
       icon: iconArrived,
       iconUploaded,
-      keys: setKeys,
-      keyCreated: setCreatedKey,
       connection: (tabId, c) => {
         const prev = (tabDataRef.current[tabId] ?? EMPTY_TAB).connection;
         if (c.state === "reconnecting" && prev.state === "connected") sounds.connectionLost();
@@ -277,12 +234,6 @@ export default function App() {
         if (tabId === focusedRef.current && c.state !== "connected") setPing(null);
       },
       ping: setPing,
-      vservers: (v) => {
-        setVservers(v.vservers);
-        setInstanceSettings(v.settings);
-        setInstanceAdmins(v.admins);
-      },
-      instanceKey: setInstanceKey,
       history: (tabId, { channel, entries }) => {
         const s = (tabDataRef.current[tabId] ?? EMPTY_TAB).snap;
         const myUid = s.clients.find((c) => c.id === s.my_id)?.uid;
@@ -307,13 +258,11 @@ export default function App() {
           },
         }));
       },
-      vserverKey: setVserverKey,
-      invites: setInvites,
       fileImage: ({ id, url }) => setImages((m) => ({ ...m, [id]: url })),
       uploadProgress: setUpload,
+      settings: setSettings,
       avatar: avatarArrived,
       profile: setProfileInfo,
-      inviteCreated: setCreatedInvite,
       inviteLink: () =>
         takeLink().then((link) => link && setDialog({ kind: "connect", link })),
       poke: (p) => {
@@ -424,14 +373,17 @@ export default function App() {
         },
       });
     if (snap.perms.create_channel)
-      items.push({ label: "Unterkanal erstellen …", action: () => setDialog({ kind: "channel", parent: ch.id }) });
+      items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     const isSpacer = parseSpacer(ch.name) !== null;
     if (snap.perms.create_channel)
       items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: ch.parent }) });
     if (snap.perms.edit_channel)
       items.push({
         label: isSpacer ? "Trenner bearbeiten …" : "Bearbeiten …",
-        action: () => setDialog({ kind: isSpacer ? "spacer" : "channel", parent: ch.parent, edit: ch }),
+        action: () =>
+          isSpacer
+            ? setDialog({ kind: "spacer", parent: ch.parent, edit: ch })
+            : openWindow("channel", { parent: ch.parent, edit: ch.id }),
       });
     if (snap.perms.delete_channel)
       items.push({
@@ -460,7 +412,7 @@ export default function App() {
     const self = c.id === snap.my_id;
     const items: MenuItem[] = [{ label: "Profil anzeigen", action: () => openProfile(c) }];
     if (self) {
-      items.push({ label: "Mein Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) });
+      items.push({ label: "Mein Profil bearbeiten …", action: () => openWindow("profile") });
       if (c.talk_request !== null)
         items.push({ label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) });
       else if (!snap.can_talk_here && !inSilentChannel) items.push({ label: "Ums Wort bitten …", action: requestTalk });
@@ -534,31 +486,12 @@ export default function App() {
     if (items.length) setMenu({ x, y, items });
   };
 
-  const openServerSettings = () => {
-    setServerSettings(null);
-    setDialog({ kind: "server" });
-    run(api.send("GetServerSettings"));
-  };
-
-  const openBanList = () => {
-    setBans(null);
-    setDialog({ kind: "banlist" });
-    run(api.send("ListBans"));
-  };
-
-  const openGroups = () => {
-    setKeys(null);
-    setCreatedKey(null);
-    setDialog({ kind: "groups" });
-    if (snap.perms.assign_groups) run(api.send("ListPrivilegeKeys"));
-  };
-
-  const openInvite = () => {
-    setInvites(null);
-    setCreatedInvite(null);
-    setDialog({ kind: "invite" });
-    if (snap.has_password && snap.perms.create_invites) run(api.send("ListInvites"));
-  };
+  // Larger dialogs open in their own window and load their data there.
+  const openWindow = (kind: WindowKind, params?: unknown) => run(api.openWindow(kind, params));
+  const openServerSettings = () => openWindow("server");
+  const openBanList = () => openWindow("banlist");
+  const openGroups = () => openWindow("groups");
+  const openInvite = () => openWindow("invite");
 
   const redeemInstanceKey = () =>
     setDialog({
@@ -582,17 +515,11 @@ export default function App() {
     if (snap.instance_admin)
       items.push({
         label: "Instanz verwalten …",
-        action: () => {
-          setVservers(null);
-          setVserverKey(null);
-          setInstanceKey(null);
-          setDialog({ kind: "instance" });
-          run(api.send("ListVServers"));
-        },
+        action: () => openWindow("instance"),
       });
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
     if (snap.perms.create_channel) {
-      items.push({ label: "Kanal erstellen …", action: () => setDialog({ kind: "channel", parent: null }) });
+      items.push({ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) });
       items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: null }) });
     }
     if (snap.perms.manage_groups || snap.perms.assign_groups)
@@ -655,6 +582,21 @@ export default function App() {
     }
   };
 
+  // The favorites window asks us to connect (connecting may need dialogs here).
+  const connectBookmarkRef = useRef(connectBookmark);
+  connectBookmarkRef.current = connectBookmark;
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    listen<Bookmark>("connect-bookmark", (e) => connectBookmarkRef.current(e.payload)).then((u) =>
+      cancelled ? u() : (off = u),
+    );
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, []);
+
   const afterConnect = (b: Bookmark | null) => {
     setChats({});
     setUnread({});
@@ -668,7 +610,7 @@ export default function App() {
       label: b.name || b.address,
       action: () => connectBookmark(b),
     }));
-    items.push({ label: "Favoriten verwalten …", action: () => setDialog({ kind: "favorites" }) });
+    items.push({ label: "Favoriten verwalten …", action: () => openWindow("favorites") });
     setMenu({ x, y, items });
   };
 
@@ -741,7 +683,7 @@ export default function App() {
         ...(settings?.bookmarks ?? []).map((b) => ({ label: b.name || b.address, action: () => connectBookmark(b) })),
         ...((settings?.bookmarks.length ?? 0) > 0 ? [{ separator: true } as const] : []),
         { label: "Aktuellen Server hinzufügen", disabled: !snap.connected, action: bookmarkCurrent },
-        { label: "Favoriten verwalten …", action: () => setDialog({ kind: "favorites" }) },
+        { label: "Favoriten verwalten …", action: () => openWindow("favorites") },
       ],
     },
     {
@@ -755,7 +697,7 @@ export default function App() {
           ? { label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) }
           : { label: "Ums Wort bitten …", disabled: !me || snap.can_talk_here || inSilentChannel, action: requestTalk },
         { separator: true },
-        { label: "Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) },
+        { label: "Profil bearbeiten …", action: () => openWindow("profile") },
         { label: "Berechtigungsschlüssel einlösen …", disabled: !snap.connected, action: redeemKey },
         ...(snap.instance_admin
           ? []
@@ -768,15 +710,15 @@ export default function App() {
     },
     {
       label: "Extras",
-      items: [{ label: "Einstellungen …", action: () => setDialog({ kind: "settings" }) }],
+      items: [{ label: "Einstellungen …", action: () => openWindow("settings") }],
     },
     {
       label: "Hilfe",
       items: [
-        { label: "Lizenz (AGPL-3.0) …", action: () => setDialog({ kind: "license" }) },
-        { label: "Drittanbieter-Lizenzen …", action: () => setDialog({ kind: "thirdParty" }) },
+        { label: "Lizenz (AGPL-3.0) …", action: () => openWindow("license") },
+        { label: "Drittanbieter-Lizenzen …", action: () => openWindow("thirdparty") },
         { separator: true },
-        { label: "Über VoiceChat …", action: () => setDialog({ kind: "about" }) },
+        { label: "Über VoiceChat …", action: () => openWindow("about") },
       ],
     },
   ];
@@ -852,16 +794,16 @@ export default function App() {
           <>
             <span className="sep" />
             {snap.perms.create_channel && (
-              <ToolButton icon="channelAdd" label="Kanal erstellen …" onClick={() => setDialog({ kind: "channel", parent: null })} />
+              <ToolButton icon="channelAdd" label="Kanal erstellen …" onClick={() => openWindow("channel", { parent: null })} />
             )}
             <ToolButton icon="invite" label="Einladen …" onClick={openInvite} />
           </>
         )}
         <span className="grow" />
-        <button className="icon-btn profile-btn" title="Mein Profil" aria-label="Mein Profil" onClick={() => setDialog({ kind: "profile" })}>
+        <button className="icon-btn profile-btn" title="Mein Profil" aria-label="Mein Profil" onClick={() => openWindow("profile")}>
           <AvatarView id={me?.avatar ?? null} name={settings?.nickname || "?"} size={22} />
         </button>
-        <ToolButton icon="settings" label="Einstellungen" onClick={() => setDialog({ kind: "settings" })} />
+        <ToolButton icon="settings" label="Einstellungen" onClick={() => openWindow("settings")} />
       </header>
 
       {(tabList.length > 1 || snap.connected) && (
@@ -974,26 +916,6 @@ export default function App() {
           }}
         />
       )}
-      {dialog?.kind === "settings" && settings && (
-        <SettingsDialog
-          settings={settings}
-          level={level}
-          connected={snap.connected}
-          onSave={saveSettings}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.kind === "channel" && (
-        <ChannelDialog
-          parent={dialog.parent}
-          edit={dialog.edit}
-          parentName={snap.channels.find((c) => c.id === dialog.parent)?.name}
-          groups={snap.groups}
-          isDefault={dialog.edit?.id === snap.default_channel}
-          onClose={() => setDialog(null)}
-          onSubmit={(msg) => run(api.send(msg))}
-        />
-      )}
       {dialog?.kind === "spacer" && (
         <SpacerDialog
           parent={dialog.parent}
@@ -1014,53 +936,6 @@ export default function App() {
           onOk={dialog.onOk}
         />
       )}
-      {dialog?.kind === "instance" && (
-        <InstanceDialog
-          vservers={vservers}
-          settings={instanceSettings}
-          createdKey={vserverKey}
-          admins={instanceAdmins}
-          instanceKey={instanceKey}
-          myUid={snap.clients.find((c) => c.id === snap.my_id)?.uid ?? ""}
-          host={snap.address.split("/")[0]}
-          onSend={(msg) => run(api.send(msg))}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.kind === "favorites" && settings && (
-        <FavoritesDialog
-          settings={settings}
-          onSave={saveSettings}
-          onConnect={connectBookmark}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.kind === "server" && (
-        <ServerSettingsDialog
-          channels={snap.channels}
-          instanceAdmin={snap.instance_admin}
-          current={serverSettings}
-          onSubmit={(msg) => run(api.send(msg))}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.kind === "groups" && (
-        <GroupsDialog
-          snap={snap}
-          keys={keys}
-          createdKey={createdKey}
-          onSend={(msg) => run(api.send(msg))}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.kind === "about" && (
-        <AboutDialog onClose={() => setDialog(null)} onLicense={() => setDialog({ kind: "license" })} />
-      )}
-      {dialog?.kind === "license" && <LicenseDialog onClose={() => setDialog(null)} />}
-      {dialog?.kind === "thirdParty" && <ThirdPartyDialog onClose={() => setDialog(null)} />}
-      {dialog?.kind === "profile" && settings && (
-        <ProfileEditDialog settings={settings} onSave={saveSettings} onClose={() => setDialog(null)} />
-      )}
       {dialog?.kind === "viewProfile" && (
         <ProfileViewDialog
           client={dialog.client}
@@ -1070,24 +945,8 @@ export default function App() {
           onClose={() => setDialog(null)}
         />
       )}
-      {dialog?.kind === "invite" && (
-        <InviteDialog
-          snap={snap}
-          invites={invites}
-          createdToken={createdInvite}
-          onSend={(msg) => run(api.send(msg))}
-          onClose={() => setDialog(null)}
-        />
-      )}
       {dialog?.kind === "ban" && (
         <BanDialog client={dialog.client} onSubmit={(msg) => run(api.send(msg))} onClose={() => setDialog(null)} />
-      )}
-      {dialog?.kind === "banlist" && (
-        <BanListDialog
-          bans={bans}
-          onUnban={(id) => run(api.send({ Unban: { ban: id } }))}
-          onClose={() => setDialog(null)}
-        />
       )}
       {dialog?.kind === "volume" && settings && (
         <VolumeDialog
