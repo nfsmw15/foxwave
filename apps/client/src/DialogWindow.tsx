@@ -126,6 +126,17 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
     };
   }, [kind]);
 
+  // The window starts hidden and appears once its content can be shown,
+  // like any other program's dialog (with a fallback if loading fails).
+  const ready = !!settings && !!snap && focused !== null && (kind !== "server" || !!serverSettings);
+  useEffect(() => {
+    if (ready || error) api.showWindow().catch(() => {});
+  }, [ready, error]);
+  useEffect(() => {
+    const t = setTimeout(() => api.showWindow().catch(() => {}), 2000);
+    return () => clearTimeout(t);
+  }, []);
+
   const saveSettings = async (s: Settings) => {
     await api.saveSettings(s);
     setSettings(s);

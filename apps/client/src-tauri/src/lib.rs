@@ -286,7 +286,9 @@ impl Active {
                         .filter(|(p, _)| g.permissions.contains(*p))
                         .map(|(_, n)| *n)
                         .collect(),
-                    editable: g.permissions.is_subset_of(perms) && g.permissions != perms,
+                    // Strictly below us; a full admin may also restyle full-rights groups.
+                    editable: (g.permissions.is_subset_of(perms) && g.permissions != perms)
+                        || (perms == Permissions::ALL && g.permissions == Permissions::ALL),
                     assignable: g.permissions.is_subset_of(perms)
                         && (g.permissions != perms || perms == Permissions::ALL),
                     talk_power: g.talk_power,
@@ -1900,7 +1902,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("about", "Über VoiceChat", 460.0, 320.0, false),
     ("channel", "Kanal", 560.0, 720.0, true),
     ("server", "Server bearbeiten", 600.0, 760.0, true),
-    ("groups", "Gruppen & Rechte", 820.0, 700.0, true),
+    ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
     ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
@@ -1930,12 +1932,23 @@ fn open_window(app: AppState, kind: String, params: Option<String>) -> Result<()
     let mut builder = tauri::WebviewWindowBuilder::new(&app.handle, label, tauri::WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
-        .min_inner_size(width.min(420.0), height.min(320.0));
+        .min_inner_size(width.min(420.0), height.min(320.0))
+        // Shown by the page once its content is ready (`show_window`), so it
+        // never appears empty; dark meanwhile instead of white.
+        .visible(false)
+        .background_color(tauri::window::Color(30, 33, 40, 255));
     #[cfg(desktop)]
     if let Some(main) = app.handle.get_webview_window("main") {
         builder = builder.parent(&main).map_err(|e| e.to_string())?;
     }
     builder.build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The dialog window that calls it has rendered its content: show it.
+#[tauri::command]
+fn show_window(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// Closes the dialog window that calls it.
@@ -2155,6 +2168,7 @@ pub fn run() {
             tab_snapshot,
             open_window,
             close_window,
+            show_window,
             parse_link,
             take_invite_link,
             make_invite_link,

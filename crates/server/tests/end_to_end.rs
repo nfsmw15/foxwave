@@ -2605,3 +2605,28 @@ async fn group_members_are_listed_and_managed_offline() {
     user.session.send(ClientMsg::ListGroupMembers { group: 1 }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+#[tokio::test]
+async fn admins_restyle_their_own_group_but_not_its_rights() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin
+        .session
+        .send(ClientMsg::EditGroup {
+            group: 1,
+            name: Some("Chef".into()),
+            permissions: None,
+            talk_power: Some(80),
+            icon: Some(Icon::Builtin("crown".into())),
+        })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| {
+        matches!(m, ServerMsg::GroupUpdated(g) if g.id == 1 && g.name == "Chef" && g.icon == Icon::Builtin("crown".into()))
+    })
+    .await;
+    admin
+        .session
+        .send(ClientMsg::EditGroup { group: 1, name: None, permissions: Some(Permissions::TALK), talk_power: None, icon: None })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}

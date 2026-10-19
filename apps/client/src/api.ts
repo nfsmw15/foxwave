@@ -511,6 +511,7 @@ export const api = {
       params: params === undefined ? null : encodeURIComponent(JSON.stringify(params)),
     }),
   closeWindow: () => invoke<void>("close_window"),
+  showWindow: () => invoke<void>("show_window"),
   setLoopback: (on: boolean) => invoke<void>("set_loopback", { on }),
   setEchoTest: (on: boolean) => invoke<void>("set_echo_test", { on }),
 };

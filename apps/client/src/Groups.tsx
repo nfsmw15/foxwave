@@ -1,5 +1,5 @@
 // Group and privilege key management.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import {
   PERMISSIONS,
   permissionBits,
@@ -79,7 +79,7 @@ function GroupsTab({
   }, [selected, membership]);
 
   return (
-    <div className="groups">
+    <div className="groups three">
       <ul className="group-list">
         {snap.groups.map((g) => (
           <li key={g.id}>
@@ -102,70 +102,162 @@ function GroupsTab({
           </li>
         )}
       </ul>
-      <div className="group-main">
-        <GroupEditor
-          key={selected}
+      <GroupEditor
+        key={`editor-${selected}`}
+        group={group}
+        mine={mine}
+        canManage={canManage}
+        isDefault={group?.id === 3}
+        myTalkPower={myTalkPower}
+        onSend={(msg) => {
+          onSend(msg);
+          if (selected === "new") setSelected(snap.groups[0]?.id ?? "new");
+        }}
+      />
+      {group ? (
+        <MemberList
+          key={`members-${group.id}`}
           group={group}
-          mine={mine}
-          canManage={canManage}
-          isDefault={group?.id === 3}
-          myTalkPower={myTalkPower}
-          onSend={(msg) => {
-            onSend(msg);
-            if (selected === "new") setSelected(snap.groups[0]?.id ?? "new");
+          snap={snap}
+          isDefault={group.id === 3}
+          members={members?.group === group.id ? members.list : null}
+          onSet={(uids, target) => {
+            for (const uid of uids) onSend({ SetUserGroup: { uid, group: target } });
+            onSend({ ListGroupMembers: { group: group.id } });
           }}
         />
-        {group && (
-          <MemberList
-            group={group}
-            isDefault={group.id === 3}
-            myUid={snap.clients.find((c) => c.id === snap.my_id)?.uid ?? ""}
-            canAssign={snap.perms.assign_groups}
-            members={members?.group === group.id ? members.list : null}
-            onRemove={(uid) => {
-              onSend({ SetUserGroup: { uid, group: 3 } });
-              onSend({ ListGroupMembers: { group: group.id } });
-            }}
-          />
-        )}
-      </div>
+      ) : (
+        <div className="members" />
+      )}
     </div>
   );
 }
 
+/** Members of a group: select one or more (Ctrl/Shift for several), then − to
+ * take them out, or + to add people who are online. */
 function MemberList(p: {
   group: GroupView;
+  snap: Snapshot;
   isDefault: boolean;
-  myUid: string;
-  canAssign: boolean;
   members: GroupMember[] | null;
-  onRemove: (uid: string) => void;
+  onSet: (uids: string[], group: number) => void;
 }) {
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [last, setLast] = useState<number | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [toAdd, setToAdd] = useState<Set<string>>(new Set());
+  const myUid = p.snap.clients.find((c) => c.id === p.snap.my_id)?.uid ?? "";
+  const canChange = p.snap.perms.assign_groups && p.group.assignable && !p.isDefault;
+  const list = p.members ?? [];
+
+  const click = (i: number, uid: string, e: MouseEvent) => {
+    if (e.shiftKey && last !== null) {
+      const [a, b] = [Math.min(last, i), Math.max(last, i)];
+      setChosen(new Set(list.slice(a, b + 1).map((m) => m.uid)));
+    } else if (e.ctrlKey || e.metaKey) {
+      const next = new Set(chosen);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      setChosen(next);
+      setLast(i);
+    } else {
+      setChosen(new Set([uid]));
+      setLast(i);
+    }
+  };
+
+  // People online who could join this group (one entry per identity).
+  const candidates = [...new Map(p.snap.clients.map((c) => [c.uid, c])).values()]
+    .filter((c) => c.group !== p.group.id && c.uid !== myUid)
+    .sort((a, b) => a.nickname.localeCompare(b.nickname));
+  const removable = [...chosen].filter((uid) => uid !== myUid);
+
   return (
     <div className="members">
-      <h3>Mitglieder</h3>
-      {p.isDefault && <p className="hint">Alle, die keiner anderen Gruppe angehören. Hier stehen nur die gerade Verbundenen.</p>}
-      {p.members === null ? (
-        <p className="hint">Lade …</p>
-      ) : p.members.length === 0 ? (
-        <p className="hint">Niemand ist in dieser Gruppe.</p>
-      ) : (
-        <ul className="member-list">
-          {p.members.map((m) => (
-            <li key={m.uid}>
+      <h3>Mitglieder{p.members ? ` (${list.length})` : ""}</h3>
+      {p.isDefault && <p className="hint">Alle ohne andere Gruppe; hier nur die gerade Verbundenen.</p>}
+      <ul className="member-list" role="listbox" aria-multiselectable>
+        {p.members === null ? (
+          <li className="hint">Lade …</li>
+        ) : list.length === 0 ? (
+          <li className="hint">Niemand ist in dieser Gruppe.</li>
+        ) : (
+          list.map((m, i) => (
+            <li
+              key={m.uid}
+              role="option"
+              aria-selected={chosen.has(m.uid)}
+              className={chosen.has(m.uid) ? "chosen" : undefined}
+              title={m.uid}
+              onClick={(e) => click(i, m.uid, e)}
+            >
               <span className={m.online ? "dot online" : "dot"} title={m.online ? "Verbunden" : "Nicht verbunden"} />
               <span className="member-name">{m.nickname || "–"}</span>
-              <span className="mono member-uid" title={m.uid}>
-                {m.uid.slice(0, 12)}…
-              </span>
-              {p.canAssign && !p.isDefault && p.group.assignable && m.uid !== p.myUid && (
-                <button className="small" title="Zurück in die Standardgruppe" onClick={() => p.onRemove(m.uid)}>
-                  Entfernen
-                </button>
-              )}
             </li>
-          ))}
-        </ul>
+          ))
+        )}
+      </ul>
+      {canChange && (
+        <div className="member-buttons">
+          <button className="small" title="Online-Nutzer hinzufügen" onClick={() => setAdding(!adding)}>
+            +
+          </button>
+          <button
+            className="small"
+            title="Ausgewählte aus der Gruppe nehmen (zurück in die Standardgruppe)"
+            disabled={removable.length === 0}
+            onClick={() => {
+              p.onSet(removable, 3);
+              setChosen(new Set());
+            }}
+          >
+            −
+          </button>
+          <span className="hint">{chosen.size > 0 ? `${chosen.size} ausgewählt` : "Strg/Shift: mehrere"}</span>
+        </div>
+      )}
+      {adding && canChange && (
+        <div className="member-add">
+          {candidates.length === 0 ? (
+            <p className="hint">Niemand online, der hinzugefügt werden kann.</p>
+          ) : (
+            <ul className="member-list">
+              {candidates.map((c) => (
+                <li key={c.uid}>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={toAdd.has(c.uid)}
+                      onChange={(e) => {
+                        const next = new Set(toAdd);
+                        if (e.target.checked) next.add(c.uid);
+                        else next.delete(c.uid);
+                        setToAdd(next);
+                      }}
+                    />
+                    {c.nickname}
+                  </label>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="member-buttons">
+            <button
+              className="small primary"
+              disabled={toAdd.size === 0}
+              onClick={() => {
+                p.onSet([...toAdd], p.group.id);
+                setToAdd(new Set());
+                setAdding(false);
+              }}
+            >
+              Hinzufügen
+            </button>
+            <button className="small" onClick={() => setAdding(false)}>
+              Abbrechen
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -184,6 +276,8 @@ function GroupEditor(p: {
   const [icon, setIcon] = useState<Icon>(p.group?.icon ?? "Default");
   const [perms, setPerms] = useState<Set<string>>(new Set(p.group?.permissions ?? ["talk", "send_text"]));
   const editable = p.canManage && (p.group ? p.group.editable : true);
+  /** Admin group: name, icon and talk power only; its rights are fixed. */
+  const fixedRights = !!p.group?.full;
   const toggle = (perm: string) => {
     const next = new Set(perms);
     if (next.has(perm)) next.delete(perm);
@@ -197,7 +291,7 @@ function GroupEditor(p: {
         EditGroup: {
           group: p.group.id,
           name: name !== p.group.name ? name : null,
-          permissions,
+          permissions: fixedRights ? null : permissions,
           talk_power: talkPower !== p.group.talk_power ? talkPower : null,
           icon: JSON.stringify(icon) !== JSON.stringify(p.group.icon) ? icon : null,
         },
@@ -208,6 +302,7 @@ function GroupEditor(p: {
   };
   return (
     <div className="group-editor">
+      {fixedRights && editable && <p className="hint">Die Rechte der Admin-Gruppe sind fest; Name, Icon und Sprechkraft lassen sich ändern.</p>}
       {!editable && p.canManage && (
         <p className="hint">Diese Gruppe hat so viele Rechte wie du oder mehr und kann von dir nicht geändert werden.</p>
       )}
@@ -239,7 +334,7 @@ function GroupEditor(p: {
               type="checkbox"
               checked={perms.has(perm.name)}
               // You can only grant what you have yourself.
-              disabled={!editable || !p.mine.has(perm.name)}
+              disabled={!editable || fixedRights || !p.mine.has(perm.name)}
               onChange={() => toggle(perm.name)}
             />
             {perm.label}
@@ -248,7 +343,7 @@ function GroupEditor(p: {
       </div>
       {editable && (
         <div className="group-actions">
-          {p.group && !p.isDefault && (
+          {p.group && !p.isDefault && !fixedRights && (
             <button className="danger" onClick={() => p.onSend({ DeleteGroup: { group: p.group!.id } })}>
               Gruppe löschen
             </button>

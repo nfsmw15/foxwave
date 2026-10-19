@@ -1914,7 +1914,16 @@ impl State {
             return deny(ErrorCode::InvalidRequest, "Unbekanntes Icon");
         }
         self.rate(id, |s| &mut s.channel_ops)?;
-        self.require_group_rank(id, group)?;
+        // A full admin may restyle groups of their own rank (name, icon, talk
+        // power), but their rights stay fixed, so nobody can lock admins out.
+        let full_group = self.db.group_permissions(group) == Permissions::ALL;
+        if full_group && self.permissions(id) == Permissions::ALL {
+            if permissions.is_some() {
+                return deny(ErrorCode::PermissionDenied, "Die Rechte der Admin-Gruppe sind fest");
+            }
+        } else {
+            self.require_group_rank(id, group)?;
+        }
         let name = match name {
             Some(n) => {
                 let Some(n) = clean_name(&n, MAX_GROUP_NAME_LEN) else {

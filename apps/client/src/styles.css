@@ -1270,6 +1270,10 @@ body.dialog-window #root {
   border: none;
   border-radius: 0;
 }
+/* The buttons sit at the bottom of the window, not right under the content. */
+.modal.in-window > .actions {
+  margin-top: auto;
+}
 .modal.in-window > .actions {
   position: sticky;
   bottom: 0;
@@ -1348,4 +1352,53 @@ body.dialog-window #root {
 }
 .member-list .dot:not(.online) {
   background: var(--muted);
+}
+
+.groups.three {
+  grid-template-columns: 170px minmax(0, 1fr) 250px;
+}
+@media (max-width: 760px) {
+  .groups.three {
+    grid-template-columns: 1fr;
+  }
+}
+.members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  padding-left: 12px;
+}
+.members .member-list {
+  flex: 1;
+  max-height: none;
+  min-height: 200px;
+  user-select: none;
+}
+.member-list li.chosen {
+  background: #263453;
+}
+.member-list li[role="option"] {
+  cursor: pointer;
+}
+.member-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.member-buttons .small {
+  min-width: 30px;
+}
+.member-add {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.member-add .member-list {
+  min-height: 0;
+  max-height: 180px;
 }
