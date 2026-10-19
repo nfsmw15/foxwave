@@ -1365,6 +1365,13 @@ fn trust_fingerprint(app: AppState, address: String, fingerprint: String) -> Res
     save_json(&app.dir.join("known_servers.json"), &*known).map_err(|e| format!("{e:#}"))
 }
 
+/// Leaves the server and ends the program (also when it would stay in the tray).
+#[tauri::command]
+fn quit_app(app: AppState) {
+    app.disconnect();
+    app.handle.exit(0);
+}
+
 #[tauri::command]
 fn disconnect(app: AppState) {
     app.disconnect();
@@ -1681,6 +1688,7 @@ pub fn run() {
             files::save_attachment,
             trust_fingerprint,
             disconnect,
+            quit_app,
             send,
             set_voice_state,
             set_ptt,

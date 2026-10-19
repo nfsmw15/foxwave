@@ -104,11 +104,10 @@ input[type="range"] {
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 2px;
+  padding: 4px 8px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
 }
 .toolbar .sep {
   width: 1px;
@@ -1037,4 +1036,101 @@ textarea {
   display: inline-flex;
   vertical-align: -4px;
   margin-right: 6px;
+}
+
+/* Menu bar */
+.menubar {
+  display: flex;
+  gap: 1px;
+  padding: 2px 4px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+.menubar-item {
+  position: relative;
+}
+.menubar-item > button {
+  border: none;
+  background: none;
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 13px;
+}
+.menubar-item > button:hover,
+.menubar-item > button.open {
+  background: var(--panel-2);
+}
+.menu.dropdown {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  z-index: 40;
+}
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.menu-check {
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.menu-label {
+  flex: 1;
+  white-space: nowrap;
+}
+.menu-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* Icon toolbar */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 34px;
+  height: 32px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--text);
+  border-radius: 6px;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--panel-2);
+  border-color: var(--border);
+}
+.icon-btn.accent {
+  color: var(--accent);
+}
+.icon-btn.danger {
+  color: var(--danger);
+  background: rgba(239, 91, 91, 0.12);
+}
+.icon-btn.warn {
+  color: var(--warn);
+}
+.icon-btn.warn-filled {
+  color: #1a1a1a;
+  background: var(--warn);
+}
+.icon-btn.ptt.active {
+  color: #fff;
+  background: var(--ok);
+}
+.icon-btn-text {
+  margin-left: 4px;
+  font-size: 13px;
+}
+.profile-btn {
+  padding: 0 5px;
 }

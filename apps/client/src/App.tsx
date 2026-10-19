@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
   api,
   errorText,
@@ -34,7 +34,9 @@ import {
 } from "./Dialogs";
 import { parseSpacer } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { avatarArrived, iconArrived, iconUploaded } from "./icons";
+import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
+import { MenuBar, type Menu } from "./MenuBar";
+import { AboutDialog } from "./About";
 import { ProfileEditDialog, ProfileViewDialog } from "./Profile";
 import { GroupsDialog } from "./Groups";
 import { InviteDialog } from "./Invite";
@@ -94,6 +96,7 @@ type Dialog =
   | { kind: "instance" }
   | { kind: "invite" }
   | { kind: "profile" }
+  | { kind: "about" }
   | { kind: "viewProfile"; client: ClientInfo }
   | null;
 
@@ -485,7 +488,24 @@ export default function App() {
     if (snap.has_password && snap.perms.create_invites) run(api.send("ListInvites"));
   };
 
-  const serverMenu = (x: number, y: number) => {
+  const redeemInstanceKey = () =>
+    setDialog({
+      kind: "prompt",
+      title: "Instanz-Schlüssel einlösen",
+      label: "Schlüssel",
+      onOk: (key) => run(api.send({ UseInstanceKey: { key } })),
+    });
+
+  const redeemKey = () =>
+    setDialog({
+      kind: "prompt",
+      title: "Berechtigungsschlüssel einlösen",
+      label: "Schlüssel",
+      onOk: (key) => run(api.send({ UsePrivilegeKey: { key } })),
+    });
+
+  /** What may be done with the server; shared by its context menu and the menu bar. */
+  const serverItems = (): MenuItem[] => {
     const items: MenuItem[] = [{ label: "Einladen …", action: openInvite }];
     if (snap.instance_admin)
       items.push({
@@ -505,19 +525,14 @@ export default function App() {
     }
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
-    if (snap.perms.ban_clients) items.push({ label: "Bannliste", action: openBanList });
-    if (!snap.instance_admin)
-      items.push({
-        label: "Instanz-Schlüssel einlösen …",
-        action: () =>
-          setDialog({
-            kind: "prompt",
-            title: "Instanz-Schlüssel einlösen",
-            label: "Schlüssel",
-            onOk: (key) => run(api.send({ UseInstanceKey: { key } })),
-          }),
-      });
-    if (items.length) setMenu({ x, y, items });
+    if (snap.perms.ban_clients) items.push({ label: "Bannliste …", action: openBanList });
+    return items;
+  };
+
+  const serverMenu = (x: number, y: number) => {
+    const items = serverItems();
+    if (!snap.instance_admin) items.push({ separator: true }, { label: "Instanz-Schlüssel einlösen …", action: redeemInstanceKey });
+    setMenu({ x, y, items });
   };
 
   const openTab = (key: string) => {
@@ -608,93 +623,153 @@ export default function App() {
   const groupName = (id: number) => snap.groups.find((g) => g.id === id)?.name ?? "";
   const transmitting = speaking.has(snap.my_id);
 
+  const bookmarkCurrent = () => {
+    if (!settings || !snap.connected) return;
+    const name = snap.server_name || snap.address;
+    run(
+      saveSettings({
+        ...settings,
+        bookmarks: [
+          ...settings.bookmarks.filter((b) => b.address !== snap.address),
+          { name, address: snap.address, nickname: me?.nickname ?? settings.nickname, password: null, default_channel: null },
+        ],
+      }),
+    );
+    toast({ level: "info", text: `„${name}“ zu den Favoriten hinzugefügt` });
+  };
+
+  const menus: Menu[] = [
+    {
+      label: "Verbindung",
+      items: [
+        { label: "Verbinden …", action: () => setDialog({ kind: "connect" }) },
+        { label: "Trennen", disabled: !snap.connected, action: () => run(api.disconnect()) },
+        { separator: true },
+        { label: "Beenden", action: () => run(api.quit()) },
+      ],
+    },
+    {
+      label: "Favoriten",
+      items: [
+        ...(settings?.bookmarks ?? []).map((b) => ({ label: b.name || b.address, action: () => connectBookmark(b) })),
+        ...((settings?.bookmarks.length ?? 0) > 0 ? [{ separator: true } as const] : []),
+        { label: "Aktuellen Server hinzufügen", disabled: !snap.connected, action: bookmarkCurrent },
+        { label: "Favoriten verwalten …", action: () => setDialog({ kind: "favorites" }) },
+      ],
+    },
+    {
+      label: "Ich",
+      items: [
+        { label: "Mikrofon stumm", checked: !!me?.muted, disabled: !me, action: toggleMute },
+        { label: "Ton aus", checked: !!me?.deafened, disabled: !me, action: toggleDeafen },
+        { label: "Abwesend …", checked: me?.away != null, disabled: !me, action: toggleAway },
+        { separator: true },
+        me?.talk_request != null
+          ? { label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) }
+          : { label: "Ums Wort bitten …", disabled: !me || snap.can_talk_here, action: requestTalk },
+        { separator: true },
+        { label: "Profil bearbeiten …", action: () => setDialog({ kind: "profile" }) },
+        { label: "Berechtigungsschlüssel einlösen …", disabled: !snap.connected, action: redeemKey },
+        ...(snap.instance_admin
+          ? []
+          : [{ label: "Instanz-Schlüssel einlösen …", disabled: !snap.connected, action: redeemInstanceKey }]),
+      ],
+    },
+    {
+      label: "Server",
+      items: snap.connected ? serverItems() : [{ label: "Nicht verbunden", disabled: true, action: () => {} }],
+    },
+    {
+      label: "Extras",
+      items: [{ label: "Einstellungen …", action: () => setDialog({ kind: "settings" }) }],
+    },
+    {
+      label: "Hilfe",
+      items: [{ label: "Über VoiceChat …", action: () => setDialog({ kind: "about" }) }],
+    },
+  ];
+
   return (
     <div className="app" onClick={() => setMenu(null)}>
+      <MenuBar menus={menus} />
       <header className="toolbar">
         {snap.connected ? (
-          <button onClick={() => run(api.disconnect())}>Trennen</button>
+          <ToolButton icon="disconnect" label="Trennen" onClick={() => run(api.disconnect())} />
         ) : (
-          <button className="primary" onClick={() => setDialog({ kind: "connect" })}>
-            Verbinden
-          </button>
+          <ToolButton icon="connect" label="Verbinden …" tone="accent" onClick={() => setDialog({ kind: "connect" })} />
         )}
-        <button
+        <ToolButton
+          icon="star"
+          label="Favoriten"
+          dropdown
           onClick={(e) => {
             e.stopPropagation();
             const r = e.currentTarget.getBoundingClientRect();
             favoritesMenu(r.left, r.bottom + 4);
           }}
-        >
-          Favoriten ▾
-        </button>
+        />
         <span className="sep" />
-        <button
-          className={me?.muted ? "toggle on" : "toggle"}
+        <ToolButton
+          icon={me?.muted ? "micOff" : "mic"}
+          label={me?.muted ? "Mikrofon einschalten" : "Mikrofon stummschalten"}
+          tone={me?.muted ? "danger" : undefined}
           disabled={!me}
           onClick={toggleMute}
-          title="Mikrofon stummschalten"
-        >
-          {me?.muted ? "Mikro aus" : "Mikro an"}
-        </button>
-        <button
-          className={me?.deafened ? "toggle on" : "toggle"}
+        />
+        <ToolButton
+          icon={me?.deafened ? "soundOff" : "sound"}
+          label={me?.deafened ? "Ton einschalten" : "Ton stummschalten"}
+          tone={me?.deafened ? "danger" : undefined}
           disabled={!me}
           onClick={toggleDeafen}
-          title="Lautsprecher stummschalten"
-        >
-          {me?.deafened ? "Ton aus" : "Ton an"}
-        </button>
-        <button
-          className={me?.away != null ? "toggle on" : "toggle"}
+        />
+        <ToolButton
+          icon="away"
+          label={me?.away != null ? `Wieder da (abwesend${me.away ? `: ${me.away}` : ""})` : "Als abwesend markieren"}
+          tone={me?.away != null ? "warn" : undefined}
           disabled={!me}
           onClick={toggleAway}
-          title={me?.away ? `Abwesend: ${me.away}` : "Als abwesend markieren"}
-        >
-          {me?.away != null ? "Abwesend" : "Anwesend"}
-        </button>
+        />
         {settings?.transmit_mode === "push_to_talk" && (
           <button
-            className={pttDown ? "ptt active" : "ptt"}
+            className={pttDown ? "icon-btn ptt active" : "icon-btn ptt"}
             disabled={!me}
             onPointerDown={() => ptt(true)}
             onPointerUp={() => ptt(false)}
             onPointerLeave={() => pttDown && ptt(false)}
             title={`Gedrückt halten zum Sprechen (Taste: ${settings.ptt_shortcut})`}
+            aria-label="Sprechen"
           >
-            Sprechen
+            <ToolIcon name="ptt" />
+            <span className="icon-btn-text">Sprechen</span>
           </button>
         )}
-        <span className="sep" />
-        {snap.connected && snap.perms.create_channel && (
-          <button onClick={() => setDialog({ kind: "channel", parent: null })}>Kanal erstellen</button>
+        {snap.connected && !snap.can_talk_here && me && (
+          <ToolButton
+            icon="hand"
+            label={
+              me.talk_request !== null
+                ? "Wortmeldung zurückziehen"
+                : "Ums Wort bitten – deine Sprechkraft reicht in diesem Kanal nicht"
+            }
+            tone={me.talk_request !== null ? "warn-filled" : "warn"}
+            onClick={() => (me.talk_request !== null ? run(api.send({ RequestTalk: { message: null } })) : requestTalk())}
+          />
         )}
         {snap.connected && (
-          <button
-            onClick={() =>
-              setDialog({
-                kind: "prompt",
-                title: "Berechtigungsschlüssel einlösen",
-                label: "Schlüssel",
-                onOk: (key) => run(api.send({ UsePrivilegeKey: { key } })),
-              })
-            }
-          >
-            Schlüssel einlösen
-          </button>
+          <>
+            <span className="sep" />
+            {snap.perms.create_channel && (
+              <ToolButton icon="channelAdd" label="Kanal erstellen …" onClick={() => setDialog({ kind: "channel", parent: null })} />
+            )}
+            <ToolButton icon="invite" label="Einladen …" onClick={openInvite} />
+          </>
         )}
-        {snap.connected && snap.perms.ban_clients && <button onClick={openBanList}>Bannliste</button>}
         <span className="grow" />
-        {snap.connected && !snap.can_talk_here && me && (
-          <button
-            className={me.talk_request !== null ? "talk-request active" : "talk-request"}
-            title="In diesem Kanal reicht deine Sprechkraft nicht; ein Moderator kann dich sprechen lassen."
-            onClick={() => (me.talk_request !== null ? run(api.send({ RequestTalk: { message: null } })) : requestTalk())}
-          >
-            {me.talk_request !== null ? "Wortmeldung zurückziehen" : "Ums Wort bitten"}
-          </button>
-        )}
-        <button onClick={() => setDialog({ kind: "profile" })}>Profil</button>
-        <button onClick={() => setDialog({ kind: "settings" })}>Einstellungen</button>
+        <button className="icon-btn profile-btn" title="Mein Profil" aria-label="Mein Profil" onClick={() => setDialog({ kind: "profile" })}>
+          <AvatarView id={me?.avatar ?? null} name={settings?.nickname || "?"} size={22} />
+        </button>
+        <ToolButton icon="settings" label="Einstellungen" onClick={() => setDialog({ kind: "settings" })} />
       </header>
 
       <main className="main">
@@ -875,6 +950,7 @@ export default function App() {
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.kind === "about" && <AboutDialog onClose={() => setDialog(null)} />}
       {dialog?.kind === "profile" && settings && (
         <ProfileEditDialog settings={settings} onSave={saveSettings} onClose={() => setDialog(null)} />
       )}
@@ -929,5 +1005,28 @@ export function LevelMeter({ db, threshold }: { db: number; threshold: number | 
       <div className="meter-fill" style={{ width: `${pct(db)}%` }} />
       {threshold !== null && <div className="meter-threshold" style={{ left: `${pct(threshold)}%` }} />}
     </div>
+  );
+}
+
+function ToolButton(p: {
+  icon: ToolIconName;
+  label: string;
+  onClick: (e: MouseEvent<HTMLButtonElement>) => void;
+  disabled?: boolean;
+  tone?: "danger" | "warn" | "warn-filled" | "accent";
+  /** Opens a menu: shows a small arrow. */
+  dropdown?: boolean;
+}) {
+  return (
+    <button
+      className={`icon-btn${p.tone ? ` ${p.tone}` : ""}`}
+      title={p.label}
+      aria-label={p.label}
+      disabled={p.disabled}
+      onClick={p.onClick}
+    >
+      <ToolIcon name={p.icon} />
+      {p.dropdown && <ToolIcon name="chevron" size={12} />}
+    </button>
   );
 }
