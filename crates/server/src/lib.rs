@@ -381,7 +381,9 @@ impl Server {
             let max_per_ip = self.shared.instance.lock().settings.max_connections_per_ip;
             let acquired = self.shared.connections.lock().try_acquire(ip, MAX_HANDSHAKES, max_per_ip);
             if !acquired {
-                tracing::debug!(%ip, "connection refused: limit reached");
+                if log_refusal_now() {
+                    tracing::info!(%ip, "connection refused: too many connections from this address or handshakes at once");
+                }
                 incoming.refuse();
                 continue;
             }
@@ -393,7 +395,16 @@ impl Server {
             let shared = self.shared.clone();
             tokio::spawn(async move {
                 if let Err(e) = handle_connection(incoming, ip, shared, &slot).await {
-                    tracing::debug!(%ip, "connection ended: {e:#}");
+                    // Refused handshakes are worth seeing in the normal log
+                    // (wrong password, ban, name in use, …); other ends aren't.
+                    let text = format!("{e:#}");
+                    if text.starts_with("rejected") {
+                        if log_refusal_now() {
+                            tracing::info!(%ip, "connection {text}");
+                        }
+                    } else {
+                        tracing::debug!(%ip, "connection ended: {text}");
+                    }
                 }
                 drop(slot);
             });
@@ -417,6 +428,22 @@ fn save_histories(shared: &Shared) {
     }
 }
 
+/// At most one refusal line per second, so a flood can't fill the log.
+fn log_refusal_now() -> bool {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    LAST.swap(now, Ordering::Relaxed) != now
+}
+
+fn reject_reason(msg: &ServerMsg) -> &str {
+    match msg {
+        ServerMsg::Error { message, .. } => message,
+        _ => "",
+    }
+}
+
 async fn reject(send: &mut quinn::SendStream, code: ErrorCode, message: impl Into<String>) -> anyhow::Result<()> {
     let msg = ServerMsg::Error {
         code,
@@ -426,7 +453,7 @@ async fn reject(send: &mut quinn::SendStream, code: ErrorCode, message: impl Int
     let _ = send.finish();
     // Let the error reach the client before the connection is dropped.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    bail!("rejected: {code:?}");
+    bail!("rejected: {code:?} ({})", reject_reason(&msg));
 }
 
 async fn handle_connection(

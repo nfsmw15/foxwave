@@ -470,6 +470,28 @@ fn mentions(text: &str, nickname: &str) -> bool {
     false
 }
 
+/// "2026-10-20 06:33:13 UTC" without a date library.
+fn utc_timestamp() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -585,6 +607,21 @@ impl App {
                 attachment: None,
             },
         );
+    }
+
+    /// Appends a line to `connection.log` in the config folder, so failed
+    /// connections can be looked at afterwards (kept small: one old file).
+    fn log_connection(&self, text: &str) {
+        use std::io::Write;
+        let path = self.dir.join("connection.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::rename(&path, self.dir.join("connection.log.old"));
+        }
+        let line = format!("{} {}\n", utc_timestamp(), text.replace('\n', " "));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+        tracing::info!("{text}");
     }
 
     fn save_settings_file(&self) {
@@ -771,9 +808,14 @@ impl App {
             let seen = fetch_fingerprint(&address).await.map_err(|e| format!("{e:#}"))?;
             return Err(format!("NEW_SERVER:{seen}"));
         }
-        self.connect_inner(tab, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
+        if let Err(f) = self
+            .connect_inner(tab, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
-            .map_err(|f| f.message)?;
+        {
+            self.log_connection(&format!("Verbinden mit {address} fehlgeschlagen: {}", f.message));
+            return Err(f.message);
+        }
+        self.log_connection(&format!("Verbunden mit {address}"));
         if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
             t.resume = Some(Resume {
                 address,
@@ -1000,11 +1042,16 @@ impl App {
                     return;
                 }
                 Ok(()) => {
+                    self.log_connection(&format!("Wieder verbunden mit {}", resume.address));
                     self.restore_session(tab, &resume);
                     self.notice("info", "Wieder verbunden");
                     return;
                 }
                 Err(f) if f.fatal => {
+                    self.log_connection(&format!(
+                        "Neu verbinden mit {} aufgegeben: {}",
+                        resume.address, f.message
+                    ));
                     if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
                         t.resume = None;
                     }
@@ -1012,7 +1059,15 @@ impl App {
                     self.notice("error", format!("Neu verbinden nicht möglich: {}", f.message));
                     return;
                 }
-                Err(_) => attempt += 1,
+                Err(f) => {
+                    self.log_connection(&format!(
+                        "Neu verbinden mit {} (Versuch {}) fehlgeschlagen: {}",
+                        resume.address,
+                        attempt + 1,
+                        f.message
+                    ));
+                    attempt += 1;
+                }
             }
         }
     }
@@ -1076,6 +1131,7 @@ impl App {
                     }
                 };
                 if let Some((kicked, resume, epoch)) = lost {
+                    self.log_connection(&format!("Verbindung getrennt (Tab {tab}): {reason}"));
                     self.speaking.lock().unwrap().retain(|(t, _), _| *t != tab);
                     self.sync_audio();
                     self.emit_snapshot(tab);
@@ -2197,7 +2253,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::mentions;
+    use super::{mentions, utc_timestamp};
+
+    #[test]
+    fn timestamps_look_like_dates() {
+        let t = utc_timestamp();
+        assert_eq!(t.len(), "2026-10-20 06:33:13 UTC".len(), "{t}");
+        assert!(t.starts_with("20"), "{t}");
+    }
 
     #[test]
     fn mentions_match_whole_names_case_insensitively() {
