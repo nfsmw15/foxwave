@@ -105,10 +105,12 @@ export function IdentitiesSection(p: { onDefaultChanged: (id: string) => void })
               <button className="small" onClick={() => setPending({ kind: "export", id: i.id, password: "", repeat: "" })}>
                 Sichern …
               </button>
-              {i.id !== "standard" && !i.is_default && (
+              {i.id !== "standard" && !i.is_default ? (
                 <button className="small" title="Löschen" onClick={() => setPending({ kind: "delete", id: i.id })}>
                   −
                 </button>
+              ) : (
+                <span />
               )}
             </li>
           ))}

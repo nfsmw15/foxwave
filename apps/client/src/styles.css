@@ -1264,7 +1264,9 @@ a.link {
 /* Dialogs in their own window */
 body.dialog-window,
 body.dialog-window #root {
-  overflow: auto;
+  overflow-y: auto;
+  /* Dialogs wrap their content; a sideways scrollbar is never wanted. */
+  overflow-x: hidden;
   background: var(--panel);
 }
 .modal.in-window {
@@ -1592,6 +1594,17 @@ body.dialog-window #root {
   align-items: center;
   gap: 10px;
 }
-.identity-list .member-name {
-  min-width: 90px;
+/* Same columns in every row, whatever the name or level. */
+.identity-list li {
+  display: grid;
+  grid-template-columns: auto minmax(90px, 1fr) 120px auto 64px auto 28px;
+}
+.identity-list li > :nth-child(3),
+.identity-list li > :nth-child(5) {
+  overflow: hidden;
+  white-space: nowrap;
+}
+fieldset {
+  /* Fieldsets default to their content's width and would push the page wider. */
+  min-width: 0;
 }
