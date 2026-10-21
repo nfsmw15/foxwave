@@ -22,7 +22,7 @@ import { ChannelTree, type DropZone } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { BanDialog, PromptDialog, VolumeDialog } from "./Dialogs";
-import { bookmarkFolders, channelLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
+import { bookmarkFolders, channelLabel, permsIn, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
@@ -380,10 +380,9 @@ export default function App() {
     const here = permsIn(snap, ch.id);
     if (here.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
-    const isSpacer = parseSpacer(ch.name) !== null;
     if (here.edit_channel)
       items.push({
-        label: isSpacer ? "Trenner bearbeiten …" : "Bearbeiten …",
+        label: "Bearbeiten …",
         action: () => openWindow("channel", { parent: ch.parent, edit: ch.id }),
       });
     if (here.delete_channel)
