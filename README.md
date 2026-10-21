@@ -52,7 +52,7 @@ Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Serv
 ```sh
 cargo build --release -p voicechat-server
 sudo deploy/install-server.sh target/release/voicechat-server [--import-data data]
-sudo nano /etc/voicechat/server.env   # nur Port und Startwerte
+sudo nano /etc/voicechat/server.toml  # IP, Port, Log, Datenschutz, Startwerte
 sudo systemctl restart voicechat-server
 journalctl -u voicechat-server -f     # Log
 ```

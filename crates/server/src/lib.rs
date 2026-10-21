@@ -1,6 +1,7 @@
 //! Voice chat server: channels, groups with permissions, text chat and
 //! voice forwarding over QUIC.
 
+pub mod config_file;
 mod files;
 mod instance;
 mod limits;
@@ -62,6 +63,9 @@ pub struct Config {
     /// Replace the stored settings with the values above (recovery if an
     /// admin locked everyone out, e.g. with a forgotten password).
     pub reset_settings: bool,
+    /// Days the last address stays in the client database (0: none stored,
+    /// `None`: until the next visit replaces it).
+    pub keep_ip_days: Option<u32>,
 }
 
 /// One virtual server: its own channels, groups, bans, settings and icons.
@@ -179,7 +183,7 @@ fn open_vserver(
     state.set_history(history, history_path);
     state.set_quota(quota);
     state.set_files(files::FileStore::open(dir.join("files"))?);
-    state.set_known_clients(state::KnownClients::load(dir.join("clients.json")));
+    state.set_known_clients(state::KnownClients::load(dir.join("clients.json"), defaults.keep_ip_days));
     Ok((
         Arc::new(VServer {
             id,

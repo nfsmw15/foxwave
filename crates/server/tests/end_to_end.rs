@@ -42,6 +42,10 @@ async fn start_server() -> TestServer {
 }
 
 async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer {
+    start_server_keeping_ips(limits, password, None).await
+}
+
+async fn start_server_keeping_ips(limits: Limits, password: Option<&str>, keep_ip_days: Option<u32>) -> TestServer {
     let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
     let server = Server::bind(Config {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -51,6 +55,7 @@ async fn start_server_with(limits: Limits, password: Option<&str>) -> TestServer
         server_password: password.map(str::to_string),
         limits,
         reset_settings: false,
+        keep_ip_days,
     })
     .unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -1050,6 +1055,7 @@ async fn server_settings_survive_restart() {
         server_password: None,
         limits: test_limits(),
         reset_settings: false,
+        keep_ip_days: None,
     };
     let server = Server::bind(config("Erststart")).unwrap();
     let (addr, fp, key) = (
@@ -1231,6 +1237,7 @@ async fn uploaded_icons_survive_restart() {
         server_password: None,
         limits: test_limits(),
         reset_settings: false,
+        keep_ip_days: None,
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
@@ -1486,6 +1493,7 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
         server_password: None,
         limits: test_limits(),
         reset_settings: false,
+        keep_ip_days: None,
     };
     drop(Server::bind(config()).unwrap());
     // Simulate a ban written by an older version: exact IPv6 address.
@@ -1843,6 +1851,7 @@ async fn existing_single_server_data_is_migrated() {
             server_password: None,
             limits: test_limits(),
             reset_settings: false,
+            keep_ip_days: None,
         })
         .unwrap();
         s.persister().flush();
@@ -1860,6 +1869,7 @@ async fn existing_single_server_data_is_migrated() {
         server_password: None,
         limits: test_limits(),
         reset_settings: false,
+        keep_ip_days: None,
     })
     .unwrap();
     assert!(!dir.join("server.json").exists());
@@ -2113,6 +2123,7 @@ async fn chat_history_survives_restart() {
         server_password: None,
         limits: test_limits(),
         reset_settings: false,
+        keep_ip_days: None,
     };
     let server = Server::bind(config()).unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -2816,4 +2827,19 @@ async fn client_database_remembers_visits() {
     let mut user = join(&server, "user").await;
     user.session.send(ClientMsg::ListKnownClients { query: String::new(), offset: 0 }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn client_database_can_skip_addresses() {
+    // keep_ip_days = 0: the operator doesn't want addresses stored at all.
+    let server = start_server_keeping_ips(test_limits(), None, Some(0)).await;
+    let _anna = join(&server, "anna").await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    admin.session.send(ClientMsg::ListKnownClients { query: "anna".into(), offset: 0 }).unwrap();
+    let ServerMsg::KnownClients { entries, .. } =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::KnownClients { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(entries[0].last_ip.as_deref(), Some(""));
 }

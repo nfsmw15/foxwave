@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/protocol", "crates/server", "crates/client-core", "crates/audio", "apps/client/src-tauri"]
 
 [workspace.package]
-version = "0.20.4"
+version = "0.20.5"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -31,6 +31,7 @@ argon2 = "0.6"
 subtle = "2"
 parking_lot = "0.12"
 unicode-security = "0.1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 # Smaller debug builds; dependencies optimized so audio DSP runs in real time.
 [profile.dev]

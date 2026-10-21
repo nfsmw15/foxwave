@@ -21,15 +21,36 @@ pub struct KnownClients {
     pub map: HashMap<String, KnownClientRecord>,
     pub path: PathBuf,
     pub dirty: bool,
+    /// How long the last address is kept, in seconds (see `Config::keep_ip_days`).
+    pub keep_ip_secs: Option<u64>,
 }
 
 impl KnownClients {
-    pub fn load(path: PathBuf) -> Self {
+    pub fn load(path: PathBuf, keep_ip_days: Option<u32>) -> Self {
         let map = std::fs::read(&path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        Self { map, path, dirty: false }
+        let mut me = Self {
+            map,
+            path,
+            dirty: false,
+            keep_ip_secs: keep_ip_days.map(|d| u64::from(d) * 24 * 3600),
+        };
+        me.forget_old_ips(&std::collections::HashSet::new());
+        me
+    }
+
+    /// Drops addresses older than allowed (people online keep theirs).
+    fn forget_old_ips(&mut self, online: &std::collections::HashSet<String>) {
+        let Some(keep) = self.keep_ip_secs else { return };
+        let cutoff = unix_now().saturating_sub(keep);
+        for (uid, r) in &mut self.map {
+            if !r.last_ip.is_empty() && (keep == 0 || r.last_seen < cutoff) && !online.contains(uid) {
+                r.last_ip.clear();
+                self.dirty = true;
+            }
+        }
     }
 }
 
@@ -57,13 +78,17 @@ impl State {
         record.last_seen = now;
         if connect {
             record.connections = record.connections.saturating_add(1);
-            record.last_ip = ip.to_canonical().to_string();
+            if self.known.keep_ip_secs != Some(0) {
+                record.last_ip = ip.to_canonical().to_string();
+            }
         }
         self.known.dirty = true;
     }
 
     /// The database to write, if it changed since the last call.
     pub fn take_known_clients_snapshot(&mut self) -> Option<(PathBuf, HashMap<String, KnownClientRecord>)> {
+        let online = self.sessions.values().map(|s| s.info.uid.clone()).collect();
+        self.known.forget_old_ips(&online);
         if !self.known.dirty || self.known.path.as_os_str().is_empty() {
             return None;
         }

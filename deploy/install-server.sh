@@ -27,9 +27,14 @@ install -m 0755 "$BIN" /usr/local/bin/voicechat-server
 install -m 0644 "$HERE/voicechat-server.service" /etc/systemd/system/voicechat-server.service
 
 install -d -m 0700 /etc/voicechat
-if [[ ! -f /etc/voicechat/server.env ]]; then
-  install -m 0600 "$HERE/server.env.example" /etc/voicechat/server.env
-  echo "Konfiguration angelegt: /etc/voicechat/server.env (bitte Server-Passwort setzen)"
+install -m 0600 "$HERE/server.toml.example" /etc/voicechat/server.toml.example
+if [[ ! -f /etc/voicechat/server.toml ]]; then
+  install -m 0600 "$HERE/server.toml.example" /etc/voicechat/server.toml
+  echo "Konfiguration angelegt: /etc/voicechat/server.toml"
+fi
+if [[ -f /etc/voicechat/server.env ]]; then
+  echo "Hinweis: /etc/voicechat/server.env gilt weiter und hat Vorrang vor server.toml."
+  echo "         Wer nur noch server.toml nutzen will, überträgt die Werte und löscht server.env."
 fi
 
 systemctl daemon-reload
@@ -50,7 +55,8 @@ systemctl enable voicechat-server >/dev/null
 systemctl restart voicechat-server
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-  port=$(grep -oP '^VOICECHAT_BIND=.*:\K[0-9]+' /etc/voicechat/server.env || echo 7744)
+  port=$(grep -soP '^VOICECHAT_BIND=.*:\K[0-9]+' /etc/voicechat/server.env ||
+    grep -soP '^\s*port\s*=\s*\K[0-9]+' /etc/voicechat/server.toml || echo 7744)
   ufw allow "$port/udp" comment "VoiceChat" >/dev/null
   echo "Firewall: Port $port/udp freigegeben"
 fi

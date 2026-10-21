@@ -7,8 +7,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/voicechat-server
-# Settings and the server password (readable by root only).
-EnvironmentFile=/etc/voicechat/server.env
+# The configuration (readable by root only) is handed to the service as a
+# credential; the server finds it in $CREDENTIALS_DIRECTORY.
+LoadCredential=server.toml:/etc/voicechat/server.toml
+# Older installations kept their settings here; they still override the file.
+EnvironmentFile=-/etc/voicechat/server.env
 Environment=VOICECHAT_DATA_DIR=/var/lib/voicechat
 Restart=on-failure
 RestartSec=2

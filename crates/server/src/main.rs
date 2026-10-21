@@ -1,67 +1,106 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+use voicechat_server::config_file::FileConfig;
 use voicechat_server::{Config, Limits, Server};
 
-/// Name, description, password and limits are only used when a server starts
-/// for the first time. Afterwards admins change them in the client.
+/// Settings come from, in order of precedence: command line, environment,
+/// the configuration file (`server.toml`), built-in defaults. Name,
+/// description, password and limits are only used when a server starts for
+/// the first time; afterwards admins change them in the client.
 #[derive(Parser)]
-#[command(about = "Voice chat server")]
+#[command(about = "Voice chat server", version)]
 struct Args {
+    /// Configuration file (default: $CREDENTIALS_DIRECTORY/server.toml,
+    /// /etc/voicechat/server.toml or ./server.toml, whichever exists first).
+    #[arg(long, env = "VOICECHAT_CONFIG")]
+    config: Option<PathBuf>,
     /// Address and UDP port to listen on ([::] also accepts IPv4).
-    #[arg(long, env = "VOICECHAT_BIND", default_value = "[::]:7744")]
-    bind: SocketAddr,
+    #[arg(long, env = "VOICECHAT_BIND")]
+    bind: Option<SocketAddr>,
     /// Directory for certificate and server data.
-    #[arg(long, env = "VOICECHAT_DATA_DIR", default_value = "data")]
-    data_dir: PathBuf,
-    #[arg(long, env = "VOICECHAT_NAME", default_value = "Mein Voice-Server")]
-    name: String,
+    #[arg(long, env = "VOICECHAT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long, env = "VOICECHAT_NAME")]
+    name: Option<String>,
     /// Initial server description; admins change it from the client.
-    #[arg(long, env = "VOICECHAT_DESCRIPTION", default_value = "Willkommen auf dem Server!")]
-    description: String,
-    /// Server password. Prefer the environment variable: a command-line
-    /// argument would be visible to every user in the process list.
+    #[arg(long, env = "VOICECHAT_DESCRIPTION")]
+    description: Option<String>,
+    /// Server password. Prefer the configuration file or the environment
+    /// variable: a command-line argument is visible in the process list.
     #[arg(long, env = "VOICECHAT_SERVER_PASSWORD", hide_env_values = true)]
     password: Option<String>,
-    #[arg(long, env = "VOICECHAT_MAX_CLIENTS", default_value_t = Limits::default().max_clients)]
-    max_clients: usize,
-    #[arg(long, env = "VOICECHAT_MAX_CONNECTIONS_PER_IP", default_value_t = Limits::default().max_connections_per_ip)]
-    max_connections_per_ip: usize,
-    #[arg(long, env = "VOICECHAT_MAX_CHANNELS", default_value_t = Limits::default().max_channels)]
-    max_channels: usize,
+    #[arg(long, env = "VOICECHAT_MAX_CLIENTS")]
+    max_clients: Option<usize>,
+    #[arg(long, env = "VOICECHAT_MAX_CONNECTIONS_PER_IP")]
+    max_connections_per_ip: Option<usize>,
+    #[arg(long, env = "VOICECHAT_MAX_CHANNELS")]
+    max_channels: Option<usize>,
     /// Overwrite the stored server settings (name, description, password,
     /// limits) with the values given here. For recovery, e.g. a forgotten
     /// server password; run once, then start normally again.
     #[arg(long)]
     reset_settings: bool,
     /// Minimum identity security level (proof of work bits).
-    #[arg(long, env = "VOICECHAT_MIN_SECURITY_LEVEL", default_value_t = Limits::default().min_security_level)]
-    min_security_level: u8,
+    #[arg(long, env = "VOICECHAT_MIN_SECURITY_LEVEL")]
+    min_security_level: Option<u8>,
 }
+
+const DEFAULT_PORT: u16 = 7744;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
     let args = Args::parse();
+    let explicit = args.config.clone().or_else(|| {
+        // systemd hands the file over with LoadCredential (the service's own
+        // user can't read /etc/voicechat).
+        let p = PathBuf::from(std::env::var_os("CREDENTIALS_DIRECTORY")?).join("server.toml");
+        p.is_file().then_some(p)
+    });
+    let (file, file_path) = FileConfig::load(explicit.as_deref())?;
+    let level = file.log.level.clone().unwrap_or_else(|| "info".into());
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)))
+        .init();
+    match &file_path {
+        Some(p) => tracing::info!("configuration: {}", p.display()),
+        None => tracing::info!("no configuration file, using defaults"),
+    }
+
+    let new = file.new_server;
+    let defaults = Limits::default();
     let limits = Limits {
-        max_clients: args.max_clients,
-        max_connections_per_ip: args.max_connections_per_ip,
-        max_channels: args.max_channels,
-        min_security_level: args.min_security_level,
-        ..Limits::default()
+        max_clients: args.max_clients.or(new.max_clients).unwrap_or(defaults.max_clients),
+        max_connections_per_ip: args
+            .max_connections_per_ip
+            .or(new.max_connections_per_ip)
+            .unwrap_or(defaults.max_connections_per_ip),
+        max_channels: args.max_channels.or(new.max_channels).unwrap_or(defaults.max_channels),
+        min_security_level: args
+            .min_security_level
+            .or(new.min_security_level)
+            .unwrap_or(defaults.min_security_level),
     };
+    let bind = args.bind.unwrap_or_else(|| {
+        SocketAddr::new(
+            file.network.ip.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            file.network.port.unwrap_or(DEFAULT_PORT),
+        )
+    });
     let server = Server::bind(Config {
-        bind: args.bind,
-        data_dir: args.data_dir,
-        server_name: args.name,
-        description: args.description,
-        server_password: args.password,
+        bind,
+        data_dir: args.data_dir.or(file.storage.data_dir).unwrap_or_else(|| "data".into()),
+        server_name: args.name.or(new.name).unwrap_or_else(|| "Mein Voice-Server".into()),
+        description: args
+            .description
+            .or(new.description)
+            .unwrap_or_else(|| "Willkommen auf dem Server!".into()),
+        server_password: args.password.or(new.password),
         limits,
         reset_settings: args.reset_settings,
+        keep_ip_days: file.privacy.keep_ip_days,
     })?;
     tracing::info!("listening on {}", server.local_addr()?);
     tracing::info!("certificate fingerprint: {}", server.fingerprint);
