@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
 import {
   api,
+  channelLabel,
   errorText,
   type BanInfo,
   type Bookmark,
@@ -191,7 +192,10 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
           <ChannelDialog
             parent={parent}
             edit={edit}
-            parentName={snap.channels.find((c) => c.id === parent)?.name}
+            parentName={(() => {
+              const name = snap.channels.find((c) => c.id === parent)?.name;
+              return name ? channelLabel(name) : undefined;
+            })()}
             groups={snap.groups}
             isDefault={edit?.id === snap.default_channel}
             siblingNames={snap.channels

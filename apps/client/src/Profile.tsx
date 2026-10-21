@@ -1,6 +1,6 @@
 // Own profile (stored in the client, sent to every server) and viewing others'.
 import { useRef, useState } from "react";
-import { errorText, type ClientInfo, type Profile, type Settings, type Snapshot } from "./api";
+import { channelLabel, errorText, type ClientInfo, type Profile, type Settings, type Snapshot } from "./api";
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 import { AvatarView } from "./icons";
@@ -133,7 +133,8 @@ export function ProfileViewDialog(p: {
   const c = p.snap.clients.find((x) => x.id === p.client.id) ?? p.client;
   const online = p.snap.clients.some((x) => x.id === c.id);
   const group = p.snap.groups.find((g) => g.id === c.group)?.name ?? "–";
-  const channel = p.snap.channels.find((ch) => ch.id === c.channel)?.name ?? "–";
+  const channelName = p.snap.channels.find((ch) => ch.id === c.channel)?.name;
+  const channel = channelName ? channelLabel(channelName) : "–";
   return (
     <Modal title="Profil" onClose={p.onClose}>
       <div className="profile-head">

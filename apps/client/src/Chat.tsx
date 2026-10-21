@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   api,
+  channelLabel,
   errorText,
   MAX_INLINE_IMAGE,
   type Attachment,
@@ -207,7 +208,8 @@ export function Chat(p: Props) {
     if (key === "server") return "Server";
     if (key === "channel") {
       const me = p.clientsById.get(p.snap.my_id);
-      return p.snap.channels.find((c) => c.id === me?.channel)?.name ?? "Kanal";
+      const name = p.snap.channels.find((c) => c.id === me?.channel)?.name;
+      return name ? channelLabel(name) : "Kanal";
     }
     const peer = p.clientsById.get(Number(key.slice(3)));
     return peer ? peer.nickname : "(offline)";

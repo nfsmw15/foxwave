@@ -22,7 +22,7 @@ import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { BanDialog, PromptDialog, VolumeDialog } from "./Dialogs";
-import { parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
+import { channelLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
@@ -347,7 +347,7 @@ export default function App() {
     if (ch.has_password && !snap.perms.join_without_password) {
       setDialog({
         kind: "prompt",
-        title: `„${ch.name}“ betreten`,
+        title: `„${channelLabel(ch.name)}“ betreten`,
         label: "Kanal-Passwort",
         secret: true,
         onOk: (pw) => run(api.send({ JoinChannel: { channel: ch.id, password: pw } })),

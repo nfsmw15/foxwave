@@ -29,6 +29,15 @@ export function codecLabel(c: Codec): string {
 
 export type SpacerAlign = "left" | "center" | "right" | "repeat";
 
+/** A channel's name as people should read it: spacers without their
+ * "[cspacer]" tag (a line spacer as "Trennlinie"). */
+export function channelLabel(name: string): string {
+  const spacer = parseSpacer(name);
+  if (!spacer) return name;
+  if (spacer.align === "repeat") return "Trennlinie";
+  return spacer.text.trim() || "Trenner";
+}
+
 /** Same rules as `parse_spacer` in the protocol crate (TeamSpeak syntax). */
 export function parseSpacer(name: string): { align: SpacerAlign; text: string } | null {
   const m = /^\[(c|l|r|\*)?spacer(\d*)\](.*)$/.exec(name);

@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
-import { codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type SpacerAlign } from "./api";
+import { channelLabel, codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type SpacerAlign } from "./api";
 import type {
   BanInfo,
   ChannelAccess,
@@ -577,7 +577,7 @@ export function ServerSettingsDialog(p: {
         <select value={s.default_channel} onChange={(e) => set("default_channel", Number(e.target.value))}>
           {p.channels.map((c) => (
             <option key={c.id} value={c.id}>
-              {c.name}
+              {channelLabel(c.name)}
             </option>
           ))}
         </select>
