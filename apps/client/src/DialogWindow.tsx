@@ -27,7 +27,7 @@ import { SettingsDialog } from "./SettingsDialog";
 import { ProfileEditDialog } from "./Profile";
 import { FavoritesDialog } from "./Favorites";
 import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
-import { ChannelGroupsDialog, GroupsDialog, KeysDialog } from "./Groups";
+import { GroupsDialog, KeysDialog } from "./Groups";
 import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
@@ -225,9 +225,9 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
           <p className="hint window-loading">Lade …</p>
         );
       case "groups":
-        return <GroupsDialog snap={snap} members={members} onSend={send} onClose={close} />;
-      case "channelgroups":
-        return <ChannelGroupsDialog snap={snap} onSend={send} onClose={close} />;
+        return (
+          <GroupsDialog snap={snap} members={members} channelMembers={channelMembers} onSend={send} onClose={close} />
+        );
       case "keys":
         return <KeysDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;
       case "banlist":

@@ -2,7 +2,10 @@
 import { useEffect, useState, type MouseEvent } from "react";
 import {
   CHANNEL_SCOPED,
+  parseSpacer,
+  permsIn,
   PERMISSIONS,
+  type ChannelGroupMember,
   permissionBits,
   type ClientMsg,
   type GroupMember,
@@ -12,23 +15,55 @@ import {
   type Snapshot,
 } from "./api";
 import { IconPicker, IconView } from "./icons";
+import { ChannelMembers } from "./ChannelMembers";
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
 const date = (secs: number) =>
   secs ? new Date(secs * 1000).toLocaleDateString([], { dateStyle: "short" }) : "–";
 
+type GroupsTabKey = "server" | "channelGroups" | "channelRights";
+
 export function GroupsDialog(p: {
   snap: Snapshot;
   /** Members of the selected group, as last reported; null while loading. */
   members: { group: number; list: GroupMember[] } | null;
+  /** Channel group assignments of the selected channel. */
+  channelMembers: { channel: number; list: ChannelGroupMember[] } | null;
   onSend: (msg: ClientMsg) => void;
   onClose: () => void;
+  initialTab?: GroupsTabKey;
 }) {
+  const canServer = p.snap.perms.manage_groups || p.snap.perms.assign_groups;
+  const canChannelGroups = p.snap.perms.manage_groups;
+  const rightsChannels = p.snap.channels.filter((c) => {
+    const here = permsIn(p.snap, c.id);
+    return here.assign_channel_groups || here.edit_channel;
+  });
+  const tabs: [GroupsTabKey, string][] = [
+    ...(canServer ? [["server", "Servergruppen"] as [GroupsTabKey, string]] : []),
+    ...(canChannelGroups ? [["channelGroups", "Kanalgruppen"] as [GroupsTabKey, string]] : []),
+    ...(rightsChannels.length > 0 ? [["channelRights", "Kanalrechte"] as [GroupsTabKey, string]] : []),
+  ];
+  const [tab, setTab] = useState<GroupsTabKey>(p.initialTab ?? tabs[0]?.[0] ?? "server");
   return (
     <Modal title="Gruppen & Rechte" onClose={p.onClose} wide>
-      <GroupsTab snap={p.snap} members={p.members} onSend={p.onSend} />
+      {tabs.length > 1 && (
+        <div className="tabs inline">
+          {tabs.map(([key, label]) => (
+            <button key={key} className={tab === key ? "tab active" : "tab"} onClick={() => setTab(key)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === "server" && <GroupsTab snap={p.snap} members={p.members} onSend={p.onSend} />}
+      {tab === "channelGroups" && <ChannelGroupsTab snap={p.snap} onSend={p.onSend} />}
+      {tab === "channelRights" && (
+        <ChannelRightsTab snap={p.snap} channels={rightsChannels.map((c) => c.id)} members={p.channelMembers} onSend={p.onSend} />
+      )}
       <div className="actions">
+        <span className="grow" />
         <button className="primary" onClick={p.onClose}>
           Schließen
         </button>
@@ -37,8 +72,76 @@ export function GroupsDialog(p: {
   );
 }
 
+/** Channels on the left (as a tree), who has which channel group in the
+ * selected one on the right — offline people included. */
+function ChannelRightsTab(p: {
+  snap: Snapshot;
+  /** Channels whose rights we may see. */
+  channels: number[];
+  members: { channel: number; list: ChannelGroupMember[] } | null;
+  onSend: (msg: ClientMsg) => void;
+}) {
+  const [selected, setSelected] = useState<number | null>(p.channels[0] ?? null);
+  useEffect(() => {
+    if (selected !== null) p.onSend({ ListChannelGroupMembers: { channel: selected } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+
+  // Depth-first order with indentation, like the channel tree.
+  const rows: { id: number; name: string; depth: number }[] = [];
+  const visit = (parent: number | null, depth: number) => {
+    p.snap.channels
+      .filter((c) => c.parent === parent)
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name))
+      .forEach((c) => {
+        const spacer = parseSpacer(c.name);
+        const name = !spacer
+          ? c.name
+          : spacer.align === "repeat"
+            ? "(Trennlinie)"
+            : spacer.text.trim() || "(Trenner)";
+        rows.push({ id: c.id, name, depth });
+        visit(c.id, depth + 1);
+      });
+  };
+  visit(null, 0);
+
+  return (
+    <div className="groups">
+      <ul className="group-list channel-rights-list">
+        {rows.map((r) => {
+          const allowed = p.channels.includes(r.id);
+          return (
+            <li key={r.id}>
+              <button
+                className={selected === r.id ? "selected" : undefined}
+                style={{ paddingLeft: 8 + r.depth * 14 }}
+                disabled={!allowed}
+                title={allowed ? undefined : "Hier darfst du keine Kanalrechte sehen"}
+                onClick={() => setSelected(r.id)}
+              >
+                {r.name}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {selected !== null ? (
+        <ChannelMembers
+          snap={p.snap}
+          channel={selected}
+          members={p.members?.channel === selected ? p.members.list : null}
+          onSend={p.onSend}
+        />
+      ) : (
+        <p className="hint">Kanal links auswählen.</p>
+      )}
+    </div>
+  );
+}
+
 /** Channel group definitions (who gets them is decided per channel). */
-export function ChannelGroupsDialog(p: { snap: Snapshot; onSend: (msg: ClientMsg) => void; onClose: () => void }) {
+function ChannelGroupsTab(p: { snap: Snapshot; onSend: (msg: ClientMsg) => void }) {
   const groups = p.snap.channel_groups;
   const [selected, setSelected] = useState<number | "new">(groups[0]?.id ?? "new");
   const group = selected === "new" ? null : groups.find((g) => g.id === selected) ?? null;
@@ -46,10 +149,10 @@ export function ChannelGroupsDialog(p: { snap: Snapshot; onSend: (msg: ClientMsg
   const mine = new Set(myGroup?.full || p.snap.instance_admin ? CHANNEL_SCOPED : (myGroup?.permissions ?? []));
   const myTalkPower = p.snap.instance_admin || myGroup?.full ? 10000 : (myGroup?.talk_power ?? 0);
   return (
-    <Modal title="Kanalgruppen" onClose={p.onClose} wide>
+    <>
       <p className="hint">
         Kanalgruppen geben Rechte nur in einem Kanal und seinen Unterkanälen. Wer einen Kanal anlegt, wird dort
-        Kanal-Admin. Vergeben werden sie per Rechtsklick auf einen Nutzer oder im Kanal-Fenster.
+        Kanal-Admin. Wer sie wo hat, steht unter „Kanalrechte“.
       </p>
       <div className="groups">
         <ul className="group-list">
@@ -86,13 +189,7 @@ export function ChannelGroupsDialog(p: { snap: Snapshot; onSend: (msg: ClientMsg
           }}
         />
       </div>
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
-    </Modal>
+    </>
   );
 }
 

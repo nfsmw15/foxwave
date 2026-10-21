@@ -541,10 +541,11 @@ export default function App() {
     if (snap.perms.create_channel) {
       items.push({ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) });
     }
-    if (snap.perms.manage_groups || snap.perms.assign_groups)
+    // Also for channel admins: they see the rights of their channels there.
+    const channelRights = Object.values(snap.channel_perms ?? {}).some((x) => x.assign_channel_groups);
+    if (snap.perms.manage_groups || snap.perms.assign_groups || channelRights)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.assign_groups) items.push({ label: "Berechtigungsschlüssel …", action: () => openWindow("keys") });
-    if (snap.perms.manage_groups) items.push({ label: "Kanalgruppen …", action: () => openWindow("channelgroups") });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste …", action: openBanList });
     return items;
   };

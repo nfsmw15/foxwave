@@ -2062,7 +2062,6 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("server", "Server bearbeiten", 600.0, 760.0, true),
     ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
     ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),
-    ("channelgroups", "Kanalgruppen", 860.0, 640.0, true),
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
     ("invite", "Einladen", 680.0, 600.0, true),

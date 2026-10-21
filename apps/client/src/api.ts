@@ -357,7 +357,6 @@ export type WindowKind =
   | "server"
   | "groups"
   | "keys"
-  | "channelgroups"
   | "banlist"
   | "instance"
   | "invite";
