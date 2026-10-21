@@ -1896,13 +1896,19 @@ type AppState<'a> = State<'a, Arc<App>>;
 #[tauri::command]
 fn bootstrap(app: AppState) -> Bootstrap {
     let tabs = app.tabs_event();
+    // One lock at a time: a guard used inside the struct literal would live
+    // until its end, and locking the settings twice there deadlocks.
+    let settings = app.settings.lock().unwrap().clone();
+    let uid = {
+        let mut ids = app.identities.lock().unwrap();
+        ids.get(&settings.default_identity)
+            .or_else(|_| ids.get(identities::STANDARD))
+            .map(|i| i.uid())
+            .unwrap_or_default()
+    };
     Bootstrap {
-        settings: app.settings.lock().unwrap().clone(),
-        uid: {
-            let default = app.settings.lock().unwrap().default_identity.clone();
-            let mut ids = app.identities.lock().unwrap();
-            ids.get(&default).or_else(|_| ids.get(identities::STANDARD)).map(|i| i.uid()).unwrap_or_default()
-        },
+        settings,
+        uid,
         snapshot: app.snapshot(tabs.focused),
         tabs,
     }
