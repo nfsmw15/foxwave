@@ -57,10 +57,12 @@ export function KnownClientsDialog(p: {
                   </td>
                   <td>{c.nickname}</td>
                   <td className="uid-cell">
-                    <span className="mono" title={c.uid}>
-                      {c.uid.slice(0, 10)}…
-                    </span>
-                    <CopyButton text={c.uid} />
+                    <div>
+                      <span className="mono" title={c.uid}>
+                        {c.uid.slice(0, 10)}…
+                      </span>
+                      <CopyButton text={c.uid} />
+                    </div>
                   </td>
                   <td>
                     {canAssign && c.uid !== myUid ? (

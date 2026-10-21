@@ -95,6 +95,8 @@ input[type="radio"] {
 }
 input[type="range"] {
   width: 100%;
+  /* Browsers add a small margin, which makes a full-width slider overflow. */
+  margin: 0;
 }
 
 .app {
@@ -470,7 +472,7 @@ input[type="range"] {
 }
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
 }
 @media (max-width: 560px) {
@@ -1462,10 +1464,16 @@ body.dialog-window #root {
   width: auto;
   padding: 2px 6px;
 }
-.uid-cell {
+/* The flex box sits inside the cell: a cell that is itself a flex box
+   is no longer a table cell and shifts its row's borders. */
+.uid-cell > div {
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+.known-clients td {
+  vertical-align: middle;
 }
 .dot.offline {
   background: var(--muted);
@@ -1565,6 +1573,9 @@ body.dialog-window #root {
 .settings-nav button.selected {
   background: var(--selected);
 }
+.settings-page .member-list {
+  max-height: none;
+}
 .settings-page {
   display: flex;
   flex-direction: column;
@@ -1580,4 +1591,7 @@ body.dialog-window #root {
   grid-template-columns: 170px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
+}
+.identity-list .member-name {
+  min-width: 90px;
 }
