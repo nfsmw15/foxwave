@@ -1,4 +1,6 @@
 :root {
+  --selected: #263453;
+  --author: #9db9ff;
   --bg: #16181d;
   --panel: #1e2128;
   --panel-2: #262a33;
@@ -182,7 +184,7 @@ input[type="range"] {
   background: var(--panel-2);
 }
 .row.channel.selected {
-  background: #263453;
+  background: var(--selected);
 }
 .row .icon {
   color: var(--muted);
@@ -278,7 +280,7 @@ input[type="range"] {
 .line .author {
   font-weight: 600;
   margin-right: 6px;
-  color: #9db9ff;
+  color: var(--author);
 }
 .line .author.me {
   color: var(--ok);
@@ -603,7 +605,7 @@ textarea {
 .icon-choice.selected {
   border-color: var(--accent);
   color: var(--text);
-  background: #263453;
+  background: var(--selected);
 }
 .icon-upload {
   display: flex;
@@ -642,7 +644,7 @@ textarea {
   padding: 6px 8px;
 }
 .group-list button.selected {
-  background: #263453;
+  background: var(--selected);
 }
 .group-editor {
   display: flex;
@@ -802,10 +804,10 @@ textarea {
 }
 .suggestions button.active,
 .suggestions button:hover {
-  background: #263453;
+  background: var(--selected);
 }
 .mention-tag {
-  color: #9db9ff;
+  color: var(--author);
   font-weight: 600;
 }
 .line.mention {
@@ -1375,7 +1377,7 @@ body.dialog-window #root {
   user-select: none;
 }
 .member-list li.chosen {
-  background: #263453;
+  background: var(--selected);
 }
 .member-list li[role="option"] {
   cursor: pointer;
@@ -1509,4 +1511,73 @@ body.dialog-window #root {
 .fav-row.folder-title {
   font-size: 13px;
   color: var(--text);
+}
+
+/* Light theme (Einstellungen → Darstellung) */
+:root[data-theme="light"] {
+  --bg: #eef0f4;
+  --panel: #ffffff;
+  --panel-2: #f1f3f7;
+  --border: #d3d8e2;
+  --text: #1d2129;
+  --muted: #5d6676;
+  --accent: #2f6fe4;
+  --accent-2: #2559ba;
+  --ok: #1f9d55;
+  --warn: #b7791f;
+  --danger: #d63c3c;
+  --selected: #dbe6fb;
+  --author: #2f5fbf;
+  color-scheme: light;
+}
+
+/* Chat under the channel tree instead of next to it */
+.main.chat-bottom {
+  grid-template-columns: 1fr;
+  grid-template-rows: minmax(160px, 1fr) minmax(200px, 42%);
+}
+.main.chat-bottom .tree-pane {
+  border-right: none;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Settings: sections on the left */
+.settings-layout {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+}
+.settings-nav {
+  list-style: none;
+  margin: 0;
+  padding: 0 10px 0 0;
+  border-right: 1px solid var(--border);
+}
+.settings-nav button {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 7px 10px;
+}
+.settings-nav button.selected {
+  background: var(--selected);
+}
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-page h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.hotkey-row {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
 }

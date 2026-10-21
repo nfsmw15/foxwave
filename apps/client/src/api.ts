@@ -388,6 +388,13 @@ export interface Settings {
   profile: Profile;
   /** Hear servers in background tabs (talking is only ever in the front one). */
   hear_background: boolean;
+  /** Global toggle keys; "" = none. */
+  hotkeys: { mute: string; deafen: string; away: string };
+  theme: "dark" | "light" | "system";
+  /** Chat next to the channel tree or below it. */
+  chat_layout: "side" | "bottom";
+  font_scale: number;
+  desktop_notifications: boolean;
 }
 
 export type WindowKind =

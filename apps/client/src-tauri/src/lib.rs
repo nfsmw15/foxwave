@@ -369,6 +369,15 @@ impl Active {
     }
 }
 
+/// What a global key does.
+#[derive(Clone, Copy, Debug)]
+enum Hotkey {
+    Ptt,
+    Mute,
+    Deafen,
+    Away,
+}
+
 /// Server tabs are numbered from 1; 0 never names a tab.
 pub type TabId = u32;
 
@@ -474,6 +483,8 @@ pub struct App {
     window_focused: AtomicBool,
     /// An invite link that opened the app, until the UI picks it up.
     pending_link: Mutex<Option<String>>,
+    /// Registered global keys by shortcut id.
+    hotkeys: Mutex<HashMap<u32, Hotkey>>,
     transfers: files::Transfers,
 }
 
@@ -605,6 +616,7 @@ impl App {
             sni: Mutex::new(None),
             window_focused: AtomicBool::new(true),
             pending_link: Mutex::new(None),
+            hotkeys: Mutex::new(HashMap::new()),
             transfers: files::Transfers::default(),
         })
     }
@@ -1632,6 +1644,9 @@ impl App {
 
     fn desktop_notification(&self, title: &str, body: &str) {
         use tauri_plugin_notification::NotificationExt;
+        if !self.settings.lock().unwrap().desktop_notifications {
+            return;
+        }
         // Text from the server: some Linux notification daemons interpret
         // markup (links, images), so it is shown as plain text only.
         let plain = |text: &str, max: usize| -> String {
@@ -1720,22 +1735,76 @@ impl App {
         );
     }
 
-    /// The global hotkey is only grabbed in push-to-talk mode, so the key
-    /// stays usable in other programs otherwise.
+    /// Grabs the global keys: push-to-talk (only in that mode, so the key
+    /// stays usable in other programs otherwise) and the toggle keys.
     #[cfg(desktop)]
     fn register_ptt(&self) -> Result<(), String> {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-        let (mode, shortcut) = {
-            let s = self.settings.lock().unwrap();
-            (s.transmit_mode, s.ptt_shortcut.clone())
-        };
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+        let s = self.settings.lock().unwrap().clone();
         let gs = self.handle.global_shortcut();
         let _ = gs.unregister_all();
-        if mode != TransmitMode::PushToTalk || shortcut.trim().is_empty() {
-            return Ok(());
+        let mut actions = HashMap::new();
+        let mut errors = Vec::new();
+        let wanted = [
+            (Hotkey::Ptt, if s.transmit_mode == TransmitMode::PushToTalk { s.ptt_shortcut.as_str() } else { "" }, "Push-to-Talk"),
+            (Hotkey::Mute, s.hotkeys.mute.as_str(), "Mikrofon an/aus"),
+            (Hotkey::Deafen, s.hotkeys.deafen.as_str(), "Ton an/aus"),
+            (Hotkey::Away, s.hotkeys.away.as_str(), "Abwesend"),
+        ];
+        for (action, keys, label) in wanted {
+            if keys.trim().is_empty() {
+                continue;
+            }
+            let shortcut: Shortcut = match keys.parse() {
+                Ok(sc) => sc,
+                Err(e) => {
+                    errors.push(format!("{label}: „{keys}“ ist keine gültige Taste ({e})"));
+                    continue;
+                }
+            };
+            if actions.contains_key(&shortcut.id()) {
+                errors.push(format!("{label}: „{keys}“ ist schon belegt"));
+                continue;
+            }
+            match gs.register(shortcut) {
+                Ok(()) => {
+                    actions.insert(shortcut.id(), action);
+                }
+                Err(e) => errors.push(format!("{label}: „{keys}“ konnte nicht registriert werden: {e}")),
+            }
         }
-        gs.register(shortcut.as_str())
-            .map_err(|e| format!("Push-to-Talk-Taste „{shortcut}“ konnte nicht registriert werden: {e}"))
+        *self.hotkeys.lock().unwrap() = actions;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// A global key was pressed or released.
+    fn hotkey(&self, id: u32, pressed: bool) {
+        let action = self.hotkeys.lock().unwrap().get(&id).copied();
+        match action {
+            Some(Hotkey::Ptt) => {
+                self.set_ptt(pressed);
+                self.emit("ptt", pressed);
+            }
+            Some(Hotkey::Mute) if pressed => self.toggle_voice(true),
+            Some(Hotkey::Deafen) if pressed => self.toggle_voice(false),
+            Some(Hotkey::Away) if pressed => self.toggle_away(),
+            _ => {}
+        }
+    }
+
+    /// Away on/off in the focused tab (by hotkey: without a message).
+    fn toggle_away(&self) {
+        let away = self.with_active(self.focused(), |a| a.clients.get(&a.my_id).map(|c| c.away.is_some()));
+        if let Some(Some(away)) = away {
+            let message = if away { None } else { Some(String::new()) };
+            if let Err(e) = self.send(ClientMsg::SetAway { message }) {
+                self.notice("error", e);
+            }
+        }
     }
 
     #[cfg(mobile)]
@@ -2226,10 +2295,9 @@ pub fn run() {
         use tauri_plugin_global_shortcut::ShortcutState;
         builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|handle, _shortcut, event| {
+                .with_handler(|handle, shortcut, event| {
                     let pressed = event.state() == ShortcutState::Pressed;
-                    handle.state::<Arc<App>>().set_ptt(pressed);
-                    let _ = handle.emit("ptt", pressed);
+                    handle.state::<Arc<App>>().hotkey(shortcut.id(), pressed);
                 })
                 .build(),
         );

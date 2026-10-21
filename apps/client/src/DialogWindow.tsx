@@ -35,6 +35,7 @@ import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
+import { applyAppearance } from "./appearance";
 
 /** Which dialog this window shows, from its URL (`#window=kind&p=…`). */
 export function windowRoute(): { kind: WindowKind; params: Record<string, unknown> } | null {
@@ -156,6 +157,10 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
     const t = setTimeout(() => api.showWindow().catch(() => {}), 2000);
     return () => clearTimeout(t);
   }, []);
+
+  useEffect(() => {
+    if (settings) applyAppearance(settings);
+  }, [settings]);
 
   const saveSettings = async (s: Settings) => {
     await api.saveSettings(s);

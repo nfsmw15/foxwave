@@ -29,6 +29,7 @@ import { MenuBar, type Menu } from "./MenuBar";
 import { ServerTabs } from "./ServerTabs";
 import { ProfileViewDialog } from "./Profile";
 import { configureSounds, sounds } from "./sounds";
+import { applyAppearance } from "./appearance";
 import { channelPath, findChannelByPath } from "./Favorites";
 import { appendHistory, loadHistory } from "./history";
 
@@ -298,7 +299,9 @@ export default function App() {
   }, [addChat, toast, updateTab]);
 
   useEffect(() => {
-    if (settings) configureSounds(settings.sounds_enabled, settings.sounds_volume);
+    if (!settings) return;
+    configureSounds(settings.sounds_enabled, settings.sounds_volume);
+    applyAppearance(settings);
   }, [settings]);
 
   // Sounds when someone enters or leaves our channel (not when we move ourselves).
@@ -873,7 +876,7 @@ export default function App() {
           onNew={newServerTab}
         />
       )}
-      <main className="main">
+      <main className={settings?.chat_layout === "bottom" ? "main chat-bottom" : "main"}>
         <section className="tree-pane">
           {snap.connected ? (
             <ChannelTree

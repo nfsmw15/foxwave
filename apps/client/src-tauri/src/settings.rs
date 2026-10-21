@@ -61,6 +61,24 @@ pub struct Settings {
     pub profile: Profile,
     /// Hear the servers in background tabs (we only ever talk in the front one).
     pub hear_background: bool,
+    /// Global keys for toggles; empty = none.
+    pub hotkeys: Hotkeys,
+    /// "dark", "light" or "system".
+    pub theme: String,
+    /// Where the chat sits: "side" (next to the channel tree) or "bottom".
+    pub chat_layout: String,
+    /// Text size factor (0.9, 1.0, 1.15).
+    pub font_scale: f32,
+    /// Desktop notifications for mentions and pokes while the window isn't in front.
+    pub desktop_notifications: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub mute: String,
+    pub deafen: String,
+    pub away: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -103,6 +121,11 @@ impl Default for Settings {
             bookmark_folders: Vec::new(),
             profile: Profile::default(),
             hear_background: true,
+            hotkeys: Hotkeys::default(),
+            theme: "dark".into(),
+            chat_layout: "side".into(),
+            font_scale: 1.0,
+            desktop_notifications: true,
         }
     }
 }
