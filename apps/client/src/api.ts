@@ -31,9 +31,13 @@ export type SpacerAlign = "left" | "center" | "right" | "repeat";
 
 /** Favorites grouped by folder: top level first, then folders in the
  * order they first appear. Keeps each bookmark's index in the list. */
-export function bookmarkFolders(list: Bookmark[]): { folder: string | null; items: { b: Bookmark; i: number }[] }[] {
+export function bookmarkFolders(
+  list: Bookmark[],
+  order: string[] = [],
+): { folder: string | null; items: { b: Bookmark; i: number }[] }[] {
   const groups = new Map<string | null, { b: Bookmark; i: number }[]>();
   groups.set(null, []);
+  for (const f of order) groups.set(f, []);
   list.forEach((b, i) => {
     const folder = b.folder?.trim() || null;
     if (!groups.has(folder)) groups.set(folder, []);
@@ -206,6 +210,18 @@ export interface ChannelGroupMember {
   group: number;
 }
 
+export interface KnownClient {
+  uid: string;
+  nickname: string;
+  first_seen: number;
+  last_seen: number;
+  connections: number;
+  /** Only for people who may ban. */
+  last_ip: string | null;
+  group: number;
+  online: boolean;
+}
+
 export interface GroupMember {
   uid: string;
   nickname: string;
@@ -367,6 +383,8 @@ export interface Settings {
   sounds_volume: number;
   close_to_tray: boolean;
   local_mutes: string[];
+  /** Favorites folders in their order (also empty ones). */
+  bookmark_folders: string[];
   profile: Profile;
   /** Hear servers in background tabs (talking is only ever in the front one). */
   hear_background: boolean;
@@ -383,6 +401,7 @@ export type WindowKind =
   | "server"
   | "groups"
   | "keys"
+  | "clients"
   | "banlist"
   | "instance"
   | "invite";
@@ -486,6 +505,7 @@ export type ClientMsg =
   | { SetTalker: { client: number; talker: boolean } }
   | { GetProfile: { client: number } }
   | { ListGroupMembers: { group: number } }
+  | { ListKnownClients: { query: string; offset: number } }
   | { CreateChannelGroup: { name: string; permissions: number; talk_power: number; icon: Icon } }
   | {
       EditChannelGroup: {
@@ -607,6 +627,7 @@ export interface Handlers {
   iconUploaded: (id: string) => void;
   keys: (keys: PrivilegeKeyInfo[]) => void;
   groupMembers: (m: { group: number; members: GroupMember[] }) => void;
+  knownClients: (k: { total: number; offset: number; entries: KnownClient[] }) => void;
   channelGroupMembers: (m: { channel: number; members: ChannelGroupMember[] }) => void;
   keyCreated: (key: string) => void;
   connection: (tab: number, state: ConnectionState) => void;
@@ -641,6 +662,9 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
     listen<string>("icon-uploaded", (e) => h.iconUploaded?.(e.payload)),
     listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys?.(e.payload)),
     listen<{ group: number; members: GroupMember[] }>("group-members", (e) => h.groupMembers?.(e.payload)),
+    listen<{ total: number; offset: number; entries: KnownClient[] }>("known-clients", (e) =>
+      h.knownClients?.(e.payload),
+    ),
     listen<{ channel: number; members: ChannelGroupMember[] }>("channel-group-members", (e) =>
       h.channelGroupMembers?.(e.payload),
     ),

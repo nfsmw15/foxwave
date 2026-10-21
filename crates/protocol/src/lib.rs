@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -552,6 +552,12 @@ pub enum ClientMsg {
         client: ClientId,
         reason: String,
     },
+    /// Everyone who has been here, newest first, filtered by name or id.
+    /// Requires ASSIGN_GROUPS or BAN_CLIENTS; answered with `KnownClients`.
+    ListKnownClients {
+        query: String,
+        offset: u32,
+    },
     /// Who is in a group. Requires ASSIGN_GROUPS or MANAGE_GROUPS; answered
     /// with `GroupMembers`.
     ListGroupMembers {
@@ -852,6 +858,26 @@ pub struct GroupMember {
     pub online: bool,
 }
 
+/// Someone who has been on the server (the "client database").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownClient {
+    pub uid: String,
+    /// Last nickname seen.
+    pub nickname: String,
+    /// Unix seconds.
+    pub first_seen: u64,
+    /// Unix seconds (last connect or disconnect).
+    pub last_seen: u64,
+    pub connections: u32,
+    /// Only for those who may ban.
+    pub last_ip: Option<String>,
+    pub group: GroupId,
+    pub online: bool,
+}
+
+/// Entries per page of `KnownClients`.
+pub const KNOWN_CLIENTS_PAGE: usize = 100;
+
 /// Group members listed at most in one reply.
 pub const MAX_LISTED_MEMBERS: usize = 2000;
 
@@ -1074,6 +1100,12 @@ pub enum ServerMsg {
     KickedFromChannel {
         by: String,
         reason: String,
+    },
+    /// Reply to `ListKnownClients`: one page and the number of matches.
+    KnownClients {
+        total: u32,
+        offset: u32,
+        entries: Vec<KnownClient>,
     },
     /// Reply to `GetProfile`.
     Profile {

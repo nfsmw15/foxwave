@@ -1,0 +1,113 @@
+//! The client database: everyone who has been on this virtual server, with
+//! first and last visit, number of visits and last address.
+
+use super::*;
+
+/// Identities remembered at most; beyond this the longest unseen go.
+const MAX_KNOWN_CLIENTS: usize = 50_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnownClientRecord {
+    pub nickname: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub connections: u32,
+    pub last_ip: String,
+}
+
+/// Stored as `clients.json`, written in the background like the chat history.
+#[derive(Default)]
+pub struct KnownClients {
+    pub map: HashMap<String, KnownClientRecord>,
+    pub path: PathBuf,
+    pub dirty: bool,
+}
+
+impl KnownClients {
+    pub fn load(path: PathBuf) -> Self {
+        let map = std::fs::read(&path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self { map, path, dirty: false }
+    }
+}
+
+impl State {
+    pub fn set_known_clients(&mut self, known: KnownClients) {
+        self.known = known;
+    }
+
+    /// Records a connect (or, with `connect: false`, the last moment seen).
+    pub(super) fn record_visit(&mut self, uid: &str, nickname: &str, ip: IpAddr, connect: bool) {
+        let now = unix_now();
+        if !self.known.map.contains_key(uid) && self.known.map.len() >= MAX_KNOWN_CLIENTS {
+            if let Some(oldest) = self.known.map.iter().min_by_key(|(_, r)| r.last_seen).map(|(k, _)| k.clone()) {
+                self.known.map.remove(&oldest);
+            }
+        }
+        let record = self.known.map.entry(uid.to_string()).or_insert_with(|| KnownClientRecord {
+            nickname: String::new(),
+            first_seen: now,
+            last_seen: now,
+            connections: 0,
+            last_ip: String::new(),
+        });
+        record.nickname = nickname.to_string();
+        record.last_seen = now;
+        if connect {
+            record.connections = record.connections.saturating_add(1);
+            record.last_ip = ip.to_canonical().to_string();
+        }
+        self.known.dirty = true;
+    }
+
+    /// The database to write, if it changed since the last call.
+    pub fn take_known_clients_snapshot(&mut self) -> Option<(PathBuf, HashMap<String, KnownClientRecord>)> {
+        if !self.known.dirty || self.known.path.as_os_str().is_empty() {
+            return None;
+        }
+        self.known.dirty = false;
+        Some((self.known.path.clone(), self.known.map.clone()))
+    }
+
+    pub(super) fn send_known_clients(&mut self, id: ClientId, query: &str, offset: u32) -> Reply {
+        let perms = self.permissions(id);
+        if !perms.contains(Permissions::ASSIGN_GROUPS) && !perms.contains(Permissions::BAN_CLIENTS) {
+            return deny(ErrorCode::PermissionDenied, "Dafür fehlen dir die Rechte");
+        }
+        self.rate(id, |s| &mut s.icon_fetches)?;
+        let show_ip = perms.contains(Permissions::BAN_CLIENTS);
+        let query: String = query.trim().to_lowercase().chars().take(64).collect();
+        let online: std::collections::HashSet<&str> = self.sessions.values().map(|s| s.info.uid.as_str()).collect();
+        let mut matches: Vec<(&String, &KnownClientRecord)> = self
+            .known
+            .map
+            .iter()
+            .filter(|(uid, r)| query.is_empty() || r.nickname.to_lowercase().contains(&query) || uid.contains(&query))
+            .collect();
+        // Online first, then most recently seen.
+        matches.sort_by(|a, b| {
+            let (oa, ob) = (online.contains(a.0.as_str()), online.contains(b.0.as_str()));
+            ob.cmp(&oa).then(b.1.last_seen.cmp(&a.1.last_seen))
+        });
+        let total = matches.len() as u32;
+        let entries = matches
+            .into_iter()
+            .skip(offset as usize)
+            .take(KNOWN_CLIENTS_PAGE)
+            .map(|(uid, r)| KnownClient {
+                uid: uid.clone(),
+                nickname: r.nickname.clone(),
+                first_seen: r.first_seen,
+                last_seen: r.last_seen,
+                connections: r.connections,
+                last_ip: show_ip.then(|| r.last_ip.clone()),
+                group: self.db.users.get(uid).map_or(self.db.default_group, |u| u.group),
+                online: online.contains(uid.as_str()),
+            })
+            .collect();
+        self.send_to(id, ServerMsg::KnownClients { total, offset, entries });
+        Ok(())
+    }
+}

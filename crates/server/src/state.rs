@@ -1,6 +1,10 @@
 //! In-memory server state and the handling of control messages.
 
 mod channel_groups;
+mod known_clients;
+
+pub use known_clients::KnownClients;
+use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -77,6 +81,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::Invites(list) => list.len() * 256 + 16,
         ServerMsg::GroupMembers { members, .. } => members.len() * 200 + 16,
         ServerMsg::ChannelGroupMembers { members, .. } => members.len() * 200 + 16,
+        ServerMsg::KnownClients { entries, .. } => entries.len() * 260 + 16,
         ServerMsg::MyChannelGroups(list) => list.len() * 8 + 16,
         ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
@@ -158,6 +163,7 @@ pub struct State {
     pub failures: FailureLimiter,
     files: FileStore,
     uploads: HashMap<u64, PendingUpload>,
+    known: KnownClients,
 }
 
 type Reply = Result<(), (ErrorCode, String)>;
@@ -290,6 +296,7 @@ impl State {
             failures: FailureLimiter::new(),
             files: FileStore::default(),
             uploads: HashMap::new(),
+            known: KnownClients::default(),
         }
     }
 
@@ -818,6 +825,7 @@ impl State {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let channel_group = self.channel_group_of(&uid, self.db.default_channel);
         let my_channel_groups = self.my_channel_groups(&uid);
+        self.record_visit(&uid, &nickname, ip, true);
         let info = ClientInfo {
             channel_group,
             id,
@@ -882,6 +890,10 @@ impl State {
     /// Removes a session. Safe to call twice (kick, then connection teardown).
     pub fn unregister(&mut self, id: ClientId, reason: LeaveReason) {
         self.uploads.retain(|_, u| u.client != id);
+        if let Some(s) = self.sessions.get(&id) {
+            let (uid, nickname, ip) = (s.info.uid.clone(), s.info.nickname.clone(), s.ip);
+            self.record_visit(&uid, &nickname, ip, false);
+        }
         if self.sessions.remove(&id).is_some() {
             self.broadcast(&ServerMsg::ClientLeft { id, reason });
         }
@@ -1110,6 +1122,7 @@ impl State {
             } => self.edit_channel_group(id, group, name, permissions, talk_power, icon),
             ClientMsg::DeleteChannelGroup { group } => self.delete_channel_group(id, group),
             ClientMsg::SetChannelGroup { channel, uid, group } => self.set_channel_group(id, channel, &uid, group),
+            ClientMsg::ListKnownClients { query, offset } => self.send_known_clients(id, &query, offset),
             ClientMsg::ListChannelGroupMembers { channel } => {
                 self.rate(id, |s| &mut s.icon_fetches)?;
                 self.send_channel_members(id, channel)

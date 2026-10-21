@@ -2788,3 +2788,32 @@ async fn channels_can_be_reordered_and_nested() {
     user.session.send(ClientMsg::MoveChannel { channel: b, parent: None, after: None }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+#[tokio::test]
+async fn client_database_remembers_visits() {
+    let server = start_server().await;
+    let anna_id = test_identity();
+    let anna = connect(&server.addr, "anna", &anna_id, Some(&server.fingerprint), None, None).await.unwrap();
+    anna.session.close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let anna = connect(&server.addr, "anna", &anna_id, Some(&server.fingerprint), None, None).await.unwrap();
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+
+    admin.session.send(ClientMsg::ListKnownClients { query: "ann".into(), offset: 0 }).unwrap();
+    let ServerMsg::KnownClients { total, entries, .. } =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::KnownClients { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(total, 1);
+    let e = &entries[0];
+    assert_eq!((e.nickname.as_str(), e.uid.as_str(), e.connections, e.online), ("anna", anna_id.uid().as_str(), 2, true));
+    assert_eq!(e.last_ip.as_deref(), Some("127.0.0.1"));
+    assert!(e.first_seen <= e.last_seen);
+    drop(anna);
+
+    // Normal users don't get to see it.
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::ListKnownClients { query: String::new(), offset: 0 }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}

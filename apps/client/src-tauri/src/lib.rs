@@ -147,6 +147,13 @@ struct ChannelGroupMembersEvent {
 }
 
 #[derive(Clone, Serialize)]
+struct KnownClientsEvent {
+    total: u32,
+    offset: u32,
+    entries: Vec<KnownClient>,
+}
+
+#[derive(Clone, Serialize)]
 struct GroupMembersEvent {
     group: GroupId,
     members: Vec<GroupMember>,
@@ -1421,6 +1428,10 @@ impl App {
                 };
                 self.notice("error", text);
             }
+            ServerMsg::KnownClients { total, offset, entries } => {
+                changed = false;
+                self.emit("known-clients", KnownClientsEvent { total, offset, entries });
+            }
             ServerMsg::GroupMembers { group, members } => {
                 changed = false;
                 self.emit("group-members", GroupMembersEvent { group, members });
@@ -2054,7 +2065,7 @@ fn audio_preview(app: AppState, on: bool) {
 const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("settings", "Einstellungen", 660.0, 760.0, false),
     ("profile", "Mein Profil", 480.0, 600.0, false),
-    ("favorites", "Favoriten", 620.0, 520.0, false),
+    ("favorites", "Favoriten", 780.0, 560.0, false),
     ("license", "Lizenz", 720.0, 720.0, false),
     ("thirdparty", "Drittanbieter-Lizenzen", 760.0, 720.0, false),
     ("about", "Über VoiceChat", 460.0, 320.0, false),
@@ -2062,6 +2073,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("server", "Server bearbeiten", 600.0, 760.0, true),
     ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
     ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),
+    ("clients", "Nutzerliste", 980.0, 660.0, true),
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
     ("invite", "Einladen", 680.0, 600.0, true),

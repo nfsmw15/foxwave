@@ -1,6 +1,6 @@
 // Favorites (bookmarks): quick connect menu and management dialog.
-import { useState } from "react";
-import { bookmarkFolders, type Bookmark, type ChannelInfo, type Settings } from "./api";
+import { useState, type DragEvent } from "react";
+import type { Bookmark, ChannelInfo, Settings } from "./api";
 import { Modal } from "./Dialogs";
 
 /** "Parent/Child" path of a channel, used to find it again on every server start. */
@@ -19,7 +19,17 @@ export function findChannelByPath(channels: ChannelInfo[], path: string): Channe
   return channels.find((c) => channelPath(channels, c.id).toLowerCase() === path.toLowerCase());
 }
 
-const empty: Bookmark = { name: "", address: "", nickname: "", password: null, default_channel: null };
+const empty: Bookmark = { name: "", address: "", nickname: "", password: null, default_channel: null, folder: null };
+
+type Selection = { kind: "bookmark"; index: number } | { kind: "folder"; name: string } | null;
+/** What is being dragged. */
+type Dragged = { kind: "bookmark"; index: number } | { kind: "folder"; name: string };
+
+/** Upper half of a row: before it; lower half: after it. */
+const half = (e: DragEvent<HTMLElement>): "before" | "after" => {
+  const r = e.currentTarget.getBoundingClientRect();
+  return e.clientY - r.top < r.height / 2 ? "before" : "after";
+};
 
 export function FavoritesDialog(p: {
   settings: Settings;
@@ -28,106 +38,208 @@ export function FavoritesDialog(p: {
   onClose: () => void;
 }) {
   const [list, setList] = useState<Bookmark[]>(p.settings.bookmarks);
-  const [index, setIndex] = useState<number | null>(list.length ? 0 : null);
-  const current = index === null ? null : list[index];
+  // Folders in their order, including empty ones and folders only named by bookmarks.
+  const [folders, setFolders] = useState<string[]>(() => {
+    const named = p.settings.bookmarks.map((b) => b.folder?.trim()).filter((f): f is string => !!f);
+    return [...new Set([...(p.settings.bookmark_folders ?? []), ...named])];
+  });
+  const [selection, setSelection] = useState<Selection>(list.length ? { kind: "bookmark", index: 0 } : null);
+  const [dragged, setDragged] = useState<Dragged | null>(null);
+  const [hint, setHint] = useState<{ key: string; where: "before" | "after" | "into" } | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+
+  const current = selection?.kind === "bookmark" ? list[selection.index] : null;
+  const folderOf = (b: Bookmark) => b.folder?.trim() || null;
 
   const update = (patch: Partial<Bookmark>) => {
-    if (index === null) return;
-    setList(list.map((b, i) => (i === index ? { ...b, ...patch } : b)));
+    if (selection?.kind !== "bookmark") return;
+    setList(list.map((b, i) => (i === selection.index ? { ...b, ...patch } : b)));
   };
-  const add = () => {
-    setList([...list, { ...empty, name: "Neuer Server", nickname: p.settings.nickname }]);
-    setIndex(list.length);
+  const addBookmark = () => {
+    const folder = selection?.kind === "folder" ? selection.name : current ? folderOf(current) : null;
+    setList([...list, { ...empty, name: "Neuer Server", nickname: p.settings.nickname, folder }]);
+    setSelection({ kind: "bookmark", index: list.length });
   };
+  const addFolder = () => {
+    let name = "Neuer Ordner";
+    for (let n = 2; folders.includes(name); n++) name = `Neuer Ordner ${n}`;
+    setFolders([...folders, name]);
+    setSelection({ kind: "folder", name });
+  };
+  const renameFolder = (from: string, to: string) => {
+    if (!to.trim() || folders.includes(to)) return;
+    setFolders(folders.map((f) => (f === from ? to : f)));
+    setList(list.map((b) => (folderOf(b) === from ? { ...b, folder: to } : b)));
+    setSelection({ kind: "folder", name: to });
+  };
+  /** Deleting a folder keeps its favorites (they move to the top level). */
   const remove = () => {
-    if (index === null) return;
-    const next = list.filter((_, i) => i !== index);
-    setList(next);
-    setIndex(next.length ? Math.min(index, next.length - 1) : null);
+    if (selection?.kind === "bookmark") {
+      const next = list.filter((_, i) => i !== selection.index);
+      setList(next);
+      setSelection(next.length ? { kind: "bookmark", index: Math.min(selection.index, next.length - 1) } : null);
+    } else if (selection?.kind === "folder") {
+      setList(list.map((b) => (folderOf(b) === selection.name ? { ...b, folder: null } : b)));
+      setFolders(folders.filter((f) => f !== selection.name));
+      setSelection(null);
+    }
   };
-  const groups = bookmarkFolders(list);
-  const folders = groups.map((g) => g.folder).filter((f): f is string => f !== null);
-  /** Moves within the folder (the order shown). */
-  const move = (delta: number) => {
-    if (index === null) return;
-    const group = groups.find((g) => g.items.some((x) => x.i === index));
-    if (!group) return;
-    const pos = group.items.findIndex((x) => x.i === index);
-    const other = group.items[pos + delta];
-    if (!other) return;
-    const next = [...list];
-    [next[index], next[other.i]] = [next[other.i], next[index]];
+
+  /** Puts the dragged favorite next to `target` (or at the end of `folder`). */
+  const dropBookmark = (folder: string | null, target: number | null, where: "before" | "after") => {
+    if (dragged?.kind !== "bookmark") return;
+    const moving = { ...list[dragged.index], folder };
+    const rest = list.filter((_, i) => i !== dragged.index);
+    let at = rest.length;
+    if (target !== null) {
+      const targetPos = rest.indexOf(list[target]);
+      at = where === "before" ? targetPos : targetPos + 1;
+    } else {
+      // End of the folder: after its last favorite.
+      const lastInFolder = rest.map((b) => folderOf(b)).lastIndexOf(folder);
+      if (lastInFolder >= 0) at = lastInFolder + 1;
+    }
+    const next = [...rest.slice(0, at), moving, ...rest.slice(at)];
     setList(next);
-    setIndex(other.i);
+    setSelection({ kind: "bookmark", index: at });
   };
-  const currentGroup = groups.find((g) => g.items.some((x) => x.i === index));
-  const posInGroup = currentGroup ? currentGroup.items.findIndex((x) => x.i === index) : -1;
+  const dropFolder = (target: string, where: "before" | "after") => {
+    if (dragged?.kind !== "folder" || dragged.name === target) return;
+    const rest = folders.filter((f) => f !== dragged.name);
+    const pos = rest.indexOf(target) + (where === "after" ? 1 : 0);
+    setFolders([...rest.slice(0, pos), dragged.name, ...rest.slice(pos)]);
+  };
+  const endDrag = () => {
+    setDragged(null);
+    setHint(null);
+  };
+
   const save = async () => {
     const cleaned = list.filter((b) => b.address.trim());
-    await p.onSave({ ...p.settings, bookmarks: cleaned });
+    await p.onSave({ ...p.settings, bookmarks: cleaned, bookmark_folders: folders });
     p.onClose();
   };
 
+  const bookmarkRow = (b: Bookmark, i: number) => (
+    <li key={`b${i}`}>
+      <button
+        draggable
+        className={`fav-row${selection?.kind === "bookmark" && selection.index === i ? " selected" : ""}${
+          hint?.key === `b${i}` ? ` drop-${hint.where}` : ""
+        }`}
+        onClick={() => setSelection({ kind: "bookmark", index: i })}
+        onDragStart={() => setDragged({ kind: "bookmark", index: i })}
+        onDragEnd={endDrag}
+        onDragOver={(e) => {
+          if (dragged?.kind !== "bookmark" || dragged.index === i) return;
+          e.preventDefault();
+          setHint({ key: `b${i}`, where: half(e) });
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          dropBookmark(folderOf(b), i, half(e));
+          endDrag();
+        }}
+      >
+        {b.name || b.address || "(ohne Namen)"}
+      </button>
+    </li>
+  );
+
+  const topLevel = list.map((b, i) => ({ b, i })).filter(({ b }) => folderOf(b) === null);
+
   return (
     <Modal title="Favoriten verwalten" onClose={p.onClose} wide>
-      <div className="groups">
-        <div>
-          <ul className="group-list">
-            {groups.map((g) => (
-              <li key={g.folder ?? ""}>
-                {g.folder !== null && <div className="folder-title">📁 {g.folder}</div>}
-                <ul className={g.folder !== null ? "folder-items" : undefined}>
-                  {g.items.map(({ b, i }) => (
-                    <li key={i}>
-                      <button className={i === index ? "selected" : undefined} onClick={() => setIndex(i)}>
-                        {b.name || b.address || "(ohne Namen)"}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+      <div className="groups favorites">
+        <div className="fav-side">
+          <ul className="group-list fav-list">
+            {topLevel.map(({ b, i }) => bookmarkRow(b, i))}
+            {folders.map((f) => (
+              <li key={`f${f}`}>
+                <button
+                  draggable
+                  className={`fav-row folder-title${selection?.kind === "folder" && selection.name === f ? " selected" : ""}${
+                    hint?.key === `f${f}` ? ` drop-${hint.where}` : ""
+                  }`}
+                  onClick={() => setSelection({ kind: "folder", name: f })}
+                  onDoubleClick={() => {
+                    const next = new Set(collapsed);
+                    if (next.has(f)) next.delete(f);
+                    else next.add(f);
+                    setCollapsed(next);
+                  }}
+                  onDragStart={() => setDragged({ kind: "folder", name: f })}
+                  onDragEnd={endDrag}
+                  onDragOver={(e) => {
+                    if (!dragged) return;
+                    e.preventDefault();
+                    setHint({ key: `f${f}`, where: dragged.kind === "bookmark" ? "into" : half(e) });
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragged?.kind === "bookmark") dropBookmark(f, null, "after");
+                    else dropFolder(f, half(e));
+                    endDrag();
+                  }}
+                >
+                  {collapsed.has(f) ? "▸" : "▾"} 📁 {f}
+                </button>
+                {!collapsed.has(f) && (
+                  <ul className="folder-items">
+                    {list.map((b, i) => ({ b, i })).filter(({ b }) => folderOf(b) === f).map(({ b, i }) => bookmarkRow(b, i))}
+                  </ul>
+                )}
               </li>
             ))}
           </ul>
-          <div className="actions" style={{ justifyContent: "flex-start" }}>
-            <button className="small" onClick={add} title="Hinzufügen">
-              +
+          <div
+            className={`fav-toplevel-drop${hint?.key === "top" ? " drop-into" : ""}`}
+            onDragOver={(e) => {
+              if (dragged?.kind !== "bookmark") return;
+              e.preventDefault();
+              setHint({ key: "top", where: "into" });
+            }}
+            onDragLeave={() => setHint((h) => (h?.key === "top" ? null : h))}
+            onDrop={(e) => {
+              e.preventDefault();
+              dropBookmark(null, null, "after");
+              endDrag();
+            }}
+          >
+            Hierher ziehen: ohne Ordner
+          </div>
+          <div className="member-buttons">
+            <button className="small" onClick={addBookmark} title="Favorit hinzufügen">
+              + Favorit
             </button>
-            <button className="small" onClick={remove} disabled={index === null} title="Entfernen">
+            <button className="small" onClick={addFolder} title="Ordner anlegen">
+              + Ordner
+            </button>
+            <button className="small" onClick={remove} disabled={!selection} title="Ausgewählten entfernen">
               −
             </button>
-            <button className="small" onClick={() => move(-1)} disabled={posInGroup <= 0} title="Nach oben">
-              ↑
-            </button>
-            <button
-              className="small"
-              onClick={() => move(1)}
-              disabled={!currentGroup || posInGroup >= currentGroup.items.length - 1}
-              title="Nach unten"
-            >
-              ↓
-            </button>
           </div>
+          <p className="hint">Zum Sortieren ziehen. Doppelklick auf einen Ordner klappt ihn zu.</p>
         </div>
-        {current ? (
+        {selection?.kind === "folder" ? (
+          <div className="group-editor">
+            <label>
+              Ordnername
+              <input
+                key={selection.name}
+                defaultValue={selection.name}
+                maxLength={48}
+                onBlur={(e) => renameFolder(selection.name, e.target.value.trim())}
+                onKeyDown={(e) => e.key === "Enter" && renameFolder(selection.name, e.currentTarget.value.trim())}
+              />
+            </label>
+            <p className="hint">Beim Entfernen eines Ordners bleiben seine Favoriten erhalten.</p>
+          </div>
+        ) : current ? (
           <div className="group-editor">
             <label>
               Name
               <input value={current.name} maxLength={64} onChange={(e) => update({ name: e.target.value })} />
-            </label>
-            <label>
-              Ordner (leer = ohne Ordner)
-              <input
-                value={current.folder ?? ""}
-                maxLength={48}
-                list="favorite-folders"
-                placeholder="z. B. Clan oder Freunde"
-                onChange={(e) => update({ folder: e.target.value || null })}
-              />
-              <datalist id="favorite-folders">
-                {folders.map((f) => (
-                  <option key={f} value={f} />
-                ))}
-              </datalist>
             </label>
             <label>
               Serveradresse
@@ -140,11 +252,7 @@ export function FavoritesDialog(p: {
             <div className="grid">
               <label>
                 Nickname
-                <input
-                  value={current.nickname}
-                  maxLength={32}
-                  onChange={(e) => update({ nickname: e.target.value })}
-                />
+                <input value={current.nickname} maxLength={32} onChange={(e) => update({ nickname: e.target.value })} />
               </label>
               <label>
                 Server-Passwort (falls nötig)
@@ -168,10 +276,14 @@ export function FavoritesDialog(p: {
               Tipp: Während du verbunden bist, kannst du per Rechtsklick auf einen Kanal „Als meinen Standardkanal
               setzen“ wählen.
             </p>
-            <div className="actions">
+            <div className="group-actions">
               <button
                 onClick={async () => {
-                  await p.onSave({ ...p.settings, bookmarks: list.filter((b) => b.address.trim()) });
+                  await p.onSave({
+                    ...p.settings,
+                    bookmarks: list.filter((b) => b.address.trim()),
+                    bookmark_folders: folders,
+                  });
                   p.onConnect(current);
                 }}
                 disabled={!current.address.trim() || !current.nickname.trim()}
@@ -181,10 +293,11 @@ export function FavoritesDialog(p: {
             </div>
           </div>
         ) : (
-          <p className="hint">Noch keine Favoriten. Mit „+“ hinzufügen.</p>
+          <p className="hint">Noch keine Favoriten. Mit „+ Favorit“ hinzufügen.</p>
         )}
       </div>
       <div className="actions">
+        <span className="grow" />
         <button onClick={p.onClose}>Abbrechen</button>
         <button className="primary" onClick={save}>
           Speichern

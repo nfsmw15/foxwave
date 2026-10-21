@@ -1451,3 +1451,62 @@ body.dialog-window #root {
   outline: 1px dashed var(--accent);
   outline-offset: -1px;
 }
+.table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.known-clients select {
+  width: auto;
+  padding: 2px 6px;
+}
+.uid-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dot.offline {
+  background: var(--muted);
+}
+
+/* Favorites: drag & drop list */
+.fav-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.fav-list .fav-row {
+  width: 100%;
+  text-align: left;
+}
+.fav-row.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.fav-row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.fav-row.drop-into,
+.fav-toplevel-drop.drop-into {
+  background: rgba(79, 140, 255, 0.18);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
+.fav-toplevel-drop {
+  padding: 6px 8px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.groups.favorites {
+  grid-template-columns: 240px minmax(0, 1fr);
+}
+.fav-side .member-buttons button {
+  white-space: nowrap;
+}
+.fav-row.folder-title {
+  font-size: 13px;
+  color: var(--text);
+}

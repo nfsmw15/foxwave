@@ -574,6 +574,8 @@ export default function App() {
     if (snap.perms.manage_groups || snap.perms.assign_groups || channelRights)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.assign_groups) items.push({ label: "Berechtigungsschlüssel …", action: () => openWindow("keys") });
+    if (snap.perms.assign_groups || snap.perms.ban_clients)
+      items.push({ label: "Nutzerliste …", action: () => openWindow("clients") });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste …", action: openBanList });
     return items;
   };
@@ -657,7 +659,7 @@ export default function App() {
 
   /** Favorites for a menu: folders become title lines. */
   const favoriteItems = (): MenuItem[] =>
-    bookmarkFolders(settings?.bookmarks ?? []).flatMap((g) => [
+    bookmarkFolders(settings?.bookmarks ?? [], settings?.bookmark_folders ?? []).flatMap((g) => [
       ...(g.folder !== null ? [{ header: `📁 ${g.folder}` } as MenuItem] : []),
       ...g.items.map(({ b }) => ({ label: b.name || b.address, action: () => connectBookmark(b) })),
     ]);

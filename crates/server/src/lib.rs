@@ -179,6 +179,7 @@ fn open_vserver(
     state.set_history(history, history_path);
     state.set_quota(quota);
     state.set_files(files::FileStore::open(dir.join("files"))?);
+    state.set_known_clients(state::KnownClients::load(dir.join("clients.json")));
     Ok((
         Arc::new(VServer {
             id,
@@ -423,6 +424,14 @@ fn save_histories(shared: &Shared) {
             match serde_json::to_vec(&history) {
                 Ok(data) => vs.persister.write_file(path, Arc::new(data)),
                 Err(e) => tracing::error!("serializing chat history failed: {e}"),
+            }
+        }
+        // The client database, the same way (it changes on every connect).
+        let known = vs.state.lock().take_known_clients_snapshot();
+        if let Some((path, map)) = known {
+            match serde_json::to_vec(&map) {
+                Ok(data) => vs.persister.write_file(path, Arc::new(data)),
+                Err(e) => tracing::error!("serializing client database failed: {e}"),
             }
         }
     }

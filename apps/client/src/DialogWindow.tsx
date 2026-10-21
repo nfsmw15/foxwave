@@ -11,6 +11,7 @@ import {
   type ChannelGroupMember,
   type ClientMsg,
   type GroupMember,
+  type KnownClient,
   permsIn,
   type InstanceAdminInfo,
   type InstanceSettings,
@@ -29,6 +30,7 @@ import { ProfileEditDialog } from "./Profile";
 import { FavoritesDialog } from "./Favorites";
 import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
 import { GroupsDialog, KeysDialog } from "./Groups";
+import { KnownClientsDialog } from "./KnownClients";
 import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
@@ -65,6 +67,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
   const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
   const [members, setMembers] = useState<{ group: number; list: GroupMember[] } | null>(null);
+  const [known, setKnown] = useState<{ total: number; entries: KnownClient[] } | null>(null);
   const [channelMembers, setChannelMembers] = useState<{ channel: number; list: ChannelGroupMember[] } | null>(null);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
@@ -98,6 +101,12 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       serverSettings: setServerSettings,
       keys: setKeys,
       groupMembers: (m) => setMembers({ group: m.group, list: m.members }),
+      // Page 0 starts a new list, later pages are appended.
+      knownClients: (k) =>
+        setKnown((old) => ({
+          total: k.total,
+          entries: k.offset === 0 || !old ? k.entries : [...old.entries, ...k.entries],
+        })),
       channelGroupMembers: (m) => setChannelMembers({ channel: m.channel, list: m.members }),
       keyCreated: setCreatedKey,
       invites: setInvites,
@@ -231,6 +240,16 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       case "groups":
         return (
           <GroupsDialog snap={snap} members={members} channelMembers={channelMembers} onSend={send} onClose={close} />
+        );
+      case "clients":
+        return (
+          <KnownClientsDialog
+            snap={snap}
+            data={known}
+            onSearch={(query, offset) => send({ ListKnownClients: { query, offset } })}
+            onSend={send}
+            onClose={close}
+          />
         );
       case "keys":
         return <KeysDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;

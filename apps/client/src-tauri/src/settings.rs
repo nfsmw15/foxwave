@@ -55,6 +55,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Users (by uid) we don't want to hear, independent of the server.
     pub local_mutes: HashSet<String>,
+    /// Favorites folders in their order (also empty ones).
+    pub bookmark_folders: Vec<String>,
     /// Profile sent to every server we connect to.
     pub profile: Profile,
     /// Hear the servers in background tabs (we only ever talk in the front one).
@@ -98,6 +100,7 @@ impl Default for Settings {
             sounds_volume: 0.5,
             close_to_tray: true,
             local_mutes: HashSet::new(),
+            bookmark_folders: Vec::new(),
             profile: Profile::default(),
             hear_background: true,
         }
