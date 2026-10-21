@@ -22,7 +22,7 @@ import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { BanDialog, PromptDialog, VolumeDialog } from "./Dialogs";
-import { parseSpacer, SILENT_CHANNEL } from "./api";
+import { parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
@@ -63,9 +63,13 @@ const EMPTY: Snapshot = {
     create_invites: false,
     upload_files: false,
     grant_talk: false,
+    assign_channel_groups: false,
   },
   can_talk_here: true,
   server_version: "",
+  channel_groups: [],
+  default_channel_group: 3,
+  channel_perms: {},
 };
 
 type Dialog =
@@ -372,15 +376,17 @@ export default function App() {
           toast({ level: "info", text: `„${path}“ ist jetzt dein Standardkanal für ${activeBookmark.name}` });
         },
       });
-    if (snap.perms.create_channel)
+    // Rights in this channel: server group plus channel group.
+    const here = permsIn(snap, ch.id);
+    if (here.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     const isSpacer = parseSpacer(ch.name) !== null;
-    if (snap.perms.edit_channel)
+    if (here.edit_channel)
       items.push({
         label: isSpacer ? "Trenner bearbeiten …" : "Bearbeiten …",
         action: () => openWindow("channel", { parent: ch.parent, edit: ch.id }),
       });
-    if (snap.perms.delete_channel)
+    if (here.delete_channel)
       items.push({
         label: "Löschen",
         danger: true,
@@ -412,7 +418,8 @@ export default function App() {
         items.push({ label: "Wortmeldung zurückziehen", action: () => run(api.send({ RequestTalk: { message: null } })) });
       else if (!snap.can_talk_here && !inSilentChannel) items.push({ label: "Ums Wort bitten …", action: requestTalk });
     }
-    if (snap.perms.grant_talk) {
+    const there = permsIn(snap, c.channel);
+    if (there.grant_talk) {
       const ch = snap.channels.find((x) => x.id === c.channel);
       if (c.talker)
         items.push({ label: "Sprecherlaubnis entziehen", action: () => run(api.send({ SetTalker: { client: c.id, talker: false } })) });
@@ -452,11 +459,29 @@ export default function App() {
         },
       });
     }
-    if (!self && snap.perms.move_clients && me && c.channel !== me.channel)
+    if (!self && me && c.channel !== me.channel && there.move_clients && permsIn(snap, me.channel).move_clients)
       items.push({
         label: "In meinen Kanal holen",
         action: () => run(api.send({ MoveClient: { client: c.id, channel: me.channel } })),
       });
+    if (!self && there.kick_clients && c.channel !== snap.default_channel)
+      items.push({
+        label: "Aus dem Kanal werfen …",
+        action: () =>
+          setDialog({
+            kind: "prompt",
+            title: `${c.nickname} aus dem Kanal werfen`,
+            label: "Grund (optional)",
+            onOk: (reason) => run(api.send({ KickFromChannel: { client: c.id, reason } })),
+          }),
+      });
+    if (there.assign_channel_groups)
+      for (const g of snap.channel_groups)
+        items.push({
+          label: `Kanalgruppe: ${g.name}`,
+          disabled: c.channel_group === g.id,
+          action: () => run(api.send({ SetChannelGroup: { channel: c.channel, uid: c.uid, group: g.id } })),
+        });
     if (!self && snap.perms.assign_groups)
       for (const g of snap.groups.filter((g) => g.assignable))
         items.push({
@@ -519,6 +544,7 @@ export default function App() {
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
     if (snap.perms.assign_groups) items.push({ label: "Berechtigungsschlüssel …", action: () => openWindow("keys") });
+    if (snap.perms.manage_groups) items.push({ label: "Kanalgruppen …", action: () => openWindow("channelgroups") });
     if (snap.perms.ban_clients) items.push({ label: "Bannliste …", action: openBanList });
     return items;
   };

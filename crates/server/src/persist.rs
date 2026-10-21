@@ -13,6 +13,60 @@ use voicechat_protocol::{BanInfo, ChannelAccess, ChannelId, ChannelInfo, Codec, 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
 pub const GROUP_NORMAL: GroupId = 3;
+pub const CHANNEL_GROUP_ADMIN: GroupId = 1;
+pub const CHANNEL_GROUP_OPERATOR: GroupId = 2;
+pub const CHANNEL_GROUP_GUEST: GroupId = 3;
+
+/// Someone's channel group in one channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelMembership {
+    pub group: GroupId,
+    /// Nickname when assigned or last seen, for lists while they're offline.
+    pub nickname: String,
+}
+
+fn channel_group_guest() -> GroupId {
+    CHANNEL_GROUP_GUEST
+}
+
+fn channel_group_admin() -> GroupId {
+    CHANNEL_GROUP_ADMIN
+}
+
+/// The TeamSpeak-like defaults: channel admin, operator, guest.
+pub fn default_channel_groups() -> BTreeMap<GroupId, GroupInfo> {
+    let admin = Permissions::CREATE_CHANNEL
+        .union(Permissions::EDIT_CHANNEL)
+        .union(Permissions::DELETE_CHANNEL)
+        .union(Permissions::MOVE_CLIENTS)
+        .union(Permissions::KICK_CLIENTS)
+        .union(Permissions::JOIN_WITHOUT_PASSWORD)
+        .union(Permissions::GRANT_TALK)
+        .union(Permissions::ASSIGN_CHANNEL_GROUPS);
+    let operator = Permissions::MOVE_CLIENTS
+        .union(Permissions::KICK_CLIENTS)
+        .union(Permissions::JOIN_WITHOUT_PASSWORD)
+        .union(Permissions::GRANT_TALK);
+    [
+        (CHANNEL_GROUP_ADMIN, "Kanal-Admin", admin, 50, Icon::Builtin("star".into())),
+        (CHANNEL_GROUP_OPERATOR, "Operator", operator, 40, Icon::Builtin("bolt".into())),
+        (CHANNEL_GROUP_GUEST, "Gast", Permissions::NONE, 0, Icon::Default),
+    ]
+    .into_iter()
+    .map(|(id, name, permissions, talk_power, icon)| {
+        (
+            id,
+            GroupInfo {
+                id,
+                name: name.into(),
+                permissions,
+                talk_power,
+                icon,
+            },
+        )
+    })
+    .collect()
+}
 
 /// Argon2id hash in PHC string format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +299,18 @@ pub struct Persisted {
     pub settings: Option<StoredSettings>,
     #[serde(default)]
     pub invites: Vec<Invite>,
+    /// Channel group definitions (empty in data files from before them).
+    #[serde(default)]
+    pub channel_groups: BTreeMap<GroupId, GroupInfo>,
+    /// Channel group assignments: channel -> uid -> membership. Only groups
+    /// other than the default are stored.
+    #[serde(default)]
+    pub channel_members: HashMap<ChannelId, HashMap<String, ChannelMembership>>,
+    #[serde(default = "channel_group_guest")]
+    pub default_channel_group: GroupId,
+    /// Given to whoever creates a channel.
+    #[serde(default = "channel_group_admin")]
+    pub channel_admin_group: GroupId,
     /// uids that came in through an invite and skip the server password from
     /// then on. Cleared whenever the password changes.
     #[serde(default)]
@@ -316,6 +382,10 @@ impl Persisted {
             settings: None,
             invites: Vec::new(),
             admitted: HashSet::new(),
+            channel_groups: default_channel_groups(),
+            channel_members: HashMap::new(),
+            default_channel_group: CHANNEL_GROUP_GUEST,
+            channel_admin_group: CHANNEL_GROUP_ADMIN,
         }
     }
 
@@ -333,6 +403,11 @@ impl Persisted {
                 if let Some(ip) = ban.ip.as_deref().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
                     ban.ip = Some(crate::limits::ban_key(ip));
                 }
+            }
+            if db.channel_groups.is_empty() {
+                db.channel_groups = default_channel_groups();
+                db.default_channel_group = CHANNEL_GROUP_GUEST;
+                db.channel_admin_group = CHANNEL_GROUP_ADMIN;
             }
             return Ok(db);
         }

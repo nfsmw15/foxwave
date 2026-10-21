@@ -136,7 +136,12 @@ export function ChannelTree(p: Props) {
                   {p.localMutes.includes(c.uid) && <StatusIcon name="localMute" title="Von dir lokal stummgeschaltet" tone="muted" />}
                   {c.muted && <StatusIcon name="micOff" title="Mikrofon aus" tone="danger" />}
                   {c.deafened && <StatusIcon name="soundOff" title="Ton aus" tone="danger" />}
-                  <GroupBadge group={p.snap.groups.find((g) => g.id === c.group)} />
+                  <span className="badges">
+                    {c.channel_group !== p.snap.default_channel_group && (
+                      <GroupBadge group={p.snap.channel_groups?.find((g) => g.id === c.channel_group)} channel />
+                    )}
+                    <GroupBadge group={p.snap.groups.find((g) => g.id === c.group)} />
+                  </span>
                 </div>
               </li>
             ))}
@@ -170,11 +175,12 @@ export function ChannelTree(p: Props) {
 }
 
 /** The group's icon (its name as tooltip), or the name if it has no icon. */
-function GroupBadge({ group }: { group: GroupView | undefined }) {
+function GroupBadge({ group, channel }: { group: GroupView | undefined; channel?: boolean }) {
   if (!group) return null;
-  if (group.icon === "Default") return <span className="group">{group.name}</span>;
+  const title = channel ? `${group.name} (in diesem Kanal)` : group.name;
+  if (group.icon === "Default") return <span className="group" title={title}>{group.name}</span>;
   return (
-    <span className="group group-icon" title={group.name} aria-label={group.name}>
+    <span className={channel ? "group group-icon channel-group" : "group group-icon"} title={title} aria-label={title}>
       <IconView icon={group.icon} fallback="team" size={14} />
     </span>
   );

@@ -132,6 +132,8 @@ export function ChannelDialog(p: {
   isDefault: boolean;
   /** Names of the other channels on the same level (spacer names must be unique). */
   siblingNames: string[];
+  /** Shown before the buttons (e.g. the channel's group members). */
+  extra?: ReactNode;
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
@@ -344,6 +346,7 @@ export function ChannelDialog(p: {
         <legend>Icon</legend>
         <IconPicker value={icon} fallback="channel" onChange={setIcon} />
       </fieldset>
+      {p.extra}
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
         <button className="primary" disabled={!valid} onClick={submit}>

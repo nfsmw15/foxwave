@@ -1,6 +1,7 @@
 // Group and privilege key management.
 import { useEffect, useState, type MouseEvent } from "react";
 import {
+  CHANNEL_SCOPED,
   PERMISSIONS,
   permissionBits,
   type ClientMsg,
@@ -28,6 +29,65 @@ export function GroupsDialog(p: {
     <Modal title="Gruppen & Rechte" onClose={p.onClose} wide>
       <GroupsTab snap={p.snap} members={p.members} onSend={p.onSend} />
       <div className="actions">
+        <button className="primary" onClick={p.onClose}>
+          Schließen
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** Channel group definitions (who gets them is decided per channel). */
+export function ChannelGroupsDialog(p: { snap: Snapshot; onSend: (msg: ClientMsg) => void; onClose: () => void }) {
+  const groups = p.snap.channel_groups;
+  const [selected, setSelected] = useState<number | "new">(groups[0]?.id ?? "new");
+  const group = selected === "new" ? null : groups.find((g) => g.id === selected) ?? null;
+  const myGroup = p.snap.groups.find((g) => g.id === p.snap.clients.find((c) => c.id === p.snap.my_id)?.group);
+  const mine = new Set(myGroup?.full || p.snap.instance_admin ? CHANNEL_SCOPED : (myGroup?.permissions ?? []));
+  const myTalkPower = p.snap.instance_admin || myGroup?.full ? 10000 : (myGroup?.talk_power ?? 0);
+  return (
+    <Modal title="Kanalgruppen" onClose={p.onClose} wide>
+      <p className="hint">
+        Kanalgruppen geben Rechte nur in einem Kanal und seinen Unterkanälen. Wer einen Kanal anlegt, wird dort
+        Kanal-Admin. Vergeben werden sie per Rechtsklick auf einen Nutzer oder im Kanal-Fenster.
+      </p>
+      <div className="groups">
+        <ul className="group-list">
+          {groups.map((g) => (
+            <li key={g.id}>
+              <button className={selected === g.id ? "selected" : undefined} onClick={() => setSelected(g.id)}>
+                {g.icon !== "Default" && (
+                  <span className="group-list-icon">
+                    <IconView icon={g.icon} fallback="team" size={14} />
+                  </span>
+                )}
+                {g.name}
+                {g.id === p.snap.default_channel_group && <span className="hint"> (Standard)</span>}
+              </button>
+            </li>
+          ))}
+          <li>
+            <button className={selected === "new" ? "selected" : undefined} onClick={() => setSelected("new")}>
+              + Neue Kanalgruppe
+            </button>
+          </li>
+        </ul>
+        <GroupEditor
+          key={`cg-${selected}`}
+          channel
+          group={group}
+          mine={mine}
+          canManage={p.snap.perms.manage_groups}
+          isDefault={group?.id === p.snap.default_channel_group}
+          myTalkPower={myTalkPower}
+          onSend={(msg) => {
+            p.onSend(msg);
+            if (selected === "new") setSelected(groups[0]?.id ?? "new");
+          }}
+        />
+      </div>
+      <div className="actions">
+        <span className="grow" />
         <button className="primary" onClick={p.onClose}>
           Schließen
         </button>
@@ -269,6 +329,8 @@ function GroupEditor(p: {
   canManage: boolean;
   isDefault: boolean;
   myTalkPower: number;
+  /** A channel group: only channel rights, its own messages. */
+  channel?: boolean;
   onSend: (msg: ClientMsg) => void;
 }) {
   const [name, setName] = useState(p.group?.name ?? "");
@@ -277,7 +339,8 @@ function GroupEditor(p: {
   const [perms, setPerms] = useState<Set<string>>(new Set(p.group?.permissions ?? ["talk", "send_text"]));
   const editable = p.canManage && (p.group ? p.group.editable : true);
   /** Admin group: name, icon and talk power only; its rights are fixed. */
-  const fixedRights = !!p.group?.full;
+  const fixedRights = !p.channel && !!p.group?.full;
+  const permissionList = p.channel ? PERMISSIONS.filter((x) => CHANNEL_SCOPED.includes(x.name)) : PERMISSIONS;
   const toggle = (perm: string) => {
     const next = new Set(perms);
     if (next.has(perm)) next.delete(perm);
@@ -286,6 +349,20 @@ function GroupEditor(p: {
   };
   const save = () => {
     const permissions = permissionBits([...perms]);
+    if (p.channel) {
+      const fields = {
+        name: p.group && name === p.group.name ? null : name,
+        permissions,
+        talk_power: p.group && talkPower === p.group.talk_power ? null : talkPower,
+        icon: p.group && JSON.stringify(icon) === JSON.stringify(p.group.icon) ? null : icon,
+      };
+      p.onSend(
+        p.group
+          ? { EditChannelGroup: { group: p.group.id, ...fields } }
+          : { CreateChannelGroup: { name, permissions, talk_power: talkPower, icon } },
+      );
+      return;
+    }
     if (p.group) {
       p.onSend({
         EditGroup: {
@@ -328,7 +405,7 @@ function GroupEditor(p: {
         </fieldset>
       )}
       <div className="perm-grid">
-        {PERMISSIONS.map((perm) => (
+        {permissionList.map((perm) => (
           <label key={perm.name} className="check" title={perm.description}>
             <input
               type="checkbox"
@@ -344,7 +421,12 @@ function GroupEditor(p: {
       {editable && (
         <div className="group-actions">
           {p.group && !p.isDefault && !fixedRights && (
-            <button className="danger" onClick={() => p.onSend({ DeleteGroup: { group: p.group!.id } })}>
+            <button
+              className="danger"
+              onClick={() =>
+                p.onSend(p.channel ? { DeleteChannelGroup: { group: p.group!.id } } : { DeleteGroup: { group: p.group!.id } })
+              }
+            >
               Gruppe löschen
             </button>
           )}

@@ -7,8 +7,10 @@ import {
   errorText,
   type BanInfo,
   type Bookmark,
+  type ChannelGroupMember,
   type ClientMsg,
   type GroupMember,
+  permsIn,
   type InstanceAdminInfo,
   type InstanceSettings,
   type InviteInfo,
@@ -25,7 +27,8 @@ import { SettingsDialog } from "./SettingsDialog";
 import { ProfileEditDialog } from "./Profile";
 import { FavoritesDialog } from "./Favorites";
 import { AboutDialog, LicenseDialog, ThirdPartyDialog } from "./About";
-import { GroupsDialog, KeysDialog } from "./Groups";
+import { ChannelGroupsDialog, GroupsDialog, KeysDialog } from "./Groups";
+import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
@@ -61,6 +64,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
   const [serverSettings, setServerSettings] = useState<ServerSettings | null>(null);
   const [keys, setKeys] = useState<PrivilegeKeyInfo[] | null>(null);
   const [members, setMembers] = useState<{ group: number; list: GroupMember[] } | null>(null);
+  const [channelMembers, setChannelMembers] = useState<{ channel: number; list: ChannelGroupMember[] } | null>(null);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
@@ -93,6 +97,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       serverSettings: setServerSettings,
       keys: setKeys,
       groupMembers: (m) => setMembers({ group: m.group, list: m.members }),
+      channelGroupMembers: (m) => setChannelMembers({ channel: m.channel, list: m.members }),
       keyCreated: setCreatedKey,
       invites: setInvites,
       inviteCreated: setCreatedInvite,
@@ -116,6 +121,11 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
         setSnap(b.snapshot);
         for (const msg of INITIAL_REQUESTS[kind] ?? []) api.send(msg).catch((e) => setError(errorText(e)));
         if (kind === "keys") api.send("ListPrivilegeKeys").catch((e) => setError(errorText(e)));
+        if (kind === "channel" && typeof params.edit === "number") {
+          const here = permsIn(b.snapshot, params.edit);
+          if (here.assign_channel_groups || here.edit_channel)
+            api.send({ ListChannelGroupMembers: { channel: params.edit } }).catch(() => {});
+        }
         if (kind === "invite" && b.snapshot.has_password && b.snapshot.perms.create_invites)
           api.send("ListInvites").catch(() => {});
       })
@@ -187,6 +197,16 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
             siblingNames={snap.channels
               .filter((c) => c.parent === (edit ? edit.parent : parent) && c.id !== editId)
               .map((c) => c.name)}
+            extra={
+              edit && (permsIn(snap, edit.id).assign_channel_groups || permsIn(snap, edit.id).edit_channel) ? (
+                <ChannelMembers
+                  snap={snap}
+                  channel={edit.id}
+                  members={channelMembers?.channel === edit.id ? channelMembers.list : null}
+                  onSend={send}
+                />
+              ) : undefined
+            }
             onSubmit={send}
             onClose={close}
           />
@@ -206,6 +226,8 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
         );
       case "groups":
         return <GroupsDialog snap={snap} members={members} onSend={send} onClose={close} />;
+      case "channelgroups":
+        return <ChannelGroupsDialog snap={snap} onSend={send} onClose={close} />;
       case "keys":
         return <KeysDialog snap={snap} keys={keys} createdKey={createdKey} onSend={send} onClose={close} />;
       case "banlist":

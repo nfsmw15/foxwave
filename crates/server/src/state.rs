@@ -1,5 +1,7 @@
 //! In-memory server state and the handling of control messages.
 
+mod channel_groups;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -74,6 +76,8 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
         ServerMsg::Invites(list) => list.len() * 256 + 16,
         ServerMsg::GroupMembers { members, .. } => members.len() * 200 + 16,
+        ServerMsg::ChannelGroupMembers { members, .. } => members.len() * 200 + 16,
+        ServerMsg::MyChannelGroups(list) => list.len() * 8 + 16,
         ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
         ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
@@ -812,7 +816,10 @@ impl State {
 
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let channel_group = self.channel_group_of(&uid, self.db.default_channel);
+        let my_channel_groups = self.my_channel_groups(&uid);
         let info = ClientInfo {
+            channel_group,
             id,
             uid,
             nickname,
@@ -865,6 +872,9 @@ impl State {
             clients: self.sessions.values().map(|s| s.info.clone()).collect(),
             groups: self.db.groups.values().cloned().collect(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
+            channel_groups: self.db.channel_groups.values().cloned().collect(),
+            default_channel_group: self.db.default_channel_group,
+            my_channel_groups,
         };
         Ok((id, welcome))
     }
@@ -898,7 +908,8 @@ impl State {
         if self.unrestricted(id) {
             return MAX_TALK_POWER;
         }
-        self.db.groups.get(&self.group_of(id)).map_or(0, |g| g.talk_power)
+        let server = self.db.groups.get(&self.group_of(id)).map_or(0, |g| g.talk_power);
+        server.max(self.channel_talk_power(id))
     }
 
     /// May speak where they are: the TALK permission, and enough talk power
@@ -1067,9 +1078,40 @@ impl State {
             } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveClient { client, channel } => {
-                self.require(id, Permissions::MOVE_CLIENTS)?;
-                self.require_rank(id, client)?;
+                // Rights where they are now (e.g. a channel admin of that channel).
+                let Some(from) = self.sessions.get(&client).map(|s| s.info.channel) else {
+                    return deny(ErrorCode::NotFound, "Client existiert nicht");
+                };
+                self.require_in(id, from, Permissions::MOVE_CLIENTS)?;
+                // And where they go: a channel admin can't use moving to get
+                // people (or themselves) past passwords elsewhere.
+                if channel != self.db.default_channel {
+                    self.require_in(id, channel, Permissions::MOVE_CLIENTS)?;
+                }
+                if client != id {
+                    self.require_rank_in(id, client, from)?;
+                }
                 self.move_client(client, channel)
+            }
+            ClientMsg::KickFromChannel { client, reason } => self.kick_from_channel(id, client, reason),
+            ClientMsg::CreateChannelGroup {
+                name,
+                permissions,
+                talk_power,
+                icon,
+            } => self.create_channel_group(id, name, permissions, talk_power, icon),
+            ClientMsg::EditChannelGroup {
+                group,
+                name,
+                permissions,
+                talk_power,
+                icon,
+            } => self.edit_channel_group(id, group, name, permissions, talk_power, icon),
+            ClientMsg::DeleteChannelGroup { group } => self.delete_channel_group(id, group),
+            ClientMsg::SetChannelGroup { channel, uid, group } => self.set_channel_group(id, channel, &uid, group),
+            ClientMsg::ListChannelGroupMembers { channel } => {
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                self.send_channel_members(id, channel)
             }
             ClientMsg::KickClient { client, reason } => self.kick(id, client, reason),
             ClientMsg::BanClient {
@@ -1151,13 +1193,13 @@ impl State {
                 Ok(())
             }
             ClientMsg::SetTalker { client, talker } => {
-                self.require(id, Permissions::GRANT_TALK)?;
                 self.rate(id, |s| &mut s.channel_ops)?;
-                if !self.sessions.contains_key(&client) {
+                let Some(channel) = self.sessions.get(&client).map(|s| s.info.channel) else {
                     return deny(ErrorCode::NotFound, "Client existiert nicht");
-                }
+                };
+                self.require_in(id, channel, Permissions::GRANT_TALK)?;
                 if client != id {
-                    self.require_rank(id, client)?;
+                    self.require_rank_in(id, client, channel)?;
                 }
                 self.update_client(client, |c| {
                     c.talker = talker;
@@ -1269,7 +1311,7 @@ impl State {
             return Err((ErrorCode::PermissionDenied, "Deine Gruppe darf diesen Kanal nicht betreten".into()));
         }
         let needs_password =
-            ch.password.is_some() && !self.permissions(id).contains(Permissions::JOIN_WITHOUT_PASSWORD);
+            ch.password.is_some() && !self.perms_in(id, channel).contains(Permissions::JOIN_WITHOUT_PASSWORD);
         if !needs_password {
             self.move_client(id, channel)?;
             return Ok(None);
@@ -1322,11 +1364,15 @@ impl State {
         if !moved {
             return Ok(());
         }
-        // Speaking permission and requests belong to the channel left behind.
+        // Speaking permission, requests and the channel group belong to the
+        // channel left behind.
+        let uid = self.sessions[&client].info.uid.clone();
+        let channel_group = self.channel_group_of(&uid, channel);
         self.update_client(client, |c| {
             c.channel = channel;
             c.talker = false;
             c.talk_request = None;
+            c.channel_group = channel_group;
         });
         self.send_history(client, Some(channel));
         Ok(())
@@ -1432,13 +1478,26 @@ impl State {
         needed_talk_power: u32,
         access: ChannelAccess,
     ) -> Reply {
-        self.require(id, Permissions::CREATE_CHANNEL)?;
+        match parent {
+            // Below a channel, its channel admins may create too.
+            Some(p) => self.require_in(id, p, Permissions::CREATE_CHANNEL)?,
+            None => self.require(id, Permissions::CREATE_CHANNEL)?,
+        }
         self.rate(id, |s| &mut s.channel_ops)?;
         if let Some(p) = parent {
             let Some(parent) = self.db.channels.get(&p) else {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
             };
-            if !self.unrestricted(id) && !ChannelAccess::allows(&parent.access.subchannels, self.group_of(id)) {
+            // The access list limits server groups; a channel group that grants
+            // creating here (the parent's channel admin) isn't limited by it.
+            let uid = &self.sessions[&id].info.uid;
+            let by_channel_group = self
+                .channel_group_perms(self.channel_group_of(uid, p))
+                .contains(Permissions::CREATE_CHANNEL);
+            if !self.unrestricted(id)
+                && !by_channel_group
+                && !ChannelAccess::allows(&parent.access.subchannels, self.group_of(id))
+            {
                 return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf hier keine Unterkanäle anlegen");
             }
         }
@@ -1498,9 +1557,12 @@ impl State {
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
+        let new_id = channel.id;
         self.db.channels.insert(channel.id, channel);
-        self.save();
         self.broadcast(&ServerMsg::ChannelCreated(info));
+        // Like TeamSpeak: whoever creates a channel is its channel admin.
+        self.make_channel_admin(id, new_id);
+        self.save();
         Ok(())
     }
 
@@ -1516,7 +1578,7 @@ impl State {
         needed_talk_power: Option<u32>,
         access: Option<ChannelAccess>,
     ) -> Reply {
-        self.require(id, Permissions::EDIT_CHANNEL)?;
+        self.require_in(id, channel, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         let Some(parent) = self.db.channels.get(&channel).map(|c| c.parent) else {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
@@ -1587,7 +1649,7 @@ impl State {
     }
 
     fn delete_channel(&mut self, id: ClientId, channel: ChannelId) -> Reply {
-        self.require(id, Permissions::DELETE_CHANNEL)?;
+        self.require_in(id, channel, Permissions::DELETE_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         if !self.db.channels.contains_key(&channel) {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
@@ -1601,6 +1663,7 @@ impl State {
             return deny(ErrorCode::ChannelNotEmpty, "Kanal ist nicht leer");
         }
         self.db.channels.remove(&channel);
+        self.db.channel_members.remove(&channel);
         if let Some(q) = self.history.channels.remove(&channel) {
             self.history_bytes -= q.iter().map(entry_size).sum::<usize>();
             self.history_dirty = true;
@@ -1726,6 +1789,7 @@ impl State {
             .values()
             .map(|c| &c.icon)
             .chain(self.db.groups.values().map(|g| &g.icon))
+            .chain(self.db.channel_groups.values().map(|g| &g.icon))
             .chain(std::iter::once(&self.settings().icon));
         for icon in icons {
             if let Icon::Custom(id) = icon {

@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -105,8 +105,22 @@ impl Permissions {
     pub const UPLOAD_FILES: Self = Self(1 << 13);
     /// Let people speak in channels whose talk power they don't reach.
     pub const GRANT_TALK: Self = Self(1 << 14);
+    /// Give others a channel group (in channels where one has this right).
+    pub const ASSIGN_CHANNEL_GROUPS: Self = Self(1 << 15);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 15) - 1);
+    pub const KNOWN: Self = Self((1 << 16) - 1);
+    /// What a channel group can grant: rights that make sense in one
+    /// channel (and its subchannels).
+    pub const CHANNEL_SCOPED: Self = Self(
+        Self::CREATE_CHANNEL.0
+            | Self::EDIT_CHANNEL.0
+            | Self::DELETE_CHANNEL.0
+            | Self::MOVE_CLIENTS.0
+            | Self::KICK_CLIENTS.0
+            | Self::JOIN_WITHOUT_PASSWORD.0
+            | Self::GRANT_TALK.0
+            | Self::ASSIGN_CHANNEL_GROUPS.0,
+    );
     pub const ALL: Self = Self(u64::MAX);
 
     pub const fn union(self, other: Self) -> Self {
@@ -324,6 +338,8 @@ pub struct ClientInfo {
     pub status: String,
     /// Profile picture: SHA-256 hex, fetched with `ClientMsg::GetAvatar`.
     pub avatar: Option<String>,
+    /// Channel group in the current channel (assigned there or on a parent).
+    pub channel_group: GroupId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +509,40 @@ pub enum ClientMsg {
         target: TextTarget,
         name: String,
         size: u64,
+    },
+    /// Channel group definitions; requires MANAGE_GROUPS. Permissions are
+    /// limited to `Permissions::CHANNEL_SCOPED`.
+    CreateChannelGroup {
+        name: String,
+        permissions: Permissions,
+        talk_power: u32,
+        icon: Icon,
+    },
+    EditChannelGroup {
+        group: GroupId,
+        name: Option<String>,
+        permissions: Option<Permissions>,
+        talk_power: Option<u32>,
+        icon: Option<Icon>,
+    },
+    DeleteChannelGroup {
+        group: GroupId,
+    },
+    /// Gives an identity a channel group in a channel (and its subchannels).
+    /// Requires ASSIGN_CHANNEL_GROUPS there.
+    SetChannelGroup {
+        channel: ChannelId,
+        uid: String,
+        group: GroupId,
+    },
+    /// Assignments made directly on a channel; answered with `ChannelGroupMembers`.
+    ListChannelGroupMembers {
+        channel: ChannelId,
+    },
+    /// Sends someone to the default channel (KICK_CLIENTS in their channel).
+    KickFromChannel {
+        client: ClientId,
+        reason: String,
     },
     /// Who is in a group. Requires ASSIGN_GROUPS or MANAGE_GROUPS; answered
     /// with `GroupMembers`.
@@ -885,6 +935,21 @@ pub struct Welcome {
     pub groups: Vec<GroupInfo>,
     /// The server program's version, e.g. "0.15.0".
     pub server_version: String,
+    /// Channel groups (TeamSpeak style): rights per channel.
+    pub channel_groups: Vec<GroupInfo>,
+    /// Everyone without another channel group has this one.
+    pub default_channel_group: GroupId,
+    /// Our own channel group assignments: (channel, group). They also apply
+    /// to subchannels without an assignment of their own.
+    pub my_channel_groups: Vec<(ChannelId, GroupId)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelGroupMember {
+    pub uid: String,
+    pub nickname: String,
+    pub online: bool,
+    pub group: GroupId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,6 +1050,22 @@ pub enum ServerMsg {
     GroupMembers {
         group: GroupId,
         members: Vec<GroupMember>,
+    },
+    ChannelGroupCreated(GroupInfo),
+    ChannelGroupUpdated(GroupInfo),
+    ChannelGroupDeleted {
+        id: GroupId,
+    },
+    ChannelGroupMembers {
+        channel: ChannelId,
+        members: Vec<ChannelGroupMember>,
+    },
+    /// Our channel group assignments changed (all of them, as in `Welcome`).
+    MyChannelGroups(Vec<(ChannelId, GroupId)>),
+    /// We were sent out of a channel into the default channel.
+    KickedFromChannel {
+        by: String,
+        reason: String,
     },
     /// Reply to `GetProfile`.
     Profile {
@@ -1324,9 +1405,21 @@ mod tests {
             talk_request: Some(wide(MAX_TALK_REQUEST_LEN)),
             status: wide(MAX_STATUS_LEN),
             avatar: Some("a".repeat(64)),
+            channel_group: u32::MAX,
         };
         let welcome = ServerMsg::Welcome(Welcome {
             server_version: "0.0.0".into(),
+            channel_groups: (0..16)
+                .map(|id| GroupInfo {
+                    id,
+                    name: wide(MAX_GROUP_NAME_LEN),
+                    permissions: Permissions::ALL,
+                    talk_power: u32::MAX,
+                    icon: Icon::Custom("a".repeat(64)),
+                })
+                .collect(),
+            default_channel_group: 3,
+            my_channel_groups: (0..MAX_CONFIGURABLE_CHANNELS as u32).map(|c| (c, u32::MAX)).collect(),
             your_id: 1,
             instance_admin: true,
             server: ServerInfo {

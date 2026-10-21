@@ -39,7 +39,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 15] = [
+const PERMISSION_NAMES: [(Permissions, &str); 16] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -54,6 +54,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 15] = [
     (Permissions::CREATE_INVITES, "create_invites"),
     (Permissions::UPLOAD_FILES, "upload_files"),
     (Permissions::GRANT_TALK, "grant_talk"),
+    (Permissions::ASSIGN_CHANNEL_GROUPS, "assign_channel_groups"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -74,6 +75,7 @@ struct PermView {
     create_invites: bool,
     upload_files: bool,
     grant_talk: bool,
+    assign_channel_groups: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -94,6 +96,7 @@ impl From<Permissions> for PermView {
             create_invites: p.contains(Permissions::CREATE_INVITES),
             upload_files: p.contains(Permissions::UPLOAD_FILES),
             grant_talk: p.contains(Permissions::GRANT_TALK),
+            assign_channel_groups: p.contains(Permissions::ASSIGN_CHANNEL_GROUPS),
         }
     }
 }
@@ -120,6 +123,10 @@ struct Snapshot {
     /// Enough talk power (or permission) to be heard in our channel.
     can_talk_here: bool,
     server_version: String,
+    channel_groups: Vec<GroupView>,
+    default_channel_group: GroupId,
+    /// Our rights in each channel (server group plus channel group).
+    channel_perms: HashMap<ChannelId, PermView>,
 }
 
 #[derive(Clone, Serialize)]
@@ -131,6 +138,12 @@ struct ChatEvent {
     time_ms: u64,
     system: bool,
     attachment: Option<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+struct ChannelGroupMembersEvent {
+    channel: ChannelId,
+    members: Vec<ChannelGroupMember>,
 }
 
 #[derive(Clone, Serialize)]
@@ -206,6 +219,10 @@ struct Bootstrap {
 
 struct Active {
     server_version: String,
+    channel_groups: BTreeMap<GroupId, GroupInfo>,
+    default_channel_group: GroupId,
+    /// Our own channel group assignments.
+    my_channel_groups: HashMap<ChannelId, GroupId>,
     generation: u64,
     session: Session,
     address: String,
@@ -233,6 +250,50 @@ impl Active {
             .and_then(|me| self.channels.get(&me.channel))
             .map(|ch| ch.codec)
             .unwrap_or_default()
+    }
+
+    /// Our channel group in a channel: assigned there or on a parent.
+    fn my_channel_group(&self, channel: ChannelId) -> GroupId {
+        let mut current = Some(channel);
+        for _ in 0..=self.channels.len() {
+            let Some(c) = current else { break };
+            if let Some(g) = self.my_channel_groups.get(&c).filter(|g| self.channel_groups.contains_key(g)) {
+                return *g;
+            }
+            current = self.channels.get(&c).and_then(|ch| ch.parent);
+        }
+        self.default_channel_group
+    }
+
+    /// Our rights in a channel: server group plus channel group (same rule as the server).
+    fn perms_in(&self, server: Permissions, channel: ChannelId) -> Permissions {
+        if server == Permissions::ALL {
+            return server;
+        }
+        let granted = self
+            .channel_groups
+            .get(&self.my_channel_group(channel))
+            .map_or(Permissions::NONE, |g| Permissions(g.permissions.0 & Permissions::CHANNEL_SCOPED.0));
+        server.union(granted)
+    }
+
+    fn group_view(g: &GroupInfo, perms: Permissions) -> GroupView {
+        GroupView {
+            id: g.id,
+            name: g.name.clone(),
+            permissions: PERMISSION_NAMES
+                .iter()
+                .filter(|(p, _)| g.permissions.contains(*p))
+                .map(|(_, n)| *n)
+                .collect(),
+            // Strictly below us; a full admin may also restyle full-rights groups.
+            editable: (g.permissions.is_subset_of(perms) && g.permissions != perms)
+                || (perms == Permissions::ALL && g.permissions == Permissions::ALL),
+            assignable: g.permissions.is_subset_of(perms) && (g.permissions != perms || perms == Permissions::ALL),
+            talk_power: g.talk_power,
+            full: g.permissions == Permissions::ALL,
+            icon: g.icon.clone(),
+        }
     }
 
     /// Mirrors the server's rule, for showing it in the UI.
@@ -277,30 +338,26 @@ impl Active {
             default_channel: self.default_channel,
             channels: self.channels.values().cloned().collect(),
             clients: self.clients.values().cloned().collect(),
-            groups: self
-                .groups
-                .values()
-                .map(|g| GroupView {
-                    id: g.id,
-                    name: g.name.clone(),
-                    permissions: PERMISSION_NAMES
-                        .iter()
-                        .filter(|(p, _)| g.permissions.contains(*p))
-                        .map(|(_, n)| *n)
-                        .collect(),
-                    // Strictly below us; a full admin may also restyle full-rights groups.
-                    editable: (g.permissions.is_subset_of(perms) && g.permissions != perms)
-                        || (perms == Permissions::ALL && g.permissions == Permissions::ALL),
-                    assignable: g.permissions.is_subset_of(perms)
-                        && (g.permissions != perms || perms == Permissions::ALL),
-                    talk_power: g.talk_power,
-                    full: g.permissions == Permissions::ALL,
-                    icon: g.icon.clone(),
-                })
-                .collect(),
+            groups: self.groups.values().map(|g| Self::group_view(g, perms)).collect(),
             perms: perms.into(),
             can_talk_here: self.can_talk_here(perms),
             server_version: self.server_version.clone(),
+            channel_groups: self
+                .channel_groups
+                .values()
+                .map(|g| {
+                    let mut v = Self::group_view(g, perms);
+                    // Channel groups only need to be within our rights to be edited.
+                    v.editable = perms == Permissions::ALL || g.permissions.is_subset_of(perms);
+                    v
+                })
+                .collect(),
+            default_channel_group: self.default_channel_group,
+            channel_perms: self
+                .channels
+                .keys()
+                .map(|c| (*c, self.perms_in(perms, *c).into()))
+                .collect(),
         }
     }
 }
@@ -913,6 +970,9 @@ impl App {
                     t.connected_since = Some(Instant::now());
                     t.active = Some(Active {
                         server_version: w.server_version.clone(),
+                        channel_groups: w.channel_groups.iter().map(|g| (g.id, g.clone())).collect(),
+                        default_channel_group: w.default_channel_group,
+                        my_channel_groups: w.my_channel_groups.iter().copied().collect(),
                         generation,
                         session: connected.session.clone(),
                         address,
@@ -1339,6 +1399,27 @@ impl App {
             ServerMsg::PrivilegeKeys(keys) => {
                 changed = false;
                 self.emit("keys", keys);
+            }
+            ServerMsg::ChannelGroupCreated(g) | ServerMsg::ChannelGroupUpdated(g) => {
+                a.channel_groups.insert(g.id, g);
+            }
+            ServerMsg::ChannelGroupDeleted { id } => {
+                a.channel_groups.remove(&id);
+            }
+            ServerMsg::MyChannelGroups(list) => {
+                a.my_channel_groups = list.into_iter().collect();
+            }
+            ServerMsg::ChannelGroupMembers { channel, members } => {
+                changed = false;
+                self.emit("channel-group-members", ChannelGroupMembersEvent { channel, members });
+            }
+            ServerMsg::KickedFromChannel { by, reason } => {
+                let text = if reason.is_empty() {
+                    format!("{by} hat dich aus dem Kanal geworfen")
+                } else {
+                    format!("{by} hat dich aus dem Kanal geworfen: {reason}")
+                };
+                self.notice("error", text);
             }
             ServerMsg::GroupMembers { group, members } => {
                 changed = false;
@@ -1981,6 +2062,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("server", "Server bearbeiten", 600.0, 760.0, true),
     ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
     ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),
+    ("channelgroups", "Kanalgruppen", 860.0, 640.0, true),
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
     ("invite", "Einladen", 680.0, 600.0, true),

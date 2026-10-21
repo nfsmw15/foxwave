@@ -96,6 +96,8 @@ export interface ClientInfo {
   status: string;
   /** Profile picture id (SHA-256), fetched with requestAvatar. */
   avatar: string | null;
+  /** Channel group in the current channel. */
+  channel_group: number;
 }
 
 export interface Perms {
@@ -114,6 +116,7 @@ export interface Perms {
   create_invites: boolean;
   upload_files: boolean;
   grant_talk: boolean;
+  assign_channel_groups: boolean;
 }
 
 export interface GroupView {
@@ -145,6 +148,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "assign_groups", bit: 1 << 7, label: "Gruppen zuweisen", description: "Auch Berechtigungsschlüssel erzeugen" },
   { name: "manage_groups", bit: 1 << 11, label: "Gruppen verwalten", description: "Gruppen anlegen, ändern, löschen" },
   { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
+  { name: "assign_channel_groups", bit: 1 << 15, label: "Kanalgruppen vergeben", description: "Anderen in einem Kanal z. B. Operator oder Kanal-Admin geben" },
   { name: "grant_talk", bit: 1 << 14, label: "Sprecherlaubnis erteilen", description: "Auch wer zu wenig Sprechkraft hat, darf dann im Kanal sprechen" },
   { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
@@ -152,6 +156,30 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
 
 export function permissionBits(names: string[]): number {
   return PERMISSIONS.filter((p) => names.includes(p.name)).reduce((bits, p) => bits | p.bit, 0);
+}
+
+/** Rights a channel group can give (same as `Permissions::CHANNEL_SCOPED`). */
+export const CHANNEL_SCOPED = [
+  "create_channel",
+  "edit_channel",
+  "delete_channel",
+  "move_clients",
+  "kick_clients",
+  "join_without_password",
+  "grant_talk",
+  "assign_channel_groups",
+];
+
+/** Our rights in a channel (falls back to the server-wide ones). */
+export function permsIn(snap: Snapshot, channel: number | undefined): Perms {
+  return (channel !== undefined && snap.channel_perms?.[channel]) || snap.perms;
+}
+
+export interface ChannelGroupMember {
+  uid: string;
+  nickname: string;
+  online: boolean;
+  group: number;
 }
 
 export interface GroupMember {
@@ -277,6 +305,10 @@ export interface Snapshot {
   /** Enough talk power (or permission) to be heard in our channel. */
   can_talk_here: boolean;
   server_version: string;
+  channel_groups: GroupView[];
+  default_channel_group: number;
+  /** Our rights per channel: server group plus channel group. */
+  channel_perms: Record<number, Perms>;
 }
 
 export type TransmitMode = "voice_activation" | "push_to_talk" | "continuous";
@@ -325,6 +357,7 @@ export type WindowKind =
   | "server"
   | "groups"
   | "keys"
+  | "channelgroups"
   | "banlist"
   | "instance"
   | "invite";
@@ -427,6 +460,20 @@ export type ClientMsg =
   | { SetTalker: { client: number; talker: boolean } }
   | { GetProfile: { client: number } }
   | { ListGroupMembers: { group: number } }
+  | { CreateChannelGroup: { name: string; permissions: number; talk_power: number; icon: Icon } }
+  | {
+      EditChannelGroup: {
+        group: number;
+        name: string | null;
+        permissions: number | null;
+        talk_power: number | null;
+        icon: Icon | null;
+      };
+    }
+  | { DeleteChannelGroup: { group: number } }
+  | { SetChannelGroup: { channel: number; uid: string; group: number } }
+  | { ListChannelGroupMembers: { channel: number } }
+  | { KickFromChannel: { client: number; reason: string } }
   | { SetUserGroup: { uid: string; group: number } }
   | { DeleteGroup: { group: number } }
   | { CreatePrivilegeKey: { group: number; description: string } }
@@ -534,6 +581,7 @@ export interface Handlers {
   iconUploaded: (id: string) => void;
   keys: (keys: PrivilegeKeyInfo[]) => void;
   groupMembers: (m: { group: number; members: GroupMember[] }) => void;
+  channelGroupMembers: (m: { channel: number; members: ChannelGroupMember[] }) => void;
   keyCreated: (key: string) => void;
   connection: (tab: number, state: ConnectionState) => void;
   ping: (ms: number) => void;
@@ -567,6 +615,9 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
     listen<string>("icon-uploaded", (e) => h.iconUploaded?.(e.payload)),
     listen<PrivilegeKeyInfo[]>("keys", (e) => h.keys?.(e.payload)),
     listen<{ group: number; members: GroupMember[] }>("group-members", (e) => h.groupMembers?.(e.payload)),
+    listen<{ channel: number; members: ChannelGroupMember[] }>("channel-group-members", (e) =>
+      h.channelGroupMembers?.(e.payload),
+    ),
     listen<string>("key-created", (e) => h.keyCreated?.(e.payload)),
     listen<TabPayload<ConnectionState>>("connection", (e) => h.connection?.(e.payload.tab, e.payload.data)),
     listen<number>("ping", (e) => h.ping?.(e.payload)),

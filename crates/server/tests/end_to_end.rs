@@ -2630,3 +2630,131 @@ async fn admins_restyle_their_own_group_but_not_its_rights() {
         .unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+// ---- channel groups ----
+
+#[tokio::test]
+async fn channel_admins_rule_their_channel_only() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let clan = new_channel(&mut admin, "Clan", 0, ChannelAccess::default()).await;
+    let lobby = admin.welcome.default_channel;
+    let leader_id = test_identity();
+    let mut leader = connect(&server.addr, "leader", &leader_id, Some(&server.fingerprint), None, None).await.unwrap();
+    let mut member = join(&server, "member").await;
+    let member_id = member.welcome.your_id;
+
+    // Normal users can't hand out channel groups...
+    member.session.send(ClientMsg::SetChannelGroup { channel: clan, uid: leader_id.uid(), group: 2 }).unwrap();
+    expect_msg(&mut member.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // ... until they are channel admin of one.
+    admin.session.send(ClientMsg::SetChannelGroup { channel: clan, uid: leader_id.uid(), group: 1 }).unwrap();
+    expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::MyChannelGroups(l) if l == &vec![(clan, 1)])).await;
+
+    // Inside the clan channel: edit it, create a subchannel, assign operators.
+    leader
+        .session
+        .send(ClientMsg::EditChannel {
+            channel: clan,
+            name: None,
+            topic: Some("Nur für uns".into()),
+            password: None,
+            codec: None,
+            icon: None,
+            needed_talk_power: None,
+            access: None,
+        })
+        .unwrap();
+    expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == clan && c.topic == "Nur für uns")).await;
+    leader
+        .session
+        .send(ClientMsg::CreateChannel {
+            parent: Some(clan),
+            name: "Taktik".into(),
+            topic: String::new(),
+            password: None,
+            codec: Codec::DEFAULT,
+            icon: Icon::Default,
+            needed_talk_power: 0,
+            access: ChannelAccess::default(),
+        })
+        .unwrap();
+    expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == "Taktik")).await;
+
+    enter(&mut member, clan).await;
+    let member_uid = member.welcome.clients.iter().find(|c| c.id == member_id).unwrap().uid.clone();
+    leader.session.send(ClientMsg::SetChannelGroup { channel: clan, uid: member_uid.clone(), group: 2 }).unwrap();
+    expect_msg(&mut member.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == member_id && c.channel_group == 2)
+    })
+    .await;
+    leader.session.send(ClientMsg::ListChannelGroupMembers { channel: clan }).unwrap();
+    expect_msg(&mut leader.events, |m| {
+        // The admin (who created it), the leader and the member.
+        matches!(m, ServerMsg::ChannelGroupMembers { channel, members } if *channel == clan && members.len() == 3)
+    })
+    .await;
+    // Back to guest, then out of the channel.
+    leader.session.send(ClientMsg::SetChannelGroup { channel: clan, uid: member_uid, group: 3 }).unwrap();
+    expect_msg(&mut member.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == member_id && c.channel_group == 3)
+    })
+    .await;
+    leader.session.send(ClientMsg::KickFromChannel { client: member_id, reason: "Training".into() }).unwrap();
+    expect_msg(&mut member.events, |m| {
+        matches!(m, ServerMsg::ClientUpdated(c) if c.id == member_id && c.channel == lobby)
+    })
+    .await;
+    expect_msg(&mut member.events, |m| matches!(m, ServerMsg::KickedFromChannel { reason, .. } if reason == "Training")).await;
+
+    // Outside the clan channel nothing changed.
+    leader
+        .session
+        .send(ClientMsg::EditChannel {
+            channel: lobby,
+            name: None,
+            topic: Some("gekapert".into()),
+            password: None,
+            codec: None,
+            icon: None,
+            needed_talk_power: None,
+            access: None,
+        })
+        .unwrap();
+    expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    leader.session.send(ClientMsg::MoveClient { client: member_id, channel: clan }).unwrap();
+    expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
+
+#[tokio::test]
+async fn channel_groups_are_managed_like_server_groups() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    assert_eq!(admin.welcome.channel_groups.len(), 3);
+    admin
+        .session
+        .send(ClientMsg::CreateChannelGroup {
+            name: "Trainer".into(),
+            // Server-wide rights are dropped: channel groups only grant channel rights.
+            permissions: Permissions::GRANT_TALK.union(Permissions::BAN_CLIENTS),
+            talk_power: 30,
+            icon: Icon::Builtin("trophy".into()),
+        })
+        .unwrap();
+    let ServerMsg::ChannelGroupCreated(g) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelGroupCreated(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(g.permissions, Permissions::GRANT_TALK);
+    admin.session.send(ClientMsg::DeleteChannelGroup { group: 3 }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+    admin.session.send(ClientMsg::DeleteChannelGroup { group: g.id }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelGroupDeleted { id } if *id == g.id)).await;
+
+    // Normal users can't touch channel group definitions.
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::DeleteChannelGroup { group: 2 }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}
