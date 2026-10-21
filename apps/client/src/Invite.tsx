@@ -1,7 +1,7 @@
 // Invite links: the plain server link and invites past the server password.
 import { useEffect, useState } from "react";
 import { api, errorText, type ClientMsg, type InviteInfo, type Snapshot } from "./api";
-import { Modal } from "./Dialogs";
+import { CloseActions, Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
 const LIFETIMES: { label: string; secs: number | null }[] = [
@@ -145,12 +145,7 @@ export function InviteDialog(p: {
         </>
       )}
       {error && <p className="error">{error}</p>}
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={p.onClose} />
     </Modal>
   );
 }

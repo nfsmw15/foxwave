@@ -1,7 +1,7 @@
 // Instance administration: virtual servers, their quotas and instance settings.
 import { useEffect, useState } from "react";
 import type { ClientMsg, InstanceAdminInfo, InstanceSettings, VServerInfo, VServerQuota } from "./api";
-import { Modal } from "./Dialogs";
+import { CloseActions, Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
 const MIB = 1024 * 1024;
@@ -77,11 +77,7 @@ export function InstanceDialog(p: {
       {p.vservers !== null && (
         <InstanceAdmins admins={p.admins} instanceKey={p.instanceKey} myUid={p.myUid} onSend={p.onSend} />
       )}
-      <div className="actions">
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={p.onClose} />
     </Modal>
   );
 }

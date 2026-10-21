@@ -1270,14 +1270,12 @@ body.dialog-window #root {
   border: none;
   border-radius: 0;
 }
-/* The buttons sit at the bottom of the window, not right under the content. */
-.modal.in-window > .actions {
-  margin-top: auto;
-}
+/* The buttons sit at the bottom of the window (margin-top: auto), not
+   right under the content, and stay visible while the content scrolls. */
 .modal.in-window > .actions {
   position: sticky;
   bottom: 0;
-  margin: 0 -20px -18px;
+  margin: auto -20px -18px;
   padding: 12px 20px;
   background: var(--panel);
   border-top: 1px solid var(--border);
@@ -1417,4 +1415,11 @@ body.dialog-window #root {
 }
 .row.client .badges .group {
   margin-left: 0;
+}
+/* In a window, the main area grows to the bottom instead of leaving a gap. */
+.modal.in-window > .groups {
+  flex: 1;
+}
+.modal.in-window .groups > fieldset {
+  margin: 0;
 }

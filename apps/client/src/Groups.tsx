@@ -16,7 +16,7 @@ import {
 } from "./api";
 import { IconPicker, IconView } from "./icons";
 import { ChannelMembers } from "./ChannelMembers";
-import { Modal } from "./Dialogs";
+import { CloseActions, Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 
 const date = (secs: number) =>
@@ -62,12 +62,7 @@ export function GroupsDialog(p: {
       {tab === "channelRights" && (
         <ChannelRightsTab snap={p.snap} channels={rightsChannels.map((c) => c.id)} members={p.channelMembers} onSend={p.onSend} />
       )}
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={p.onClose} />
     </Modal>
   );
 }
@@ -203,11 +198,7 @@ export function KeysDialog(p: {
   return (
     <Modal title="Berechtigungsschlüssel" onClose={p.onClose} wide>
       <KeysTab snap={p.snap} keys={p.keys} createdKey={p.createdKey} onSend={p.onSend} />
-      <div className="actions">
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={p.onClose} />
     </Modal>
   );
 }

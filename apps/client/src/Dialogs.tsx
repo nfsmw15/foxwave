@@ -37,6 +37,20 @@ export function Modal(p: { title: string; onClose: () => void; children: ReactNo
   );
 }
 
+/** A bar with only a "Schließen" button: not needed in a window of its own,
+ * which has its own close button. */
+export function CloseActions({ onClose }: { onClose: () => void }) {
+  if (useContext(InWindow)) return null;
+  return (
+    <div className="actions">
+      <span className="grow" />
+      <button className="primary" autoFocus onClick={onClose}>
+        Schließen
+      </button>
+    </div>
+  );
+}
+
 export function PromptDialog(p: {
   title: string;
   label: string;
@@ -503,11 +517,7 @@ export function BanListDialog(p: { bans: BanInfo[] | null; onUnban: (id: number)
           </tbody>
         </table>
       )}
-      <div className="actions">
-        <button className="primary" onClick={p.onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={p.onClose} />
     </Modal>
   );
 }

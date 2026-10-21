@@ -1,7 +1,7 @@
 // Help menu: about, the project's license and third-party licenses.
 import { useEffect, useMemo, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { Modal } from "./Dialogs";
+import { CloseActions, Modal } from "./Dialogs";
 
 const COPYRIGHT = "Copyright © 2026 nfsmw15";
 
@@ -48,12 +48,7 @@ export function AboutDialog({
           Lizenz anzeigen
         </a>
       </p>
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" autoFocus onClick={onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={onClose} />
     </Modal>
   );
 }
@@ -75,12 +70,7 @@ export function LicenseDialog({ onClose }: { onClose: () => void }) {
       </p>
       <p className="hint">Es gibt keinerlei Gewährleistung; Einzelheiten stehen im Lizenztext.</p>
       {text === null ? <p className="hint">Lade …</p> : text ? <pre className="license-text">{text}</pre> : null}
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" autoFocus onClick={onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={onClose} />
     </Modal>
   );
 }
@@ -155,12 +145,7 @@ export function ThirdPartyDialog({ onClose }: { onClose: () => void }) {
           </details>
         ))}
       </div>
-      <div className="actions">
-        <span className="grow" />
-        <button className="primary" onClick={onClose}>
-          Schließen
-        </button>
-      </div>
+      <CloseActions onClose={onClose} />
     </Modal>
   );
 }
