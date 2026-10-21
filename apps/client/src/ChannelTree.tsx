@@ -27,12 +27,13 @@ interface Props {
 
 export type DropZone = "before" | "after" | "into";
 
-/** Where on a row a dragged channel lands: top third before, bottom third after, middle into. */
-function zoneAt(e: DragEvent<HTMLElement>, allowInto: boolean): DropZone {
+/** Where on a row a dragged channel lands: top third before, bottom third
+ * after, middle into (spacers too: they are channels like any other). */
+function zoneAt(e: DragEvent<HTMLElement>): DropZone {
   const r = e.currentTarget.getBoundingClientRect();
   const y = (e.clientY - r.top) / r.height;
   if (y < 0.3) return "before";
-  if (y > 0.7 || !allowInto) return "after";
+  if (y > 0.7) return "after";
   return "into";
 }
 
@@ -83,14 +84,14 @@ export function ChannelTree(p: Props) {
           }}
           onDragOver={(e) => {
             e.preventDefault();
-            if (draggingChannel(e)) setDrop({ id: ch.id, zone: zoneAt(e, !spacer) });
+            if (draggingChannel(e)) setDrop({ id: ch.id, zone: zoneAt(e) });
           }}
           onDrop={(e) => {
             e.preventDefault();
             setDrop(null);
             const moved = e.dataTransfer.getData("text/channel");
             if (moved) {
-              p.onMoveChannel(Number(moved), ch, zoneAt(e, !spacer));
+              p.onMoveChannel(Number(moved), ch, zoneAt(e));
               return;
             }
             const id = Number(e.dataTransfer.getData("text/client"));
