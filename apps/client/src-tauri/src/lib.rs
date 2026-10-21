@@ -119,6 +119,7 @@ struct Snapshot {
     perms: PermView,
     /// Enough talk power (or permission) to be heard in our channel.
     can_talk_here: bool,
+    server_version: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -204,6 +205,7 @@ struct Bootstrap {
 }
 
 struct Active {
+    server_version: String,
     generation: u64,
     session: Session,
     address: String,
@@ -298,6 +300,7 @@ impl Active {
                 .collect(),
             perms: perms.into(),
             can_talk_here: self.can_talk_here(perms),
+            server_version: self.server_version.clone(),
         }
     }
 }
@@ -322,6 +325,8 @@ struct Tab {
     /// Microphone state before going away, restored on return.
     muted_before_away: Option<bool>,
     connection: ConnectionState,
+    /// Cuts the wait before the next reconnect attempt short.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Tab {
@@ -907,6 +912,7 @@ impl App {
                     t.kicked = false;
                     t.connected_since = Some(Instant::now());
                     t.active = Some(Active {
+                        server_version: w.server_version.clone(),
                         generation,
                         session: connected.session.clone(),
                         address,
@@ -1003,7 +1009,10 @@ impl App {
     /// Retries with growing delays until it works, the user cancels, or the
     /// server refuses for good.
     async fn reconnect_loop(self: Arc<Self>, tab: TabId, epoch: u64) {
-        let mut attempt = self.tabs.lock().unwrap().get(&tab).map_or(0, |t| t.reconnect_streak);
+        let (mut attempt, wake) = match self.tabs.lock().unwrap().get(&tab) {
+            Some(t) => (t.reconnect_streak, t.wake.clone()),
+            None => return,
+        };
         loop {
             let delay_secs = (1u64 << attempt.min(5)).min(MAX_RECONNECT_DELAY_SECS);
             self.set_connection(
@@ -1013,7 +1022,11 @@ impl App {
                     delay_secs,
                 },
             );
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            // Wait, unless the user asks to try right away.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                _ = wake.notified() => {}
+            }
             let current = || self.tab_epoch(tab) == Some(epoch);
             let resume = self
                 .tabs
@@ -1745,6 +1758,14 @@ async fn connect_server(
     result
 }
 
+/// Tries to reconnect the focused tab right away instead of waiting.
+#[tauri::command]
+fn reconnect_now(app: AppState) {
+    if let Some(t) = app.tabs.lock().unwrap().get(&app.focused()) {
+        t.wake.notify_one();
+    }
+}
+
 #[tauri::command]
 fn new_tab(app: AppState) -> Result<TabId, String> {
     app.new_tab()
@@ -2219,6 +2240,7 @@ pub fn run() {
             save_settings,
             connect_server,
             new_tab,
+            reconnect_now,
             focus_tab,
             close_tab,
             tab_snapshot,

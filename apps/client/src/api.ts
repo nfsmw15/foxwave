@@ -276,6 +276,7 @@ export interface Snapshot {
   perms: Perms;
   /** Enough talk power (or permission) to be heard in our channel. */
   can_talk_here: boolean;
+  server_version: string;
 }
 
 export type TransmitMode = "voice_activation" | "push_to_talk" | "continuous";
@@ -464,6 +465,7 @@ export const NEW_SERVER = "NEW_SERVER:";
 export const api = {
   bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot; tabs: TabsEvent }>("bootstrap"),
   newTab: () => invoke<number>("new_tab"),
+  reconnectNow: () => invoke<void>("reconnect_now"),
   focusTab: (tab: number) => invoke<void>("focus_tab", { tab }),
   closeTab: (tab: number) => invoke<void>("close_tab", { tab }),
   tabSnapshot: (tab: number) => invoke<Snapshot>("tab_snapshot", { tab }),

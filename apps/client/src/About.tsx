@@ -5,17 +5,40 @@ import { Modal } from "./Dialogs";
 
 const COPYRIGHT = "Copyright © 2026 nfsmw15";
 
-export function AboutDialog({ onClose, onLicense }: { onClose: () => void; onLicense: () => void }) {
+export function AboutDialog({
+  onClose,
+  onLicense,
+  server,
+}: {
+  onClose: () => void;
+  onLicense: () => void;
+  /** The server of the tab in front, if connected. */
+  server: { name: string; version: string } | null;
+}) {
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     getVersion().then(setVersion, () => setVersion(null));
   }, []);
   return (
     <Modal title="Über VoiceChat" onClose={onClose}>
-      <p>
-        <strong>VoiceChat</strong>
-        {version && ` ${version}`}
-      </p>
+      <dl className="profile-facts">
+        <dt>Client</dt>
+        <dd>VoiceChat {version ?? "?"}</dd>
+        <dt>Server</dt>
+        <dd>
+          {server ? (
+            <>
+              {server.version || "unbekannt"}
+              {version && server.version && server.version !== version && (
+                <span className="hint"> (anders als der Client)</span>
+              )}
+              <span className="hint"> – {server.name}</span>
+            </>
+          ) : (
+            "nicht verbunden"
+          )}
+        </dd>
+      </dl>
       <p className="hint">
         Sprach- und Textchat mit Kanälen, Gruppenrechten und verschlüsselter Verbindung (QUIC/TLS 1.3, Opus).
       </p>

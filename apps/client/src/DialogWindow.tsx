@@ -165,7 +165,13 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       case "thirdparty":
         return <ThirdPartyDialog onClose={close} />;
       case "about":
-        return <AboutDialog onClose={close} onLicense={() => api.openWindow("license")} />;
+        return (
+          <AboutDialog
+            onClose={close}
+            onLicense={() => api.openWindow("license")}
+            server={snap.connected ? { name: snap.server_name, version: snap.server_version } : null}
+          />
+        );
       case "channel": {
         const editId = typeof params.edit === "number" ? params.edit : null;
         const parent = typeof params.parent === "number" ? params.parent : null;
@@ -178,6 +184,9 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
             parentName={snap.channels.find((c) => c.id === parent)?.name}
             groups={snap.groups}
             isDefault={edit?.id === snap.default_channel}
+            siblingNames={snap.channels
+              .filter((c) => c.parent === (edit ? edit.parent : parent) && c.id !== editId)
+              .map((c) => c.name)}
             onSubmit={send}
             onClose={close}
           />

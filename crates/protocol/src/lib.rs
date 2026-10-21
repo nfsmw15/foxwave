@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -883,6 +883,8 @@ pub struct Welcome {
     pub channels: Vec<ChannelInfo>,
     pub clients: Vec<ClientInfo>,
     pub groups: Vec<GroupInfo>,
+    /// The server program's version, e.g. "0.15.0".
+    pub server_version: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,6 +1326,7 @@ mod tests {
             avatar: Some("a".repeat(64)),
         };
         let welcome = ServerMsg::Welcome(Welcome {
+            server_version: "0.0.0".into(),
             your_id: 1,
             instance_admin: true,
             server: ServerInfo {

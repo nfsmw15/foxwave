@@ -864,6 +864,7 @@ impl State {
             channels: self.db.channels.values().map(StoredChannel::info).collect(),
             clients: self.sessions.values().map(|s| s.info.clone()).collect(),
             groups: self.db.groups.values().cloned().collect(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         Ok((id, welcome))
     }

@@ -21,7 +21,7 @@ import {
 import { ChannelTree } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
-import { BanDialog, PromptDialog, SpacerDialog, VolumeDialog } from "./Dialogs";
+import { BanDialog, PromptDialog, VolumeDialog } from "./Dialogs";
 import { parseSpacer, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
@@ -65,11 +65,11 @@ const EMPTY: Snapshot = {
     grant_talk: false,
   },
   can_talk_here: true,
+  server_version: "",
 };
 
 type Dialog =
   | { kind: "connect"; link?: InviteLink; bookmark?: { bookmark: Bookmark; fingerprint: string } }
-  | { kind: "spacer"; parent: number | null; edit?: ChannelInfo }
   | { kind: "prompt"; title: string; label: string; secret?: boolean; onOk: (v: string) => void }
   | { kind: "volume"; client: ClientInfo }
   | { kind: "ban"; client: ClientInfo }
@@ -375,15 +375,10 @@ export default function App() {
     if (snap.perms.create_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     const isSpacer = parseSpacer(ch.name) !== null;
-    if (snap.perms.create_channel)
-      items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: ch.parent }) });
     if (snap.perms.edit_channel)
       items.push({
         label: isSpacer ? "Trenner bearbeiten …" : "Bearbeiten …",
-        action: () =>
-          isSpacer
-            ? setDialog({ kind: "spacer", parent: ch.parent, edit: ch })
-            : openWindow("channel", { parent: ch.parent, edit: ch.id }),
+        action: () => openWindow("channel", { parent: ch.parent, edit: ch.id }),
       });
     if (snap.perms.delete_channel)
       items.push({
@@ -520,7 +515,6 @@ export default function App() {
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
     if (snap.perms.create_channel) {
       items.push({ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) });
-      items.push({ label: "Trenner einfügen …", action: () => setDialog({ kind: "spacer", parent: null }) });
     }
     if (snap.perms.manage_groups || snap.perms.assign_groups)
       items.push({ label: "Gruppen & Rechte …", action: openGroups });
@@ -864,9 +858,14 @@ export default function App() {
         <span className={snap.connected ? "dot online" : connection.state === "reconnecting" ? "dot waiting" : "dot"} />
         {connection.state === "reconnecting" && !snap.connected ? (
           <>
-            <span>
-              Verbindung verloren, neuer Versuch in {connection.delay_secs} s (Versuch {connection.attempt})
-            </span>
+            <ReconnectCountdown
+              key={connection.attempt}
+              delaySecs={connection.delay_secs}
+              attempt={connection.attempt}
+            />
+            <button className="small primary" onClick={() => run(api.reconnectNow())}>
+              Jetzt verbinden
+            </button>
             <button className="small" onClick={() => run(api.disconnect())}>
               Abbrechen
             </button>
@@ -915,17 +914,6 @@ export default function App() {
             afterConnect(b);
             setDialog(null);
           }}
-        />
-      )}
-      {dialog?.kind === "spacer" && (
-        <SpacerDialog
-          parent={dialog.parent}
-          edit={dialog.edit}
-          siblingNames={snap.channels
-            .filter((c) => c.parent === dialog.parent && c.id !== dialog.edit?.id)
-            .map((c) => c.name)}
-          onClose={() => setDialog(null)}
-          onSubmit={(msg) => run(api.send(msg))}
         />
       )}
       {dialog?.kind === "prompt" && (
@@ -995,5 +983,21 @@ function ToolButton(p: {
       <ToolIcon name={p.icon} />
       {p.dropdown && <ToolIcon name="chevron" size={12} />}
     </button>
+  );
+}
+
+/** "Server nicht erreichbar, nächster Versuch in 12 s" — counts down live. */
+function ReconnectCountdown(p: { delaySecs: number; attempt: number }) {
+  const [left, setLeft] = useState(p.delaySecs);
+  useEffect(() => {
+    const started = Date.now();
+    const t = setInterval(() => setLeft(Math.max(0, p.delaySecs - Math.floor((Date.now() - started) / 1000))), 250);
+    return () => clearInterval(t);
+  }, [p.delaySecs]);
+  return (
+    <span>
+      Server nicht erreichbar –{" "}
+      {left > 0 ? `nächster Versuch in ${left} s` : "verbinde …"} (Versuch {p.attempt})
+    </span>
   );
 }

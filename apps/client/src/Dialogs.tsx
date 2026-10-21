@@ -130,20 +130,35 @@ export function ChannelDialog(p: {
   edit?: ChannelInfo;
   groups: GroupView[];
   isDefault: boolean;
+  /** Names of the other channels on the same level (spacer names must be unique). */
+  siblingNames: string[];
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
   const [talkPower, setTalkPower] = useState(p.edit?.needed_talk_power ?? 0);
   const [access, setAccess] = useState<ChannelAccess>(p.edit?.access ?? OPEN_ACCESS);
-  const [name, setName] = useState(p.edit?.name ?? "");
+  const existingSpacer = p.edit ? parseSpacer(p.edit.name) : null;
+  const [isSpacer, setIsSpacer] = useState(!!existingSpacer);
+  const [align, setAlign] = useState<SpacerAlign>(existingSpacer?.align ?? "center");
+  const [spacerText, setSpacerText] = useState(existingSpacer?.text ?? "");
+  const [name, setName] = useState(existingSpacer ? existingSpacer.text.trim() : (p.edit?.name ?? ""));
+  const shownSpacer = align === "repeat" ? spacerText || "─" : spacerText;
+  /** The name sent to the server: plain, or TeamSpeak spacer syntax. */
+  const finalName = (() => {
+    if (!isSpacer) return name;
+    if (p.edit && existingSpacer && existingSpacer.align === align && existingSpacer.text === spacerText) return p.edit.name;
+    return spacerName(align, align === "repeat" ? shownSpacer : spacerText || " ", p.siblingNames);
+  })();
   const [topic, setTopic] = useState(p.edit?.topic ?? "");
   const [password, setPassword] = useState("");
   const [removePassword, setRemovePassword] = useState(false);
   const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
   const [icon, setIcon] = useState<Icon>(p.edit?.icon ?? "Default");
 
+  const valid = isSpacer || !!name.trim();
   const submit = () => {
-    if (!name.trim()) return;
+    if (!valid) return;
+    const name = finalName;
     if (p.edit) {
       p.onSubmit({
         EditChannel: {
@@ -175,17 +190,69 @@ export function ChannelDialog(p: {
   };
 
   const title = p.edit
-    ? `Kanal „${p.edit.name}“ bearbeiten`
+    ? existingSpacer
+      ? "Trenner bearbeiten"
+      : `Kanal „${p.edit.name}“ bearbeiten`
     : p.parentName
       ? `Unterkanal in „${p.parentName}“`
       : "Kanal erstellen";
 
   return (
     <Modal title={title} onClose={p.onClose}>
-      <label>
-        Name
-        <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
-      </label>
+      <div className="radios">
+        <label className="check">
+          <input
+            type="radio"
+            checked={!isSpacer}
+            onChange={() => {
+              setIsSpacer(false);
+              if (!name.trim()) setName(spacerText.trim());
+            }}
+          />
+          Normaler Kanal
+        </label>
+        <label className="check">
+          <input
+            type="radio"
+            checked={isSpacer}
+            onChange={() => {
+              setIsSpacer(true);
+              if (!spacerText) setSpacerText(name);
+            }}
+          />
+          Trenner (Zwischenüberschrift oder Linie im Kanalbaum)
+        </label>
+      </div>
+      {isSpacer ? (
+        <>
+          <label>
+            {align === "repeat" ? "Zeichen (wird über die ganze Breite wiederholt)" : "Text"}
+            <input
+              autoFocus
+              maxLength={align === "repeat" ? 4 : 48}
+              value={spacerText}
+              placeholder={align === "repeat" ? "─" : "z. B. Gaming"}
+              onChange={(e) => setSpacerText(e.target.value)}
+            />
+          </label>
+          <div className="radios">
+            {ALIGNMENTS.map(([value, label]) => (
+              <label key={value} className="check">
+                <input type="radio" checked={align === value} onChange={() => setAlign(value)} />
+                {label}
+              </label>
+            ))}
+          </div>
+          <div className="spacer-preview" title="Vorschau">
+            <SpacerLine align={align} text={shownSpacer || "\u00a0"} />
+          </div>
+        </>
+      ) : (
+        <label>
+          Name
+          <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+      )}
       <label>
         Thema
         <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
@@ -279,7 +346,7 @@ export function ChannelDialog(p: {
       </fieldset>
       <div className="actions">
         <button onClick={p.onClose}>Abbrechen</button>
-        <button className="primary" disabled={!name.trim()} onClick={submit}>
+        <button className="primary" disabled={!valid} onClick={submit}>
           {p.edit ? "Speichern" : "Erstellen"}
         </button>
       </div>
@@ -293,88 +360,6 @@ const ALIGNMENTS: [SpacerAlign, string][] = [
   ["right", "Rechts"],
   ["repeat", "Linie"],
 ];
-
-/** Inserting or editing a spacer (separator line in the channel list). */
-export function SpacerDialog(p: {
-  parent: number | null;
-  edit?: ChannelInfo;
-  /** Names of the other channels on the same level (spacer names must be unique). */
-  siblingNames: string[];
-  onSubmit: (msg: ClientMsg) => void;
-  onClose: () => void;
-}) {
-  const existing = p.edit ? parseSpacer(p.edit.name) : null;
-  const [align, setAlign] = useState<SpacerAlign>(existing?.align ?? "center");
-  const [text, setText] = useState(existing?.text ?? "");
-  const shown = align === "repeat" ? text || "─" : text;
-
-  const submit = () => {
-    const unchanged = existing && existing.align === align && existing.text === text;
-    const name = unchanged ? p.edit!.name : spacerName(align, align === "repeat" ? shown : text || " ", p.siblingNames);
-    if (p.edit) {
-      if (!unchanged)
-        p.onSubmit({
-          EditChannel: {
-            channel: p.edit.id,
-            name,
-            topic: null,
-            password: null,
-            codec: null,
-            icon: null,
-            needed_talk_power: null,
-            access: null,
-          },
-        });
-    } else {
-      p.onSubmit({
-        CreateChannel: {
-          parent: p.parent,
-          name,
-          topic: "",
-          password: null,
-          codec: DEFAULT_CODEC,
-          icon: "Default",
-          needed_talk_power: 0,
-          access: OPEN_ACCESS,
-        },
-      });
-    }
-    p.onClose();
-  };
-
-  return (
-    <Modal title={p.edit ? "Trenner bearbeiten" : "Trenner einfügen"} onClose={p.onClose}>
-      <label>
-        {align === "repeat" ? "Zeichen (wird über die ganze Breite wiederholt)" : "Text"}
-        <input
-          autoFocus
-          maxLength={align === "repeat" ? 4 : 48}
-          value={text}
-          placeholder={align === "repeat" ? "─" : "z. B. Gaming"}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && submit()}
-        />
-      </label>
-      <div className="radios">
-        {ALIGNMENTS.map(([value, label]) => (
-          <label key={value} className="check">
-            <input type="radio" checked={align === value} onChange={() => setAlign(value)} />
-            {label}
-          </label>
-        ))}
-      </div>
-      <div className="spacer-preview" title="Vorschau">
-        <SpacerLine align={align} text={shown || "\u00a0"} />
-      </div>
-      <div className="actions">
-        <button onClick={p.onClose}>Abbrechen</button>
-        <button className="primary" onClick={submit}>
-          {p.edit ? "Speichern" : "Einfügen"}
-        </button>
-      </div>
-    </Modal>
-  );
-}
 
 export function VolumeDialog(p: {
   client: ClientInfo;
