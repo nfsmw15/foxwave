@@ -1,4 +1,5 @@
-import { codecLabel, parseSpacer, SILENT_CHANNEL } from "./api";
+import { codecLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
+import { useState, type DragEvent } from "react";
 import { SpacerLine } from "./Dialogs";
 import { AvatarView, IconView, StatusIcon } from "./icons";
 import type { ChannelInfo, ClientInfo, GroupView, Snapshot } from "./api";
@@ -20,11 +21,26 @@ interface Props {
   groupTalkPower: (id: number) => number;
   groupFull: (id: number) => boolean;
   onClientOpen: (c: ClientInfo) => void;
+  /** A channel was dropped: before/after another channel, into it, or (target null) onto the server. */
+  onMoveChannel: (channel: number, target: ChannelInfo | null, zone: DropZone) => void;
+}
+
+export type DropZone = "before" | "after" | "into";
+
+/** Where on a row a dragged channel lands: top third before, bottom third after, middle into. */
+function zoneAt(e: DragEvent<HTMLElement>, allowInto: boolean): DropZone {
+  const r = e.currentTarget.getBoundingClientRect();
+  const y = (e.clientY - r.top) / r.height;
+  if (y < 0.3) return "before";
+  if (y > 0.7 || !allowInto) return "after";
+  return "into";
 }
 
 const byOrder = (a: ChannelInfo, b: ChannelInfo) => a.order - b.order || a.name.localeCompare(b.name);
 
 export function ChannelTree(p: Props) {
+  const [drop, setDrop] = useState<{ id: number | "server"; zone: DropZone } | null>(null);
+  const draggingChannel = (e: DragEvent) => e.dataTransfer.types.includes("text/channel");
   const children = new Map<number | null, ChannelInfo[]>();
   for (const ch of p.snap.channels) {
     const list = children.get(ch.parent) ?? [];
@@ -45,7 +61,16 @@ export function ChannelTree(p: Props) {
     return (
       <li key={ch.id}>
         <div
-          className={`row channel${spacer ? " spacer" : ""}${p.selected === ch.id ? " selected" : ""}`}
+          className={`row channel${spacer ? " spacer" : ""}${p.selected === ch.id ? " selected" : ""}${
+            drop?.id === ch.id ? ` drop-${drop.zone}` : ""
+          }`}
+          draggable={permsIn(p.snap, ch.id).edit_channel}
+          onDragStart={(e) => {
+            e.dataTransfer.setData("text/channel", String(ch.id));
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          onDragLeave={() => setDrop((d) => (d?.id === ch.id ? null : d))}
+          onDragEnd={() => setDrop(null)}
           style={{ paddingLeft: 8 + depth * 16 }}
           title={[ch.topic, codecLabel(ch.codec)].filter(Boolean).join("\n")}
           onClick={() => p.onSelect(ch.id)}
@@ -56,9 +81,18 @@ export function ChannelTree(p: Props) {
             p.onSelect(ch.id);
             p.onChannelMenu(ch, e.clientX, e.clientY);
           }}
-          onDragOver={(e) => e.preventDefault()}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (draggingChannel(e)) setDrop({ id: ch.id, zone: zoneAt(e, !spacer) });
+          }}
           onDrop={(e) => {
             e.preventDefault();
+            setDrop(null);
+            const moved = e.dataTransfer.getData("text/channel");
+            if (moved) {
+              p.onMoveChannel(Number(moved), ch, zoneAt(e, !spacer));
+              return;
+            }
             const id = Number(e.dataTransfer.getData("text/client"));
             const c = p.snap.clients.find((x) => x.id === id);
             if (c && c.channel !== ch.id) p.onMove(c, ch);
@@ -155,7 +189,20 @@ export function ChannelTree(p: Props) {
   return (
     <div className="tree">
       <div
-        className="row server"
+        className={drop?.id === "server" ? "row server drop-into" : "row server"}
+        onDragOver={(e) => {
+          if (!draggingChannel(e)) return;
+          e.preventDefault();
+          setDrop({ id: "server", zone: "into" });
+        }}
+        onDragLeave={() => setDrop((d) => (d?.id === "server" ? null : d))}
+        onDrop={(e) => {
+          const moved = e.dataTransfer.getData("text/channel");
+          setDrop(null);
+          if (!moved) return;
+          e.preventDefault();
+          p.onMoveChannel(Number(moved), null, "into");
+        }}
         title={p.snap.description || undefined}
         onContextMenu={(e) => {
           e.preventDefault();

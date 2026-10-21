@@ -2758,3 +2758,33 @@ async fn channel_groups_are_managed_like_server_groups() {
     user.session.send(ClientMsg::DeleteChannelGroup { group: 2 }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+#[tokio::test]
+async fn channels_can_be_reordered_and_nested() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let a = new_channel(&mut admin, "A", 0, ChannelAccess::default()).await;
+    let b = new_channel(&mut admin, "B", 0, ChannelAccess::default()).await;
+    let lobby = admin.welcome.default_channel;
+
+    // B first at the top level.
+    admin.session.send(ClientMsg::MoveChannel { channel: b, parent: None, after: None }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == b && c.order == 0)).await;
+    // A into B, then out again after the lobby.
+    admin.session.send(ClientMsg::MoveChannel { channel: a, parent: Some(b), after: None }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == a && c.parent == Some(b))).await;
+    admin.session.send(ClientMsg::MoveChannel { channel: a, parent: None, after: Some(lobby) }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == a && c.parent.is_none())).await;
+
+    // Not into itself or its own subchannel. (Pause: channel changes are rate limited.)
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    admin.session.send(ClientMsg::MoveChannel { channel: a, parent: Some(b), after: None }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == a && c.parent == Some(b))).await;
+    admin.session.send(ClientMsg::MoveChannel { channel: b, parent: Some(a), after: None }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // Normal users can't move channels.
+    let mut user = join(&server, "user").await;
+    user.session.send(ClientMsg::MoveChannel { channel: b, parent: None, after: None }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}

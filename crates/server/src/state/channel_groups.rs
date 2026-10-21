@@ -108,7 +108,7 @@ impl State {
         }
     }
 
-    fn refresh_all_channel_groups(&mut self) {
+    pub(super) fn refresh_all_channel_groups(&mut self) {
         let mut uids: Vec<String> = self.sessions.values().map(|s| s.info.uid.clone()).collect();
         uids.sort();
         uids.dedup();

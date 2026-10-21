@@ -1077,6 +1077,7 @@ impl State {
                 access,
             } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
+            ClientMsg::MoveChannel { channel, parent, after } => self.move_channel(id, channel, parent, after),
             ClientMsg::MoveClient { client, channel } => {
                 // Rights where they are now (e.g. a channel admin of that channel).
                 let Some(from) = self.sessions.get(&client).map(|s| s.info.channel) else {
@@ -1645,6 +1646,113 @@ impl State {
         let info = ch.info();
         self.save();
         self.broadcast(&ServerMsg::ChannelUpdated(info));
+        Ok(())
+    }
+
+    /// How many levels a channel and its subchannels span (1: no subchannels).
+    fn subtree_height(&self, channel: ChannelId) -> usize {
+        let mut height = 1;
+        let mut level = vec![channel];
+        // Bounded by the channel count, like `depth`.
+        for _ in 0..self.db.channels.len() {
+            let next: Vec<ChannelId> = self
+                .db
+                .channels
+                .values()
+                .filter(|c| c.parent.is_some_and(|p| level.contains(&p)))
+                .map(|c| c.id)
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            height += 1;
+            level = next;
+        }
+        height
+    }
+
+    /// True if `channel` is `ancestor` or lies below it.
+    fn is_within(&self, mut channel: Option<ChannelId>, ancestor: ChannelId) -> bool {
+        for _ in 0..=self.db.channels.len() {
+            match channel {
+                Some(c) if c == ancestor => return true,
+                Some(c) => channel = self.db.channels.get(&c).and_then(|ch| ch.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn move_channel(
+        &mut self,
+        id: ClientId,
+        channel: ChannelId,
+        parent: Option<ChannelId>,
+        after: Option<ChannelId>,
+    ) -> Reply {
+        let Some(old_parent) = self.db.channels.get(&channel).map(|c| c.parent) else {
+            return deny(ErrorCode::NotFound, "Kanal existiert nicht");
+        };
+        self.require_in(id, channel, Permissions::EDIT_CHANNEL)?;
+        if parent != old_parent {
+            match parent {
+                Some(p) => self.require_in(id, p, Permissions::CREATE_CHANNEL)?,
+                None => self.require(id, Permissions::CREATE_CHANNEL)?,
+            }
+        }
+        self.rate(id, |s| &mut s.channel_ops)?;
+        if let Some(p) = parent {
+            if !self.db.channels.contains_key(&p) {
+                return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
+            }
+            if self.is_within(Some(p), channel) {
+                return deny(ErrorCode::InvalidRequest, "Ein Kanal kann nicht in sich selbst verschoben werden");
+            }
+        }
+        if self.depth(parent) + self.subtree_height(channel) > MAX_CHANNEL_DEPTH {
+            return deny(ErrorCode::LimitReached, "Kanäle dürfen nicht so tief verschachtelt werden");
+        }
+        let name = self.db.channels[&channel].name.clone();
+        if parent != old_parent && self.sibling_name_taken(parent, &name, Some(channel)) {
+            return deny(ErrorCode::NameInUse, "Dort gibt es schon einen Kanal mit diesem Namen");
+        }
+        // New sibling order: everyone else in their current order, the moved
+        // channel right after `after`.
+        let mut siblings: Vec<(i32, String, ChannelId)> = self
+            .db
+            .channels
+            .values()
+            .filter(|c| c.parent == parent && c.id != channel)
+            .map(|c| (c.order, c.name.clone(), c.id))
+            .collect();
+        siblings.sort();
+        let mut order: Vec<ChannelId> = siblings.into_iter().map(|(_, _, c)| c).collect();
+        let at = match after {
+            None => 0,
+            Some(a) => match order.iter().position(|c| *c == a) {
+                Some(pos) => pos + 1,
+                None => return deny(ErrorCode::InvalidRequest, "Ungültige Position"),
+            },
+        };
+        order.insert(at, channel);
+        let mut changed = Vec::new();
+        for (pos, c) in order.into_iter().enumerate() {
+            let ch = self.db.channels.get_mut(&c).expect("listed above");
+            let (new_parent, new_order) = (parent, pos as i32);
+            if ch.parent != new_parent || ch.order != new_order {
+                ch.parent = new_parent;
+                ch.order = new_order;
+                changed.push(ch.info());
+            }
+        }
+        self.save();
+        for info in changed {
+            self.broadcast(&ServerMsg::ChannelUpdated(info));
+        }
+        if parent != old_parent {
+            // Channel groups are inherited from parents, so they may change.
+            self.refresh_all_channel_groups();
+        }
         Ok(())
     }
 

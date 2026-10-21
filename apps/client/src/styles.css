@@ -1423,3 +1423,31 @@ body.dialog-window #root {
 .modal.in-window .groups > fieldset {
   margin: 0;
 }
+.menu-header {
+  padding: 6px 10px 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.folder-title {
+  padding: 6px 8px 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.folder-items {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+}
+
+/* Dropping channels in the tree */
+.row.channel.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.row.channel.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.row.drop-into {
+  background: rgba(79, 140, 255, 0.18);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}

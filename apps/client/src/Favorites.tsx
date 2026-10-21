@@ -1,6 +1,6 @@
 // Favorites (bookmarks): quick connect menu and management dialog.
 import { useState } from "react";
-import type { Bookmark, ChannelInfo, Settings } from "./api";
+import { bookmarkFolders, type Bookmark, type ChannelInfo, type Settings } from "./api";
 import { Modal } from "./Dialogs";
 
 /** "Parent/Child" path of a channel, used to find it again on every server start. */
@@ -45,15 +45,23 @@ export function FavoritesDialog(p: {
     setList(next);
     setIndex(next.length ? Math.min(index, next.length - 1) : null);
   };
+  const groups = bookmarkFolders(list);
+  const folders = groups.map((g) => g.folder).filter((f): f is string => f !== null);
+  /** Moves within the folder (the order shown). */
   const move = (delta: number) => {
     if (index === null) return;
-    const to = index + delta;
-    if (to < 0 || to >= list.length) return;
+    const group = groups.find((g) => g.items.some((x) => x.i === index));
+    if (!group) return;
+    const pos = group.items.findIndex((x) => x.i === index);
+    const other = group.items[pos + delta];
+    if (!other) return;
     const next = [...list];
-    [next[index], next[to]] = [next[to], next[index]];
+    [next[index], next[other.i]] = [next[other.i], next[index]];
     setList(next);
-    setIndex(to);
+    setIndex(other.i);
   };
+  const currentGroup = groups.find((g) => g.items.some((x) => x.i === index));
+  const posInGroup = currentGroup ? currentGroup.items.findIndex((x) => x.i === index) : -1;
   const save = async () => {
     const cleaned = list.filter((b) => b.address.trim());
     await p.onSave({ ...p.settings, bookmarks: cleaned });
@@ -65,11 +73,18 @@ export function FavoritesDialog(p: {
       <div className="groups">
         <div>
           <ul className="group-list">
-            {list.map((b, i) => (
-              <li key={i}>
-                <button className={i === index ? "selected" : undefined} onClick={() => setIndex(i)}>
-                  {b.name || b.address || "(ohne Namen)"}
-                </button>
+            {groups.map((g) => (
+              <li key={g.folder ?? ""}>
+                {g.folder !== null && <div className="folder-title">📁 {g.folder}</div>}
+                <ul className={g.folder !== null ? "folder-items" : undefined}>
+                  {g.items.map(({ b, i }) => (
+                    <li key={i}>
+                      <button className={i === index ? "selected" : undefined} onClick={() => setIndex(i)}>
+                        {b.name || b.address || "(ohne Namen)"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </li>
             ))}
           </ul>
@@ -80,13 +95,13 @@ export function FavoritesDialog(p: {
             <button className="small" onClick={remove} disabled={index === null} title="Entfernen">
               −
             </button>
-            <button className="small" onClick={() => move(-1)} disabled={!index} title="Nach oben">
+            <button className="small" onClick={() => move(-1)} disabled={posInGroup <= 0} title="Nach oben">
               ↑
             </button>
             <button
               className="small"
               onClick={() => move(1)}
-              disabled={index === null || index >= list.length - 1}
+              disabled={!currentGroup || posInGroup >= currentGroup.items.length - 1}
               title="Nach unten"
             >
               ↓
@@ -98,6 +113,21 @@ export function FavoritesDialog(p: {
             <label>
               Name
               <input value={current.name} maxLength={64} onChange={(e) => update({ name: e.target.value })} />
+            </label>
+            <label>
+              Ordner (leer = ohne Ordner)
+              <input
+                value={current.folder ?? ""}
+                maxLength={48}
+                list="favorite-folders"
+                placeholder="z. B. Clan oder Freunde"
+                onChange={(e) => update({ folder: e.target.value || null })}
+              />
+              <datalist id="favorite-folders">
+                {folders.map((f) => (
+                  <option key={f} value={f} />
+                ))}
+              </datalist>
             </label>
             <label>
               Serveradresse

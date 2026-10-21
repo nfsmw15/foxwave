@@ -25,6 +25,9 @@ pub struct Bookmark {
     /// Channel path ("Gaming/CS") to join after connecting.
     #[serde(default)]
     pub default_channel: Option<String>,
+    /// Folder in the favorites list; `None` for the top level.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

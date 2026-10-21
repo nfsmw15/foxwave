@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -412,6 +412,14 @@ pub enum ClientMsg {
     },
     DeleteChannel {
         channel: ChannelId,
+    },
+    /// Moves a channel (with its subchannels) under `parent` (`None`: top
+    /// level), right after the sibling `after` (`None`: first). Requires
+    /// EDIT_CHANNEL on the channel and CREATE_CHANNEL where it goes.
+    MoveChannel {
+        channel: ChannelId,
+        parent: Option<ChannelId>,
+        after: Option<ChannelId>,
     },
     MoveClient {
         client: ClientId,

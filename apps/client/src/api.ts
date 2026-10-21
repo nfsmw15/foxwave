@@ -29,6 +29,21 @@ export function codecLabel(c: Codec): string {
 
 export type SpacerAlign = "left" | "center" | "right" | "repeat";
 
+/** Favorites grouped by folder: top level first, then folders in the
+ * order they first appear. Keeps each bookmark's index in the list. */
+export function bookmarkFolders(list: Bookmark[]): { folder: string | null; items: { b: Bookmark; i: number }[] }[] {
+  const groups = new Map<string | null, { b: Bookmark; i: number }[]>();
+  groups.set(null, []);
+  list.forEach((b, i) => {
+    const folder = b.folder?.trim() || null;
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder)!.push({ b, i });
+  });
+  return [...groups.entries()]
+    .filter(([folder, items]) => folder === null || items.length > 0)
+    .map(([folder, items]) => ({ folder, items }));
+}
+
 /** A channel's name as people should read it: spacers without their
  * "[cspacer]" tag (a line spacer as "Trennlinie"). */
 export function channelLabel(name: string): string {
@@ -329,6 +344,8 @@ export interface Bookmark {
   password?: string | null;
   /** Channel path such as "Gaming/CS" to join after connecting. */
   default_channel?: string | null;
+  /** Folder in the favorites list; null for the top level. */
+  folder?: string | null;
 }
 
 export interface Settings {
@@ -444,6 +461,7 @@ export type ClientMsg =
       };
     }
   | { DeleteChannel: { channel: number } }
+  | { MoveChannel: { channel: number; parent: number | null; after: number | null } }
   | { MoveClient: { client: number; channel: number } }
   | { KickClient: { client: number; reason: string } }
   | { SetClientGroup: { client: number; group: number } }

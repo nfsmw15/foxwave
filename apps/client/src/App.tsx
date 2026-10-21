@@ -18,11 +18,11 @@ import {
   type Snapshot,
   type WindowKind,
 } from "./api";
-import { ChannelTree } from "./ChannelTree";
+import { ChannelTree, type DropZone } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
 import { BanDialog, PromptDialog, VolumeDialog } from "./Dialogs";
-import { channelLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
+import { bookmarkFolders, channelLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type ToolIconName } from "./icons";
 import { MenuBar, type Menu } from "./MenuBar";
@@ -395,6 +395,35 @@ export default function App() {
     if (items.length) setMenu({ x, y, items });
   };
 
+  /** A channel dropped in the tree: before/after `target`, into it, or to the top level. */
+  const moveChannel = (channel: number, target: ChannelInfo | null, zone: DropZone) => {
+    if (target?.id === channel) return;
+    // Never into itself or one of its own subchannels.
+    for (let c: ChannelInfo | undefined = target ?? undefined, guard = 0; c && guard < 64; guard++) {
+      if (c.id === channel) return;
+      c = snap.channels.find((x) => x.id === c!.parent);
+    }
+    const siblings = (parent: number | null) =>
+      snap.channels
+        .filter((c) => c.parent === parent && c.id !== channel)
+        .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    let parent: number | null;
+    let after: number | null;
+    if (!target) {
+      parent = null;
+      after = siblings(null).at(-1)?.id ?? null;
+    } else if (zone === "into") {
+      parent = target.id;
+      after = siblings(target.id).at(-1)?.id ?? null;
+    } else {
+      parent = target.parent;
+      const list = siblings(parent);
+      const pos = list.findIndex((c) => c.id === target.id);
+      after = zone === "after" ? target.id : pos > 0 ? list[pos - 1].id : null;
+    }
+    run(api.send({ MoveChannel: { channel, parent, after } }));
+  };
+
   const openProfile = (c: ClientInfo) => {
     setProfileInfo(null);
     setDialog({ kind: "viewProfile", client: c });
@@ -627,11 +656,16 @@ export default function App() {
     pendingChannel.current = b?.default_channel || null;
   };
 
+  /** Favorites for a menu: folders become title lines. */
+  const favoriteItems = (): MenuItem[] =>
+    bookmarkFolders(settings?.bookmarks ?? []).flatMap((g) => [
+      ...(g.folder !== null ? [{ header: `📁 ${g.folder}` } as MenuItem] : []),
+      ...g.items.map(({ b }) => ({ label: b.name || b.address, action: () => connectBookmark(b) })),
+    ]);
+
   const favoritesMenu = (x: number, y: number) => {
-    const items: MenuItem[] = (settings?.bookmarks ?? []).map((b) => ({
-      label: b.name || b.address,
-      action: () => connectBookmark(b),
-    }));
+    const items = favoriteItems();
+    if (items.length) items.push({ separator: true });
     items.push({ label: "Favoriten verwalten …", action: () => openWindow("favorites") });
     setMenu({ x, y, items });
   };
@@ -702,7 +736,7 @@ export default function App() {
     {
       label: "Favoriten",
       items: [
-        ...(settings?.bookmarks ?? []).map((b) => ({ label: b.name || b.address, action: () => connectBookmark(b) })),
+        ...favoriteItems(),
         ...((settings?.bookmarks.length ?? 0) > 0 ? [{ separator: true } as const] : []),
         { label: "Aktuellen Server hinzufügen", disabled: !snap.connected, action: bookmarkCurrent },
         { label: "Favoriten verwalten …", action: () => openWindow("favorites") },
@@ -856,6 +890,7 @@ export default function App() {
               groupTalkPower={(id) => snap.groups.find((g) => g.id === id)?.talk_power ?? 0}
               groupFull={(id) => snap.groups.find((g) => g.id === id)?.full ?? false}
               onClientOpen={openProfile}
+              onMoveChannel={moveChannel}
             />
           ) : (
             <div className="empty">Nicht verbunden</div>

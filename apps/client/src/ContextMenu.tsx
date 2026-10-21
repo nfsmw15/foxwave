@@ -9,7 +9,9 @@ export type MenuItem =
       /** Keyboard hint shown on the right. */
       hint?: string;
     }
-  | { separator: true };
+  | { separator: true }
+  /** A title line (e.g. a favorites folder), not clickable. */
+  | { header: string };
 
 export function MenuEntries(p: { items: MenuItem[]; onClose: () => void }) {
   return (
@@ -17,6 +19,10 @@ export function MenuEntries(p: { items: MenuItem[]; onClose: () => void }) {
       {p.items.map((item, i) =>
         "separator" in item ? (
           <li key={`sep${i}`} className="menu-sep" role="separator" />
+        ) : "header" in item ? (
+          <li key={`h${i}`} className="menu-header">
+            {item.header}
+          </li>
         ) : (
           <li key={item.label}>
             <button
