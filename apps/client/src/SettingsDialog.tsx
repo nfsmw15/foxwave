@@ -3,6 +3,7 @@ import { api, errorText, type Device, type Settings, type TransmitMode } from ".
 import { Modal } from "./Dialogs";
 import { LevelMeter } from "./App";
 import { applyAppearance } from "./appearance";
+import { IdentitiesSection } from "./Identities";
 
 const MODIFIER_CODES = new Set([
   "ShiftLeft",
@@ -27,7 +28,7 @@ function accelerator(e: React.KeyboardEvent): string | null {
   return parts.join("+");
 }
 
-type Section = "audio" | "keys" | "look" | "notify" | "general";
+type Section = "audio" | "keys" | "look" | "notify" | "general" | "identities";
 
 export function SettingsDialog(p: {
   settings: Settings;
@@ -105,6 +106,7 @@ export function SettingsDialog(p: {
     ["look", "Darstellung"],
     ["notify", "Benachrichtigungen"],
     ["general", "Allgemein"],
+    ["identities", "Identitäten"],
   ];
 
   return (
@@ -349,6 +351,10 @@ export function SettingsDialog(p: {
                 Desktop-Benachrichtigung bei Erwähnungen und Anstupsen, wenn das Fenster nicht vorne ist
               </label>
             </>
+          )}
+
+          {section === "identities" && (
+            <IdentitiesSection onDefaultChanged={(id) => set("default_identity", id)} />
           )}
 
           {section === "general" && (

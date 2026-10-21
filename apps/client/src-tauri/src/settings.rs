@@ -28,6 +28,9 @@ pub struct Bookmark {
     /// Folder in the favorites list; `None` for the top level.
     #[serde(default)]
     pub folder: Option<String>,
+    /// Identity to connect with; `None` for the default one.
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +74,8 @@ pub struct Settings {
     pub font_scale: f32,
     /// Desktop notifications for mentions and pokes while the window isn't in front.
     pub desktop_notifications: bool,
+    /// Identity used unless a favorite names another one.
+    pub default_identity: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -126,6 +131,7 @@ impl Default for Settings {
             chat_layout: "side".into(),
             font_scale: 1.0,
             desktop_notifications: true,
+            default_identity: "standard".into(),
         }
     }
 }

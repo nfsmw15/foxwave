@@ -2,6 +2,7 @@
 //! server state to the web UI through events.
 
 mod files;
+mod identities;
 mod settings;
 mod tray;
 
@@ -15,7 +16,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use voicechat_audio::{AudioEngine, FLAG_END};
 use voicechat_client_core::protocol::*;
-use voicechat_client_core::{connect, fetch_fingerprint, invite_link, parse_invite_link, ConnectError, Event, Identity, InviteLink, Session};
+use voicechat_client_core::{connect, fetch_fingerprint, invite_link, parse_invite_link, ConnectError, Event, InviteLink, Session};
 
 use settings::{load_json, save_json, Settings, TransmitMode};
 
@@ -225,6 +226,8 @@ struct Bootstrap {
 }
 
 struct Active {
+    /// Identity this connection uses.
+    identity: String,
     server_version: String,
     channel_groups: BTreeMap<GroupId, GroupInfo>,
     default_channel_group: GroupId,
@@ -448,7 +451,7 @@ fn speaker_key(tab: TabId, client: ClientId) -> u32 {
 
 pub struct App {
     handle: AppHandle,
-    identity: Identity,
+    identities: Mutex<identities::Identities>,
     dir: PathBuf,
     settings: Mutex<Settings>,
     /// Pinned certificate fingerprints by server address.
@@ -491,6 +494,8 @@ pub struct App {
 /// What's needed to reconnect after the connection drops.
 #[derive(Clone)]
 struct Resume {
+    /// Identity the tab is connected with.
+    identity: String,
     address: String,
     nickname: String,
     password: Option<String>,
@@ -588,12 +593,12 @@ impl App {
     fn new(handle: AppHandle) -> anyhow::Result<Self> {
         let dir = handle.path().app_config_dir()?;
         std::fs::create_dir_all(&dir)?;
-        let identity = Identity::load_or_create(&dir.join("identity.key"))?;
+        let identities = identities::Identities::load(&dir)?;
         let settings: Settings = load_json(&dir.join("settings.json"));
         let known_servers = load_json(&dir.join("known_servers.json"));
         Ok(Self {
             handle,
-            identity,
+            identities: Mutex::new(identities),
             dir,
             settings: Mutex::new(settings),
             known_servers: Mutex::new(known_servers),
@@ -868,7 +873,12 @@ impl App {
         password: Option<String>,
         fingerprint: Option<String>,
         invite: Option<String>,
+        identity: Option<String>,
     ) -> Result<(), String> {
+        // The favorite's identity, else the default one.
+        let identity = identity
+            .filter(|id| self.identities.lock().unwrap().exists(id))
+            .unwrap_or_else(|| self.settings.lock().unwrap().default_identity.clone());
         {
             let mut tabs = self.tabs.lock().unwrap();
             let t = tabs.get_mut(&tab).ok_or("Tab existiert nicht")?;
@@ -890,7 +900,7 @@ impl App {
             return Err(format!("NEW_SERVER:{seen}"));
         }
         if let Err(f) = self
-            .connect_inner(tab, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
+            .connect_inner(tab, &identity, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
         {
             self.log_connection(&format!("Verbinden mit {address} fehlgeschlagen: {}", f.message));
@@ -899,6 +909,7 @@ impl App {
         self.log_connection(&format!("Verbunden mit {address}"));
         if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
             t.resume = Some(Resume {
+                identity,
                 address,
                 nickname,
                 password,
@@ -912,9 +923,11 @@ impl App {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_inner(
         self: &Arc<Self>,
         tab: TabId,
+        identity_id: &str,
         address: String,
         nickname: String,
         password: Option<String>,
@@ -925,19 +938,23 @@ impl App {
         let known = self.known_servers.lock().unwrap().get(&key).cloned();
         let newly_pinned = known.is_none();
         let pinned = known.or(link_fingerprint);
-        let counter_before = self.identity.counter();
+        let identity = self.identities.lock().unwrap().get(identity_id).map_err(|e| ConnectFailure {
+            message: format!("{e:#}"),
+            fatal: true,
+        })?;
+        let counter_before = identity.counter();
         let result = connect(
             &address,
             &nickname,
-            &self.identity,
+            &identity,
             pinned.as_deref(),
             password.as_deref(),
             invite.as_deref(),
         )
         .await;
         // The server may have made us raise our identity's security level.
-        if self.identity.counter() != counter_before {
-            if let Err(e) = self.identity.save(&self.dir.join("identity.key")) {
+        if identity.counter() != counter_before {
+            if let Err(e) = self.identities.lock().unwrap().save(identity_id, &identity) {
                 tracing::warn!("saving identity: {e:#}");
             }
         }
@@ -988,6 +1005,7 @@ impl App {
                     t.kicked = false;
                     t.connected_since = Some(Instant::now());
                     t.active = Some(Active {
+                        identity: identity_id.to_string(),
                         server_version: w.server_version.clone(),
                         channel_groups: w.channel_groups.iter().map(|g| (g.id, g.clone())).collect(),
                         default_channel_group: w.default_channel_group,
@@ -1057,6 +1075,13 @@ impl App {
         self.set_connection(tab, ConnectionState::Disconnected);
     }
 
+    /// True if a tab is connected (or reconnecting) with this identity.
+    fn identity_in_use(&self, id: &str) -> bool {
+        self.tabs.lock().unwrap().values().any(|t| {
+            t.active.as_ref().is_some_and(|a| a.identity == id) || t.resume.as_ref().is_some_and(|r| r.identity == id)
+        })
+    }
+
     fn disconnect_all(&self) {
         let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
         for tab in ids {
@@ -1120,6 +1145,7 @@ impl App {
             match self
                 .connect_inner(
                     tab,
+                    &resume.identity,
                     resume.address.clone(),
                     resume.nickname.clone(),
                     resume.password.clone(),
@@ -1872,7 +1898,11 @@ fn bootstrap(app: AppState) -> Bootstrap {
     let tabs = app.tabs_event();
     Bootstrap {
         settings: app.settings.lock().unwrap().clone(),
-        uid: app.identity.uid(),
+        uid: {
+            let default = app.settings.lock().unwrap().default_identity.clone();
+            let mut ids = app.identities.lock().unwrap();
+            ids.get(&default).or_else(|_| ids.get(identities::STANDARD)).map(|i| i.uid()).unwrap_or_default()
+        },
         snapshot: app.snapshot(tabs.focused),
         tabs,
     }
@@ -1908,10 +1938,11 @@ async fn connect_server(
     fingerprint: Option<String>,
     invite: Option<String>,
     new_tab: bool,
+    identity: Option<String>,
 ) -> Result<(), String> {
     let app = app.inner().clone();
     let tab = if new_tab { app.new_tab()? } else { app.focused() };
-    let result = app.connect(tab, address, nickname, password, fingerprint, invite).await;
+    let result = app.connect(tab, address, nickname, password, fingerprint, invite, identity).await;
     if result.is_err() && new_tab && app.with_active(tab, |_| ()).is_none() {
         // Don't leave an empty tab behind for a failed attempt.
         app.close_tab(tab);
@@ -2406,6 +2437,14 @@ pub fn run() {
             close_tab,
             tab_snapshot,
             open_window,
+            identities::list_identities,
+            identities::create_identity,
+            identities::rename_identity,
+            identities::delete_identity,
+            identities::set_default_identity,
+            identities::export_identity_file,
+            identities::pick_identity_file,
+            identities::import_identity_file,
             close_window,
             show_window,
             parse_link,

@@ -1,5 +1,14 @@
-import { useState } from "react";
-import { api, errorText, FINGERPRINT_MISMATCH, NEW_SERVER, type Bookmark, type InviteLink, type Settings } from "./api";
+import { useEffect, useState } from "react";
+import {
+  api,
+  errorText,
+  FINGERPRINT_MISMATCH,
+  NEW_SERVER,
+  type Bookmark,
+  type IdentityView,
+  type InviteLink,
+  type Settings,
+} from "./api";
 import { Modal } from "./Dialogs";
 
 const isLink = (text: string) => text.trim().toLowerCase().startsWith("voicechat://");
@@ -26,6 +35,11 @@ export function ConnectDialog(p: {
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
   const [newTab, setNewTab] = useState(p.currentConnected);
+  const [identities, setIdentities] = useState<IdentityView[]>([]);
+  const [identity, setIdentity] = useState<string>(p.bookmark?.bookmark.identity ?? "");
+  useEffect(() => {
+    api.listIdentities().then(setIdentities, () => {});
+  }, []);
   const [unknown, setUnknown] = useState<string | null>(p.bookmark?.fingerprint ?? null);
   const [link, setLink] = useState<InviteLink | null>(p.link);
 
@@ -54,7 +68,7 @@ export function ConnectDialog(p: {
     setMismatch(null);
     setUnknown(null);
     try {
-      await api.connect(address, nickname, password || null, activeLink, newTab);
+      await api.connect(address, nickname, password || null, activeLink, newTab, identity || null);
       p.onConnected(p.settings.bookmarks.find((b) => b.address === address) ?? null);
     } catch (e) {
       const text = errorText(e);
@@ -78,7 +92,7 @@ export function ConnectDialog(p: {
       ...p.settings,
       bookmarks: [
         ...p.settings.bookmarks.filter((b) => b.address !== address),
-        { name: address, address, nickname, password: null, default_channel: null },
+        { name: address, address, nickname, password: null, default_channel: null, identity: identity || null },
       ],
     });
 
@@ -99,6 +113,7 @@ export function ConnectDialog(p: {
                   setAddress(b.address);
                   setNickname(b.nickname || nickname);
                   setPassword(b.password ?? "");
+                  setIdentity(b.identity ?? "");
                 }}
               >
                 {b.name}
@@ -144,6 +159,19 @@ export function ConnectDialog(p: {
           onKeyDown={(e) => e.key === "Enter" && valid && !busy && connect()}
         />
       </label>
+      {identities.length > 1 && (
+        <label>
+          Identität
+          <select value={identity} onChange={(e) => setIdentity(e.target.value)}>
+            <option value="">Standard ({identities.find((i) => i.is_default)?.name ?? "…"})</option>
+            {identities.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {p.currentConnected && (
         <label className="check">
           <input type="checkbox" checked={newTab} onChange={(e) => setNewTab(e.target.checked)} />

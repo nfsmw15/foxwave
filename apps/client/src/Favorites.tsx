@@ -1,5 +1,6 @@
 // Favorites (bookmarks): quick connect menu and management dialog.
-import { useState, type DragEvent } from "react";
+import { useEffect, useState, type DragEvent } from "react";
+import { api, type IdentityView } from "./api";
 import type { Bookmark, ChannelInfo, Settings } from "./api";
 import { Modal } from "./Dialogs";
 
@@ -47,6 +48,10 @@ export function FavoritesDialog(p: {
   const [dragged, setDragged] = useState<Dragged | null>(null);
   const [hint, setHint] = useState<{ key: string; where: "before" | "after" | "into" } | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [identities, setIdentities] = useState<IdentityView[]>([]);
+  useEffect(() => {
+    api.listIdentities().then(setIdentities, () => {});
+  }, []);
 
   const current = selection?.kind === "bookmark" ? list[selection.index] : null;
   const folderOf = (b: Bookmark) => b.folder?.trim() || null;
@@ -264,6 +269,17 @@ export function FavoritesDialog(p: {
                 />
               </label>
             </div>
+            <label>
+              Identität (wer du auf diesem Server bist)
+              <select value={current.identity ?? ""} onChange={(e) => update({ identity: e.target.value || null })}>
+                <option value="">Standard ({identities.find((i) => i.is_default)?.name ?? "…"})</option>
+                {identities.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.name}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label>
               Standardkanal (nach dem Verbinden betreten)
               <input

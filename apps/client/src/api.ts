@@ -362,6 +362,8 @@ export interface Bookmark {
   default_channel?: string | null;
   /** Folder in the favorites list; null for the top level. */
   folder?: string | null;
+  /** Identity to connect with; null = the default one. */
+  identity?: string | null;
 }
 
 export interface Settings {
@@ -395,6 +397,16 @@ export interface Settings {
   chat_layout: "side" | "bottom";
   font_scale: number;
   desktop_notifications: boolean;
+  /** Identity used unless a favorite names another one. */
+  default_identity: string;
+}
+
+export interface IdentityView {
+  id: string;
+  name: string;
+  uid: string;
+  security_level: number;
+  is_default: boolean;
 }
 
 export type WindowKind =
@@ -577,6 +589,7 @@ export const api = {
     password: string | null,
     link: { fingerprint: string | null; invite: string | null } | null = null,
     newTab = false,
+    identity: string | null = null,
   ) =>
     invoke<void>("connect_server", {
       address,
@@ -585,7 +598,18 @@ export const api = {
       fingerprint: link?.fingerprint ?? null,
       invite: link?.invite ?? null,
       newTab,
+      identity,
     }),
+  listIdentities: () => invoke<IdentityView[]>("list_identities"),
+  createIdentity: (name: string) => invoke<string>("create_identity", { name }),
+  renameIdentity: (id: string, name: string) => invoke<void>("rename_identity", { id, name }),
+  deleteIdentity: (id: string) => invoke<void>("delete_identity", { id }),
+  setDefaultIdentity: (id: string) => invoke<void>("set_default_identity", { id }),
+  /** False if the user cancelled the save dialog. */
+  exportIdentity: (id: string, password: string | null) => invoke<boolean>("export_identity_file", { id, password }),
+  pickIdentityFile: () => invoke<string | null>("pick_identity_file"),
+  /** Fails with "PASSWORD_NEEDED" or "WRONG_PASSWORD" for protected files. */
+  importIdentity: (path: string, password: string | null) => invoke<string>("import_identity_file", { path, password }),
   parseLink: (text: string) => invoke<InviteLink | null>("parse_link", { text }),
   takeInviteLink: () => invoke<string | null>("take_invite_link"),
   makeInviteLink: (token: string | null) => invoke<string>("make_invite_link", { token }),

@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 sha2.workspace = true
 hex.workspace = true
+rand.workspace = true
 base64 = "0.22"
 
 tauri-plugin-opener = "2"

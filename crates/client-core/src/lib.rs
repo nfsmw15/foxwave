@@ -128,6 +128,8 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)
 }
 
+pub mod backup;
+
 pub use quinn::RecvStream;
 
 /// Events waiting for the application.

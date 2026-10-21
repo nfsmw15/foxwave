@@ -624,7 +624,7 @@ export default function App() {
     setDialog(null);
     try {
       // A connected tab stays; the favorite opens next to it.
-      await api.connect(b.address, b.nickname, b.password ?? null, null, snap.connected);
+      await api.connect(b.address, b.nickname, b.password ?? null, null, snap.connected, b.identity ?? null);
       afterConnect(b);
     } catch (e) {
       const text = errorText(e);
