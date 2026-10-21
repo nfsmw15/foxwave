@@ -76,6 +76,8 @@ pub struct Settings {
     pub desktop_notifications: bool,
     /// Identity used unless a favorite names another one.
     pub default_identity: String,
+    /// While connected, a favorite opens in a new tab (else it replaces the current server).
+    pub favorites_new_tab: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -132,6 +134,7 @@ impl Default for Settings {
             font_scale: 1.0,
             desktop_notifications: true,
             default_identity: "standard".into(),
+            favorites_new_tab: true,
         }
     }
 }

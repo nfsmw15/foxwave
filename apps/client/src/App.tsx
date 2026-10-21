@@ -623,8 +623,10 @@ export default function App() {
   const connectBookmark = async (b: Bookmark) => {
     setDialog(null);
     try {
-      // A connected tab stays; the favorite opens next to it.
-      await api.connect(b.address, b.nickname, b.password ?? null, null, snap.connected, b.identity ?? null);
+      // A connected tab stays and the favorite opens next to it, unless the
+      // settings say favorites replace the current server.
+      const newTab = snap.connected && (settings?.favorites_new_tab ?? true);
+      await api.connect(b.address, b.nickname, b.password ?? null, null, newTab, b.identity ?? null);
       afterConnect(b);
     } catch (e) {
       const text = errorText(e);
@@ -971,6 +973,7 @@ export default function App() {
         <ConnectDialog
           key={JSON.stringify([dialog.link, dialog.bookmark?.fingerprint])}
           currentConnected={snap.connected}
+          newTabDefault={dialog.bookmark ? (settings?.favorites_new_tab ?? true) : true}
           link={dialog.link ?? null}
           bookmark={dialog.bookmark}
           settings={settings}

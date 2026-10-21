@@ -18,6 +18,8 @@ export function ConnectDialog(p: {
   link: InviteLink | null;
   /** The tab in front already has a connection (offer a new tab then). */
   currentConnected: boolean;
+  /** Whether "in a new tab" starts ticked (while connected). */
+  newTabDefault?: boolean;
   /** Favorite whose connection needs confirming a new server's fingerprint. */
   bookmark?: { bookmark: Bookmark; fingerprint: string };
   settings: Settings;
@@ -34,7 +36,7 @@ export function ConnectDialog(p: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mismatch, setMismatch] = useState<string | null>(null);
-  const [newTab, setNewTab] = useState(p.currentConnected);
+  const [newTab, setNewTab] = useState(p.currentConnected && (p.newTabDefault ?? true));
   const [identities, setIdentities] = useState<IdentityView[]>([]);
   const [identity, setIdentity] = useState<string>(p.bookmark?.bookmark.identity ?? "");
   useEffect(() => {

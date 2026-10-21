@@ -399,6 +399,8 @@ export interface Settings {
   desktop_notifications: boolean;
   /** Identity used unless a favorite names another one. */
   default_identity: string;
+  /** While connected, favorites open in a new tab (else they replace the current server). */
+  favorites_new_tab: boolean;
 }
 
 export interface IdentityView {

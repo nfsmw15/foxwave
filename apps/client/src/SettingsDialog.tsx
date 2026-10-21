@@ -375,6 +375,14 @@ export function SettingsDialog(p: {
                 />
                 Server in Hintergrund-Tabs weiter hören (gesprochen wird immer nur im Tab vorne)
               </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={s.favorites_new_tab}
+                  onChange={(e) => set("favorites_new_tab", e.target.checked)}
+                />
+                Favoriten in einem neuen Tab öffnen (sonst ersetzen sie den Server im aktuellen Tab)
+              </label>
             </>
           )}
         </div>
