@@ -141,7 +141,7 @@ impl State {
     }
 
     /// Server rights of an identity, online or not.
-    fn server_perms_of_uid(&self, uid: &str) -> Permissions {
+    pub(super) fn server_perms_of_uid(&self, uid: &str) -> Permissions {
         if let Some(s) = self.sessions.values().find(|s| s.info.uid == uid) {
             return self.permissions(s.info.id);
         }

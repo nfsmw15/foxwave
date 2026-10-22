@@ -49,11 +49,13 @@ pub fn default_channel_groups() -> BTreeMap<GroupId, GroupInfo> {
         .union(Permissions::KICK_CLIENTS)
         .union(Permissions::JOIN_WITHOUT_PASSWORD)
         .union(Permissions::GRANT_TALK)
-        .union(Permissions::ASSIGN_CHANNEL_GROUPS);
+        .union(Permissions::ASSIGN_CHANNEL_GROUPS)
+        .union(Permissions::DELETE_MESSAGES);
     let operator = Permissions::MOVE_CLIENTS
         .union(Permissions::KICK_CLIENTS)
         .union(Permissions::JOIN_WITHOUT_PASSWORD)
-        .union(Permissions::GRANT_TALK);
+        .union(Permissions::GRANT_TALK)
+        .union(Permissions::DELETE_MESSAGES);
     [
         (CHANNEL_GROUP_ADMIN, "Kanal-Admin", admin, 50, Icon::Builtin("star".into())),
         (CHANNEL_GROUP_OPERATOR, "Operator", operator, 40, Icon::Builtin("bolt".into())),
@@ -337,7 +339,8 @@ impl Persisted {
             .union(Permissions::JOIN_WITHOUT_PASSWORD)
             .union(Permissions::CREATE_INVITES)
             .union(Permissions::UPLOAD_FILES)
-            .union(Permissions::GRANT_TALK);
+            .union(Permissions::GRANT_TALK)
+            .union(Permissions::DELETE_MESSAGES);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL, 100, Icon::Builtin("crown".into())),

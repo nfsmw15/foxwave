@@ -2,11 +2,12 @@
 
 mod channel_groups;
 mod known_clients;
+mod messages;
 
 pub use known_clients::{KnownClientRecord, KnownClients};
 use serde::{Deserialize, Serialize};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,6 +152,10 @@ pub struct State {
     history: ChatHistory,
     history_bytes: usize,
     history_dirty: bool,
+    /// Next id for a chat message (see `new_message_id`).
+    next_message_id: MessageId,
+    /// Recent messages, for deleting and editing them.
+    recent: VecDeque<messages::RecentMessage>,
     /// Limits from the instance admin for this virtual server.
     quota: VServerQuota,
     icons: HashMap<String, Arc<Vec<u8>>>,
@@ -285,6 +290,8 @@ impl State {
             history: ChatHistory::default(),
             history_bytes: 0,
             history_dirty: false,
+            next_message_id: 0,
+            recent: VecDeque::new(),
             quota: VServerQuota::default(),
             icons,
             icons_dir,
@@ -412,6 +419,7 @@ impl State {
             .sum();
         self.history = history;
         self.trim_history();
+        self.number_history();
     }
 
     /// The history to write, if it changed since last time.
@@ -1063,6 +1071,8 @@ impl State {
             | ClientMsg::CreateInstanceKey
             | ClientMsg::RemoveInstanceAdmin { .. } => deny(ErrorCode::InvalidRequest, "Nicht unterstützt"),
             ClientMsg::SendText { target, text } => self.send_text(id, target, text),
+            ClientMsg::DeleteMessage { id: msg } => self.delete_message(id, msg),
+            ClientMsg::EditMessage { id: msg, text } => self.edit_message(id, msg, text),
             ClientMsg::CreateChannel {
                 parent,
                 name,
@@ -1406,8 +1416,12 @@ impl State {
                 return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf in diesem Kanal nicht schreiben");
             }
         }
+        let msg_id = self.new_message_id();
         let sender = &self.sessions[&id].info;
         let entry = HistoryEntry {
+            id: msg_id,
+            edited: false,
+            removed_by: None,
             from_name: sender.nickname.clone(),
             from_uid: sender.uid.clone(),
             text: text.clone(),
@@ -1420,6 +1434,7 @@ impl State {
             TextTarget::Client(_) => None, // private messages stay with the clients
         };
         let msg = ServerMsg::Text {
+            id: msg_id,
             from: id,
             from_name: sender.nickname.clone(),
             target,
@@ -1445,9 +1460,25 @@ impl State {
                 }
             }
         };
+        let scope = match target {
+            TextTarget::Server => messages::Scope::Server,
+            TextTarget::Channel => messages::Scope::Channel(sender.channel),
+            TextTarget::Client(other) => messages::Scope::Private {
+                from: sender.uid.clone(),
+                to: self.sessions[&other].info.uid.clone(),
+            },
+        };
+        let recent = messages::RecentMessage {
+            id: msg_id,
+            author: sender.uid.clone(),
+            scope,
+            attachment: entry.attachment.as_ref().map(|a| a.id.clone()),
+            removed: false,
+        };
         for r in recipients {
             self.send_to(r, msg.clone());
         }
+        self.remember_message(recent);
         if let Some(channel) = history_target {
             self.record_history(channel, entry);
         }

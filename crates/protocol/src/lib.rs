@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -80,6 +80,8 @@ pub const MAX_TEXT_LEN: usize = 4096;
 pub type ClientId = u32;
 pub type ChannelId = u32;
 pub type GroupId = u32;
+/// Chat messages in the server and channel chat and private messages.
+pub type MessageId = u64;
 
 /// Bit set of server-wide permissions granted by a group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,8 +109,10 @@ impl Permissions {
     pub const GRANT_TALK: Self = Self(1 << 14);
     /// Give others a channel group (in channels where one has this right).
     pub const ASSIGN_CHANNEL_GROUPS: Self = Self(1 << 15);
+    /// Remove other people's chat messages (own ones anyone may delete).
+    pub const DELETE_MESSAGES: Self = Self(1 << 16);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 16) - 1);
+    pub const KNOWN: Self = Self((1 << 17) - 1);
     /// What a channel group can grant: rights that make sense in one
     /// channel (and its subchannels).
     pub const CHANNEL_SCOPED: Self = Self(
@@ -119,7 +123,8 @@ impl Permissions {
             | Self::KICK_CLIENTS.0
             | Self::JOIN_WITHOUT_PASSWORD.0
             | Self::GRANT_TALK.0
-            | Self::ASSIGN_CHANNEL_GROUPS.0,
+            | Self::ASSIGN_CHANNEL_GROUPS.0
+            | Self::DELETE_MESSAGES.0,
     );
     pub const ALL: Self = Self(u64::MAX);
 
@@ -552,6 +557,16 @@ pub enum ClientMsg {
         client: ClientId,
         reason: String,
     },
+    /// Deletes a chat message: one's own always, others' with DELETE_MESSAGES
+    /// (not private messages, and only of people of lower rank).
+    DeleteMessage {
+        id: MessageId,
+    },
+    /// Changes the text of one's own message.
+    EditMessage {
+        id: MessageId,
+        text: String,
+    },
     /// Everyone who has been here, newest first, filtered by name or id.
     /// Requires ASSIGN_GROUPS or BAN_CLIENTS; answered with `KnownClients`.
     ListKnownClients {
@@ -643,6 +658,9 @@ pub enum ClientMsg {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
+    /// 0 only in data written before messages had ids.
+    #[serde(default)]
+    pub id: MessageId,
     pub from_name: String,
     pub from_uid: String,
     pub text: String,
@@ -650,6 +668,12 @@ pub struct HistoryEntry {
     pub time_ms: u64,
     #[serde(default)]
     pub attachment: Option<Attachment>,
+    /// Changed by its author after sending.
+    #[serde(default)]
+    pub edited: bool,
+    /// Removed by a moderator (their name); text and attachment are gone.
+    #[serde(default)]
+    pub removed_by: Option<String>,
 }
 
 /// A file shared in the chat. Fetched with `ClientMsg::Download`.
@@ -1036,6 +1060,7 @@ pub enum ServerMsg {
         reason: LeaveReason,
     },
     Text {
+        id: MessageId,
         from: ClientId,
         from_name: String,
         target: TextTarget,
@@ -1100,6 +1125,17 @@ pub enum ServerMsg {
     KickedFromChannel {
         by: String,
         reason: String,
+    },
+    /// A message was deleted: by its author (`removed_by: None`, it just
+    /// disappears) or by a moderator (shown as removed by them).
+    MessageRemoved {
+        id: MessageId,
+        removed_by: Option<String>,
+    },
+    /// Its author changed a message.
+    MessageEdited {
+        id: MessageId,
+        text: String,
     },
     /// Reply to `ListKnownClients`: one page and the number of matches.
     KnownClients {
@@ -1515,6 +1551,9 @@ mod tests {
     #[test]
     fn history_batch_fits_in_a_frame() {
         let entry = HistoryEntry {
+            id: u64::MAX,
+            edited: true,
+            removed_by: Some("😀".repeat(MAX_NICKNAME_LEN)),
             from_name: "😀".repeat(MAX_NICKNAME_LEN),
             from_uid: "a".repeat(64),
             text: "😀".repeat(MAX_TEXT_LEN),

@@ -91,6 +91,14 @@ impl FileStore {
         evicted
     }
 
+    /// Forgets a file; returns its path for the caller to delete.
+    pub fn remove(&mut self, id: &str) -> Option<PathBuf> {
+        let pos = self.files.iter().position(|f| f.id == id)?;
+        let file = self.files.remove(pos)?;
+        self.total -= file.size;
+        Some(self.path(&file.id))
+    }
+
     /// Drops the oldest files beyond `capacity` (after a quota change).
     pub fn shrink(&mut self, capacity: u64) -> Vec<PathBuf> {
         let mut evicted = Vec::new();

@@ -2854,3 +2854,77 @@ const OLD_SERVER_JSON: &str = r#"{
     "min_security_level": 8, "password": null
   }
 }"#;
+
+/// Sends a message and returns its id (from the copy the sender gets back).
+async fn say(c: &mut Connected, target: TextTarget, text: &str) -> MessageId {
+    c.session.send(ClientMsg::SendText { target, text: text.into() }).unwrap();
+    let ServerMsg::Text { id, .. } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Text { text: t, .. } if t == text)).await
+    else {
+        unreachable!()
+    };
+    id
+}
+
+#[tokio::test]
+async fn own_messages_can_be_edited_and_deleted() {
+    let server = start_server().await;
+    let mut anna = join(&server, "anna").await;
+    let mut bert = join(&server, "bert").await;
+    let first = say(&mut anna, TextTarget::Server, "erste").await;
+    let second = say(&mut anna, TextTarget::Server, "zweite").await;
+    assert!(second > first);
+
+    // Editing: everyone gets the new text, later joiners see it marked.
+    anna.session.send(ClientMsg::EditMessage { id: first, text: "erste (korrigiert)".into() }).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::MessageEdited { id, text } if *id == first && text == "erste (korrigiert)")).await;
+    // Not someone else's.
+    bert.session.send(ClientMsg::EditMessage { id: first, text: "gefälscht".into() }).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    // Normal users can't delete others' messages either.
+    bert.session.send(ClientMsg::DeleteMessage { id: second }).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // Deleting one's own: it just disappears, for everyone and from the history.
+    anna.session.send(ClientMsg::DeleteMessage { id: second }).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::MessageRemoved { id, removed_by: None } if *id == second)).await;
+    let mut carl = join(&server, "carl").await;
+    let h = history(&mut carl, None).await;
+    assert_eq!(h.len(), 1);
+    assert_eq!((h[0].id, h[0].text.as_str(), h[0].edited), (first, "erste (korrigiert)", true));
+}
+
+#[tokio::test]
+async fn moderators_remove_messages_of_lower_ranks_only() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut moddi = join(&server, "moddi").await;
+    let mod_client = moddi.welcome.your_id;
+    admin.session.send(ClientMsg::SetClientGroup { client: mod_client, group: 2 }).unwrap();
+    expect_msg(&mut moddi.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == mod_client && c.group == 2)).await;
+    let mut user = join(&server, "user").await;
+    let lobby = user.welcome.default_channel;
+
+    let rude = say(&mut user, TextTarget::Channel, "unpassend").await;
+    moddi.session.send(ClientMsg::DeleteMessage { id: rude }).unwrap();
+    expect_msg(&mut user.events, |m| {
+        matches!(m, ServerMsg::MessageRemoved { id, removed_by: Some(by) } if *id == rude && by == "moddi")
+    })
+    .await;
+    // The history keeps a note instead of the text; it can't be edited any more.
+    user.session.send(ClientMsg::EditMessage { id: rude, text: "doch nicht".into() }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+    let mut later = join(&server, "later").await;
+    history(&mut later, None).await;
+    let h = history(&mut later, Some(lobby)).await;
+    assert_eq!((h[0].text.as_str(), h[0].removed_by.as_deref()), ("", Some("moddi")));
+
+    // Not the admin's messages, and not private messages.
+    let boss = say(&mut admin, TextTarget::Server, "vom chef").await;
+    moddi.session.send(ClientMsg::DeleteMessage { id: boss }).unwrap();
+    expect_msg(&mut moddi.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    let me = user.welcome.your_id;
+    let private = say(&mut user, TextTarget::Client(me), "notiz").await;
+    moddi.session.send(ClientMsg::DeleteMessage { id: private }).unwrap();
+    expect_msg(&mut moddi.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}

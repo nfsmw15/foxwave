@@ -145,6 +145,7 @@ export interface Perms {
   upload_files: boolean;
   grant_talk: boolean;
   assign_channel_groups: boolean;
+  delete_messages: boolean;
 }
 
 export interface GroupView {
@@ -178,6 +179,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
   { name: "assign_channel_groups", bit: 1 << 15, label: "Kanalgruppen vergeben", description: "Anderen in einem Kanal z. B. Operator oder Kanal-Admin geben" },
   { name: "grant_talk", bit: 1 << 14, label: "Sprecherlaubnis erteilen", description: "Auch wer zu wenig Sprechkraft hat, darf dann im Kanal sprechen" },
+  { name: "delete_messages", bit: 1 << 16, label: "Fremde Nachrichten löschen", description: "Nachrichten von Nutzern mit niedrigerem Rang entfernen (eigene darf jeder löschen)" },
   { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
 ];
@@ -196,6 +198,7 @@ export const CHANNEL_SCOPED = [
   "join_without_password",
   "grant_talk",
   "assign_channel_groups",
+  "delete_messages",
 ];
 
 /** Our rights in a channel (falls back to the server-wide ones). */
@@ -275,6 +278,9 @@ export interface VServerInfo {
 }
 
 export interface HistoryEntry {
+  id: number;
+  edited: boolean;
+  removed_by: string | null;
   from_name: string;
   from_uid: string;
   text: string;
@@ -452,6 +458,8 @@ export type ConnectionState =
   | { state: "disconnected" };
 
 export interface ChatEvent {
+  /** 0 for lines the client makes up itself (and old stored ones). */
+  id: number;
   target: TextTarget;
   from: number;
   from_name: string;
@@ -459,6 +467,9 @@ export interface ChatEvent {
   time_ms: number;
   system: boolean;
   attachment: Attachment | null;
+  edited?: boolean;
+  /** Removed by this moderator: text and attachment are gone. */
+  removed_by?: string | null;
 }
 
 export interface Notice {
@@ -541,6 +552,8 @@ export type ClientMsg =
   | { SetChannelGroup: { channel: number; uid: string; group: number } }
   | { ListChannelGroupMembers: { channel: number } }
   | { KickFromChannel: { client: number; reason: string } }
+  | { DeleteMessage: { id: number } }
+  | { EditMessage: { id: number; text: string } }
   | { SetUserGroup: { uid: string; group: number } }
   | { DeleteGroup: { group: number } }
   | { CreatePrivilegeKey: { group: number; description: string } }
@@ -669,6 +682,8 @@ export interface Handlers {
   vservers: (v: { vservers: VServerInfo[]; settings: InstanceSettings; admins: InstanceAdminInfo[] }) => void;
   instanceKey: (key: string) => void;
   history: (tab: number, h: { channel: number | null; entries: HistoryEntry[] }) => void;
+  messageRemoved: (tab: number, m: { id: number; removed_by: string | null }) => void;
+  messageEdited: (tab: number, m: { id: number; text: string }) => void;
   vserverKey: (k: { id: number; key: string }) => void;
   invites: (list: InviteInfo[]) => void;
   inviteCreated: (token: string) => void;
@@ -683,6 +698,12 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
   const offs = await Promise.all([
     listen<TabPayload<Snapshot>>("snapshot", (e) => h.snapshot?.(e.payload.tab, e.payload.data)),
     listen<TabPayload<ChatEvent>>("chat", (e) => h.chat?.(e.payload.tab, e.payload.data)),
+    listen<TabPayload<{ id: number; removed_by: string | null }>>("message-removed", (e) =>
+      h.messageRemoved?.(e.payload.tab, e.payload.data),
+    ),
+    listen<TabPayload<{ id: number; text: string }>>("message-edited", (e) =>
+      h.messageEdited?.(e.payload.tab, e.payload.data),
+    ),
     listen<TabsEvent>("tabs", (e) => h.tabs?.(e.payload)),
     listen<Settings>("settings", (e) => h.settings?.(e.payload)),
     listen<Notice>("notice", (e) => h.notice?.(e.payload)),

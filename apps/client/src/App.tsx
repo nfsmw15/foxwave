@@ -31,7 +31,7 @@ import { ProfileViewDialog } from "./Profile";
 import { configureSounds, sounds } from "./sounds";
 import { applyAppearance } from "./appearance";
 import { channelPath, findChannelByPath } from "./Favorites";
-import { appendHistory, loadHistory } from "./history";
+import { appendHistory, loadHistory, updateHistory } from "./history";
 
 const EMPTY: Snapshot = {
   connected: false,
@@ -65,6 +65,7 @@ const EMPTY: Snapshot = {
     upload_files: false,
     grant_talk: false,
     assign_channel_groups: false,
+    delete_messages: false,
   },
   can_talk_here: true,
   server_version: "",
@@ -176,6 +177,30 @@ export default function App() {
     [updateTab],
   );
 
+  /** Changes (or with `null` drops) a message wherever the tab shows it,
+   * and in the locally stored private chats. */
+  const changeLine = (tabId: number, id: number, change: (l: ChatLine) => ChatLine | null) => {
+    if (!id) return;
+    const t = tabDataRef.current[tabId] ?? EMPTY_TAB;
+    for (const [key, lines] of Object.entries(t.chats)) {
+      const scope = historyScope(key, t.snap);
+      if (scope && t.snap.address && lines.some((l) => l.id === id)) updateHistory(t.snap.address, scope, id, change);
+    }
+    updateTab(tabId, (tab) => ({
+      ...tab,
+      chats: Object.fromEntries(
+        Object.entries(tab.chats).map(([key, lines]) => [
+          key,
+          lines.flatMap((l) => {
+            if (l.id !== id) return [l];
+            const c = change(l);
+            return c ? [c] : [];
+          }),
+        ]),
+      ),
+    }));
+  };
+
   /** Local history only for private chats (by the peer's identity); server
    * and channel chat history comes from the server. */
   const historyScope = (key: string, s: Snapshot): string | null => {
@@ -244,6 +269,9 @@ export default function App() {
         const myUid = s.clients.find((c) => c.id === s.my_id)?.uid;
         const key = channel === null ? "server" : "channel";
         const lines: ChatLine[] = entries.map((e) => ({
+          id: e.id,
+          edited: e.edited,
+          removed_by: e.removed_by,
           target: channel === null ? "Server" : "Channel",
           from: e.from_uid === myUid ? s.my_id : -1,
           from_name: e.from_name,
@@ -263,6 +291,9 @@ export default function App() {
           },
         }));
       },
+      messageRemoved: (tabId, { id, removed_by }) =>
+        changeLine(tabId, id, (l) => (removed_by === null ? null : { ...l, text: "", attachment: null, removed_by })),
+      messageEdited: (tabId, { id, text }) => changeLine(tabId, id, (l) => ({ ...l, text, edited: true })),
       fileImage: ({ id, url }) => setImages((m) => ({ ...m, [id]: url })),
       uploadProgress: setUpload,
       settings: setSettings,

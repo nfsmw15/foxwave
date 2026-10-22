@@ -270,9 +270,58 @@ input[type="range"] {
   padding: 8px 12px;
 }
 .line {
+  position: relative;
   padding: 2px 0;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+.line:hover {
+  background: var(--hover, rgba(127, 127, 127, 0.08));
+}
+/* Edit and delete appear over the right end of a line while hovering it. */
+.line-actions {
+  display: none;
+  position: absolute;
+  top: 0;
+  right: 0;
+  gap: 2px;
+  padding: 1px 2px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.line:hover .line-actions {
+  display: inline-flex;
+}
+.line-actions button {
+  border: none;
+  background: none;
+  padding: 2px 5px;
+  line-height: 0;
+}
+.line-actions button:hover {
+  background: var(--selected);
+}
+.line-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  color: var(--muted);
+}
+.line .text.removed,
+.line .edited {
+  color: var(--muted);
+  font-style: italic;
+}
+.line .edited {
+  font-size: 12px;
+}
+.line .edit-line {
+  display: inline-block;
+  width: calc(100% - 160px);
+  min-width: 160px;
+  padding: 2px 6px;
 }
 .line .time {
   color: var(--muted);

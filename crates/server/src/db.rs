@@ -29,7 +29,7 @@ use crate::persist::{
 use crate::state::KnownClientRecord;
 
 pub const DB_FILE: &str = "voicechat.db";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -171,6 +171,9 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     body TEXT NOT NULL,
     time_ms INTEGER NOT NULL,
     attachment TEXT,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    edited INTEGER NOT NULL DEFAULT 0,
+    removed_by TEXT,
     PRIMARY KEY (vserver, seq)
 );
 CREATE TABLE IF NOT EXISTS chat_files (
@@ -184,6 +187,28 @@ CREATE TABLE IF NOT EXISTS chat_files (
     PRIMARY KEY (vserver, id)
 );
 ";
+
+/// Brings a database written by an older version up to `SCHEMA_VERSION`.
+fn migrate(conn: &Connection, from: i64) -> anyhow::Result<()> {
+    if from < 2 {
+        // Message ids, edits and moderator removals.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE chat_messages ADD COLUMN msg_id INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE chat_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE chat_messages ADD COLUMN removed_by TEXT;
+             COMMIT;",
+        )?;
+    }
+    if from < SCHEMA_VERSION {
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE name = 'schema_version'",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        tracing::info!("database updated from schema {from} to {SCHEMA_VERSION}");
+    }
+    Ok(())
+}
 
 /// A table synchronised row by row; the first `keys` columns are its key.
 struct Table {
@@ -265,7 +290,19 @@ const KNOWN_CLIENTS: Table = Table {
 };
 const CHAT_MESSAGES: Table = Table {
     name: "chat_messages",
-    cols: &["vserver", "seq", "channel", "from_name", "from_uid", "body", "time_ms", "attachment"],
+    cols: &[
+        "vserver",
+        "seq",
+        "channel",
+        "from_name",
+        "from_uid",
+        "body",
+        "time_ms",
+        "attachment",
+        "msg_id",
+        "edited",
+        "removed_by",
+    ],
     keys: 2,
 };
 const CHAT_FILES: Table = Table {
@@ -580,7 +617,7 @@ impl Store {
                     [SCHEMA_VERSION.to_string()],
                 )?;
             }
-            Some(Ok(v)) if v <= SCHEMA_VERSION => {}
+            Some(Ok(v)) if v <= SCHEMA_VERSION => migrate(&conn, v)?,
             Some(v) => anyhow::bail!(
                 "{} stammt von einer neueren Server-Version (Schema {v:?}); bitte den Server aktualisieren",
                 path.display()
@@ -594,6 +631,11 @@ impl Store {
                 instance: None,
             }),
         })
+    }
+
+    #[cfg(test)]
+    fn conn_for_test(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.lock()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -702,8 +744,8 @@ impl Store {
         let inner = self.lock();
         let mut history = ChatHistory::default();
         let mut stmt = inner.conn.prepare(
-            "SELECT channel, from_name, from_uid, body, time_ms, attachment FROM chat_messages
-             WHERE vserver = ?1 ORDER BY seq",
+            "SELECT channel, from_name, from_uid, body, time_ms, attachment, msg_id, edited, removed_by
+             FROM chat_messages WHERE vserver = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map([vs], |r| {
             Ok((
@@ -714,6 +756,9 @@ impl Store {
                     text: r.get(3)?,
                     time_ms: r.get(4)?,
                     attachment: parse_opt(r.get(5)?)?,
+                    id: r.get::<_, i64>(6)? as u64,
+                    edited: r.get(7)?,
+                    removed_by: r.get(8)?,
                 },
             ))
         })?;
@@ -848,6 +893,9 @@ fn history_rows(vs: u32, history: &ChatHistory) -> Vec<Row> {
                 text(&e.text),
                 int(e.time_ms),
                 opt_json(e.attachment.as_ref()),
+                Value::Integer(e.id as i64),
+                int(e.edited),
+                opt_text(e.removed_by.as_deref()),
             ]
         })
         .collect()
@@ -1075,9 +1123,42 @@ mod tests {
     }
 
     #[test]
+    fn schema_1_is_upgraded() {
+        let dir = std::env::temp_dir().join(format!("voicechat-db-{}", hex::encode(rand::random::<[u8; 6]>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DB_FILE);
+        {
+            // The chat table as version 0.21.0 created it.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');
+                 CREATE TABLE chat_messages (vserver INTEGER NOT NULL, seq INTEGER NOT NULL, channel INTEGER,
+                     from_name TEXT NOT NULL, from_uid TEXT NOT NULL, body TEXT NOT NULL, time_ms INTEGER NOT NULL,
+                     attachment TEXT, PRIMARY KEY (vserver, seq));
+                 INSERT INTO chat_messages VALUES (1, 0, NULL, 'a', 'u', 'hallo', 5, NULL);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let h = store.load_history(1).unwrap();
+        assert_eq!((h.server[0].text.as_str(), h.server[0].id), ("hallo", 0));
+        let version: String = store
+            .conn_for_test()
+            .conn
+            .query_row("SELECT value FROM meta WHERE name = 'schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn history_keeps_order_per_channel() {
         let (store, dir) = temp_db();
         let entry = |t: u64| HistoryEntry {
+            id: t * 10,
+            edited: t == 4,
+            removed_by: None,
             from_name: "a".into(),
             from_uid: "u".into(),
             text: format!("m{t}"),
@@ -1091,6 +1172,7 @@ mod tests {
         let back = store.load_history(1).unwrap();
         assert_eq!(back.server.iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![1, 4]);
         assert_eq!(back.channels[&3].iter().map(|e| e.time_ms).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(back.server[1].edited && back.server[1].id == 40);
         assert!(store.load_history(2).unwrap().server.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -31,3 +31,21 @@ export function appendHistory(address: string, scope: string, line: ChatEvent) {
     // Storage full or unavailable: history is a convenience only.
   }
 }
+
+/** Changes or (with `null` from `change`) drops the stored line with this id. */
+export function updateHistory(address: string, scope: string, id: number, change: (l: ChatEvent) => ChatEvent | null) {
+  try {
+    const key = storageKey(address, scope);
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const lines: ChatEvent[] = JSON.parse(raw);
+    const next = lines.flatMap((l) => {
+      if (l.id !== id) return [l];
+      const c = change(l);
+      return c ? [c] : [];
+    });
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Storage full or unavailable: history is a convenience only.
+  }
+}

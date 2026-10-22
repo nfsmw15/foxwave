@@ -40,7 +40,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 16] = [
+const PERMISSION_NAMES: [(Permissions, &str); 17] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -56,6 +56,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 16] = [
     (Permissions::UPLOAD_FILES, "upload_files"),
     (Permissions::GRANT_TALK, "grant_talk"),
     (Permissions::ASSIGN_CHANNEL_GROUPS, "assign_channel_groups"),
+    (Permissions::DELETE_MESSAGES, "delete_messages"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -77,6 +78,7 @@ struct PermView {
     upload_files: bool,
     grant_talk: bool,
     assign_channel_groups: bool,
+    delete_messages: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -98,6 +100,7 @@ impl From<Permissions> for PermView {
             upload_files: p.contains(Permissions::UPLOAD_FILES),
             grant_talk: p.contains(Permissions::GRANT_TALK),
             assign_channel_groups: p.contains(Permissions::ASSIGN_CHANNEL_GROUPS),
+            delete_messages: p.contains(Permissions::DELETE_MESSAGES),
         }
     }
 }
@@ -132,6 +135,8 @@ struct Snapshot {
 
 #[derive(Clone, Serialize)]
 struct ChatEvent {
+    /// 0 for lines the client makes up itself.
+    id: MessageId,
     target: TextTarget,
     from: ClientId,
     from_name: String,
@@ -139,6 +144,18 @@ struct ChatEvent {
     time_ms: u64,
     system: bool,
     attachment: Option<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+struct MessageRemovedEvent {
+    id: MessageId,
+    removed_by: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct MessageEditedEvent {
+    id: MessageId,
+    text: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -684,6 +701,7 @@ impl App {
             tab,
             "chat",
             ChatEvent {
+                id: 0,
                 target: TextTarget::Server,
                 from: 0,
                 from_name: String::new(),
@@ -1343,6 +1361,7 @@ impl App {
                 self.speaking.lock().unwrap().remove(&(tab, id));
             }
             ServerMsg::Text {
+                id,
                 from,
                 from_name,
                 target,
@@ -1361,6 +1380,7 @@ impl App {
                     tab,
                     "chat",
                     ChatEvent {
+                        id,
                         target,
                         from,
                         from_name,
@@ -1370,6 +1390,14 @@ impl App {
                         attachment,
                     },
                 );
+            }
+            ServerMsg::MessageRemoved { id, removed_by } => {
+                changed = false;
+                self.emit_tab(tab, "message-removed", MessageRemovedEvent { id, removed_by });
+            }
+            ServerMsg::MessageEdited { id, text } => {
+                changed = false;
+                self.emit_tab(tab, "message-edited", MessageEditedEvent { id, text });
             }
             ServerMsg::UploadReady { upload } => {
                 changed = false;

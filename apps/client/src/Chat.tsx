@@ -4,6 +4,7 @@ import {
   api,
   channelLabel,
   errorText,
+  permsIn,
   MAX_INLINE_IMAGE,
   type Attachment,
   type ChatEvent,
@@ -166,8 +167,12 @@ function renderText(text: string, nicknames: string[]) {
   return parts;
 }
 
+/** Changing or deleting a message right in its line. */
+type LineAction = { kind: "edit"; id: number; text: string } | { kind: "confirm"; id: number };
+
 export function Chat(p: Props) {
   const [draft, setDraft] = useState("");
+  const [action, setAction] = useState<LineAction | null>(null);
   const [viewer, setViewer] = useState<{ a: Attachment; url: string } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [suggestIndex, setSuggestIndex] = useState(0);
@@ -222,6 +227,29 @@ export function Chat(p: Props) {
       .send({ SendText: { target: targetOf(p.tab), text } })
       .then(() => setDraft(""))
       .catch((e) => p.onError(errorText(e)));
+  };
+
+  // Others' messages may go with the right for this chat (never private ones).
+  const myChannel = p.clientsById.get(p.snap.my_id)?.channel;
+  const canModerate =
+    p.snap.connected &&
+    (p.tab === "server"
+      ? p.snap.perms.delete_messages
+      : p.tab === "channel" && myChannel !== undefined && permsIn(p.snap, myChannel).delete_messages);
+  const remove = (id: number) => {
+    setAction(null);
+    api.send({ DeleteMessage: { id } }).catch((e) => p.onError(errorText(e)));
+  };
+  const saveEdit = (id: number, text: string, before: string) => {
+    setAction(null);
+    const t = text.trim();
+    if (!t || t === before) return;
+    api.send({ EditMessage: { id, text: t } }).catch((e) => p.onError(errorText(e)));
+  };
+  /** Up arrow in an empty input edits one's last message (as in Discord). */
+  const editLast = () => {
+    const last = [...lines].reverse().find((l) => !l.system && l.id && l.from === p.snap.my_id);
+    if (last && !last.attachment && !last.removed_by) setAction({ kind: "edit", id: last.id, text: last.text });
   };
 
   const peerOffline = p.tab.startsWith("pm:") && !p.clientsById.has(Number(p.tab.slice(3)));
@@ -281,33 +309,90 @@ export function Chat(p: Props) {
         ))}
       </div>
       <div className="lines" ref={listRef}>
-        {lines.map((l, i) => (
-          <div
-            key={i}
-            className={`line${l.system ? " system" : ""}${l.old ? " old" : ""}${
-              !l.system && l.from !== p.snap.my_id && mentions(l.text, myNickname) ? " mention" : ""
-            }`}
-          >
-            <span className="time">{time(l.time_ms)}</span>
-            {!l.system && (
-              <span className="chat-avatar">
-                <AvatarView id={p.clientsById.get(l.from)?.avatar ?? null} name={l.from_name} size={18} />
-              </span>
-            )}
-            {!l.system && <span className={l.from === p.snap.my_id ? "author me" : "author"}>{l.from_name}:</span>}
-            <span className="text">
-              {l.system ? l.text : renderText(l.text, nicknames)}
-              {l.attachment && (
-                <AttachmentView
-                  a={l.attachment}
-                  url={p.images[l.attachment.id]}
-                  onOpen={(a, url) => setViewer({ a, url })}
-                  onError={p.onError}
-                />
+        {lines.map((l, i) => {
+          const own = !l.system && l.from === p.snap.my_id;
+          const live = !l.system && !!l.id && p.snap.connected;
+          const canEdit = live && own && !l.attachment && !l.removed_by;
+          const canDelete = live && (own || (canModerate && !l.removed_by));
+          const editing = action?.kind === "edit" && action.id === l.id && live ? action : null;
+          const confirming = action?.kind === "confirm" && action.id === l.id && live;
+          return (
+            <div
+              key={l.id ? `m${l.id}` : `i${i}`}
+              className={`line${l.system ? " system" : ""}${l.old ? " old" : ""}${
+                !l.system && l.from !== p.snap.my_id && mentions(l.text, myNickname) ? " mention" : ""
+              }`}
+            >
+              <span className="time">{time(l.time_ms)}</span>
+              {!l.system && (
+                <span className="chat-avatar">
+                  <AvatarView id={p.clientsById.get(l.from)?.avatar ?? null} name={l.from_name} size={18} />
+                </span>
               )}
-            </span>
-          </div>
-        ))}
+              {!l.system && <span className={own ? "author me" : "author"}>{l.from_name}:</span>}
+              {editing ? (
+                <input
+                  className="edit-line"
+                  autoFocus
+                  maxLength={4096}
+                  value={editing.text}
+                  onChange={(e) => setAction({ ...editing, text: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") saveEdit(l.id, editing.text, l.text);
+                    if (e.key === "Escape") setAction(null);
+                  }}
+                  onBlur={() => setAction(null)}
+                  title="Enter speichert, Esc bricht ab"
+                />
+              ) : l.removed_by ? (
+                <span className="text removed">Nachricht von {l.removed_by} entfernt</span>
+              ) : (
+                <span className="text">
+                  {l.system ? l.text : renderText(l.text, nicknames)}
+                  {l.edited && <span className="edited"> (bearbeitet)</span>}
+                  {l.attachment && (
+                    <AttachmentView
+                      a={l.attachment}
+                      url={p.images[l.attachment.id]}
+                      onOpen={(a, url) => setViewer({ a, url })}
+                      onError={p.onError}
+                    />
+                  )}
+                </span>
+              )}
+              {confirming ? (
+                <span className="line-confirm">
+                  {own ? "Löschen?" : "Für alle entfernen?"}
+                  <button className="small danger" autoFocus onClick={() => remove(l.id)}>
+                    Ja
+                  </button>
+                  <button className="small" onClick={() => setAction(null)}>
+                    Nein
+                  </button>
+                </span>
+              ) : (
+                !editing &&
+                (canEdit || canDelete) && (
+                  <span className="line-actions">
+                    {canEdit && (
+                      <button title="Bearbeiten" onClick={() => setAction({ kind: "edit", id: l.id, text: l.text })}>
+                        <StatusIcon name="edit" title="Bearbeiten" size={13} />
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
+                        title={own ? "Löschen (Umschalt: ohne Rückfrage)" : "Entfernen (Umschalt: ohne Rückfrage)"}
+                        onClick={(e) => (e.shiftKey ? remove(l.id) : setAction({ kind: "confirm", id: l.id }))}
+                      >
+                        <StatusIcon name="trash" title="Löschen" size={13} />
+                      </button>
+                    )}
+                  </span>
+                )
+              )}
+            </div>
+          );
+        })}
       </div>
       {p.upload && !p.upload.done && (
         <div className="upload-progress" title={p.upload.name}>
@@ -396,6 +481,10 @@ export function Chat(p: Props) {
               }
             }
             if (e.key === "Enter") send();
+            if (e.key === "ArrowUp" && !draft) {
+              e.preventDefault();
+              editLast();
+            }
           }}
         />
         <button onClick={send} disabled={!draft.trim() || !p.snap.connected}>
