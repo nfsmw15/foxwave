@@ -42,6 +42,7 @@ const EMPTY: Snapshot = {
   description: "",
   max_clients: 0,
   has_password: false,
+  channel_files: false,
   server_icon: "Default",
   my_id: 0,
   default_channel: 0,
@@ -67,6 +68,9 @@ const EMPTY: Snapshot = {
     assign_channel_groups: false,
     delete_messages: false,
     create_temporary_channel: false,
+    browse_files: false,
+    upload_channel_files: false,
+    manage_files: false,
   },
   can_talk_here: true,
   server_version: "",
@@ -413,6 +417,8 @@ export default function App() {
       });
     // Rights in this channel: server group plus channel group.
     const here = permsIn(snap, ch.id);
+    if (snap.channel_files && here.browse_files)
+      items.push({ label: "Dateien …", action: () => openWindow("files", { channel: ch.id }) });
     if (here.create_channel || here.create_temporary_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     if (here.edit_channel)

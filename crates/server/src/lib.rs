@@ -1,6 +1,7 @@
 //! Voice chat server: channels, groups with permissions, text chat and
 //! voice forwarding over QUIC.
 
+mod channel_files;
 pub mod config_file;
 mod db;
 mod files;
@@ -68,6 +69,29 @@ pub struct Config {
     /// Days the last address stays in the client database (0: none stored,
     /// `None`: until the next visit replaces it).
     pub keep_ip_days: Option<u32>,
+    pub channel_files: ChannelFilesConfig,
+}
+
+/// The operator's limits for files in channels (see `server.toml`).
+#[derive(Clone, Debug)]
+pub struct ChannelFilesConfig {
+    pub enabled: bool,
+    /// `None`: `channel-files` in the data directory.
+    pub dir: Option<PathBuf>,
+    /// For all virtual servers together.
+    pub max_total_bytes: Option<u64>,
+    pub max_file_bytes: Option<u64>,
+}
+
+impl Default for ChannelFilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            max_total_bytes: None,
+            max_file_bytes: None,
+        }
+    }
 }
 
 /// One virtual server: its own channels, groups, bans, settings and icons.
@@ -80,6 +104,8 @@ struct VServer {
 struct Shared {
     data_dir: PathBuf,
     store: Arc<Store>,
+    /// Bytes in channel files across all virtual servers.
+    files_total: Arc<std::sync::atomic::AtomicU64>,
     /// Writes the instance data (virtual servers, instance admins).
     instance_writer: Persister,
     /// Lock order: `instance`, then `vservers`, then a vserver's `state`.
@@ -158,6 +184,7 @@ fn initial_settings(name: &str, defaults: &Config, quota: VServerQuota) -> Store
             .map(|p| ServerPassword::new(&p)),
         icon: Icon::Default,
         chat_history: true,
+        channel_files: true,
     }
 }
 
@@ -170,6 +197,7 @@ fn open_vserver(
     defaults: &Config,
     quota: VServerQuota,
     reset_settings: bool,
+    files_total: &Arc<std::sync::atomic::AtomicU64>,
 ) -> anyhow::Result<(Arc<VServer>, Option<String>)> {
     std::fs::create_dir_all(dir)?;
     let mut db = match store.load_vserver(id)? {
@@ -191,6 +219,17 @@ fn open_vserver(
     state.set_quota(quota);
     state.set_files(files::FileStore::open(dir.join("files"), store.load_chat_files(id)?)?);
     state.set_known_clients(state::KnownClients::new(store.load_known(id)?, defaults.keep_ip_days));
+    let channels = state.db.channels.keys().copied().collect();
+    let files_dir = defaults
+        .channel_files
+        .dir
+        .clone()
+        .unwrap_or_else(|| defaults.data_dir.join("channel-files"))
+        .join(id.to_string());
+    let channel_files = channel_files::ChannelFileStore::open(files_dir, store.load_channel_files(id)?, &channels, files_total.clone())
+        .context("opening channel file storage")?;
+    persister.save_channel_files(channel_files.all());
+    state.set_channel_files(channel_files, defaults.channel_files.clone());
     Ok((
         Arc::new(VServer {
             id,
@@ -257,6 +296,11 @@ fn import_json_data(store: &Store, data_dir: &std::path::Path, data: &InstanceDa
         }
         tracing::warn!("importing virtual server {} into the database", entry.id);
         let mut db = Persisted::load_json(&server_json)?;
+        // Channel files came later: everyone may look at and download them,
+        // as on new servers (admins change it in the rights).
+        for g in db.groups.values_mut() {
+            g.permissions = g.permissions.union(Permissions::BROWSE_FILES);
+        }
         if db.settings.is_none() {
             db.settings = Some(initial_settings(&entry.name, defaults, entry.quota));
         }
@@ -346,6 +390,8 @@ impl Server {
 
         let mut vservers = HashMap::new();
         let mut admin_key = None;
+        // Bytes in channel files across all virtual servers.
+        let files_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
         for entry in &data.vservers {
             let is_default = entry.slug.is_empty();
             let (vs, key) = open_vserver(
@@ -356,6 +402,7 @@ impl Server {
                 &config,
                 entry.quota,
                 is_default && config.reset_settings,
+                &files_total,
             )?;
             if is_default {
                 admin_key = key;
@@ -370,6 +417,7 @@ impl Server {
             shared: Arc::new(Shared {
                 data_dir: config.data_dir.clone(),
                 instance_writer: Persister::start(store.clone(), 0)?,
+                files_total,
                 store,
                 instance: Mutex::new(data),
                 vservers: RwLock::new(vservers),
@@ -605,12 +653,12 @@ async fn handle_connection(
                 let ok = verify_password(&shared, hash.clone(), password).await;
                 vs.state.lock().finish_join(id, channel, &hash, ok);
             }
-            Some(Deferred::SendFile { id: file, path, size }) => match downloads.clone().try_acquire_owned() {
+            Some(Deferred::SendFile { id: file, path, size, offset }) => match downloads.clone().try_acquire_owned() {
                 Ok(permit) => {
                     let conn = conn.clone();
                     tokio::spawn(async move {
                         let limit = Duration::from_secs(30 + size / MIN_TRANSFER_RATE);
-                        if let Err(e) = timeout(limit, send_file(&conn, &file, &path, size)).await {
+                        if let Err(e) = timeout(limit, send_file(&conn, &file, &path, size, offset)).await {
                             tracing::debug!(id, "download timed out: {e}");
                         }
                         drop(permit);
@@ -723,7 +771,7 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             if dir.exists() {
                 return deny(ErrorCode::InvalidRequest, "Datenordner existiert bereits");
             }
-            let (vs_new, _) = match open_vserver(&shared.store, &dir, new_id, &name, &shared.defaults, quota, false) {
+            let (vs_new, _) = match open_vserver(&shared.store, &dir, new_id, &name, &shared.defaults, quota, false, &shared.files_total) {
                 Ok(v) => v,
                 Err(e) => {
                     // Don't leave a half-created directory that blocks this id.
@@ -802,6 +850,8 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             // Slow parts without holding instance-wide locks.
             if let Some(v) = removed {
                 v.state.lock().close_all("Dieser Server wurde gelöscht");
+                let used = v.state.lock().channel_files_used();
+                shared.files_total.fetch_sub(used, Ordering::Relaxed);
                 let data_dir = shared.data_dir.clone();
                 tokio::task::spawn_blocking(move || {
                     v.persister.flush();
@@ -1042,8 +1092,8 @@ async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer
         bail!("too many uploads");
     };
     let limit = Duration::from_secs(30 + upload.size / MIN_TRANSFER_RATE);
-    let head = match timeout(limit, write_upload(recv, &temp, upload.size)).await {
-        Ok(Ok(head)) => head,
+    let (head, sha256) = match timeout(limit, write_upload(recv, &temp, upload.size)).await {
+        Ok(Ok(result)) => result,
         Ok(Err(e)) => {
             fail("Hochladen fehlgeschlagen");
             return Err(e);
@@ -1054,6 +1104,19 @@ async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer
         }
     };
     let file_id = hex::encode(rand::random::<[u8; 16]>());
+    if let state::UploadDest::Channel { sha256: expected, .. } = &upload.dest {
+        if *expected != sha256 {
+            fail("Die Datei kam beschädigt an (Prüfsumme stimmt nicht), bitte noch einmal senden");
+            bail!("checksum mismatch");
+        }
+        let path = vs.state.lock().channel_file_path(&file_id);
+        tokio::fs::rename(&temp, &path).await?;
+        guard.keep = true;
+        if !vs.state.lock().finish_channel_upload(id, upload, file_id, sha256) {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        return Ok(());
+    }
     let path = vs.state.lock().file_path(&file_id);
     tokio::fs::rename(&temp, &path).await?;
     guard.keep = true;
@@ -1079,11 +1142,14 @@ impl Drop for TempFile {
 }
 
 /// Writes exactly `size` bytes from the stream to `path`; returns the first
-/// bytes, which tell whether the file is an image that may be shown.
-async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size: u64) -> anyhow::Result<Vec<u8>> {
+/// bytes, which tell whether the file is an image that may be shown, and the
+/// SHA-256 of the content (hex).
+async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size: u64) -> anyhow::Result<(Vec<u8>, String)> {
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(path).await?;
     let mut head = Vec::new();
+    let mut hash = Sha256::new();
     let mut received = 0u64;
     while let Some(chunk) = recv.read_chunk(64 * 1024, true).await? {
         received += chunk.bytes.len() as u64;
@@ -1092,18 +1158,20 @@ async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size
         }
         let need = IMAGE_HEAD_LEN.saturating_sub(head.len()).min(chunk.bytes.len());
         head.extend_from_slice(&chunk.bytes[..need]);
+        hash.update(&chunk.bytes);
         file.write_all(&chunk.bytes).await?;
     }
     if received != size {
         bail!("upload incomplete: {received} of {size} bytes");
     }
     file.flush().await?;
-    Ok(head)
+    Ok((head, hex::encode(hash.finalize())))
 }
 
-async fn send_file(conn: &quinn::Connection, id: &str, path: &std::path::Path, size: u64) -> anyhow::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
+async fn send_file(conn: &quinn::Connection, id: &str, path: &std::path::Path, size: u64, offset: u64) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
     let mut send = conn.open_uni().await?;
     send.write_all(id.as_bytes()).await?;
     send.write_all(&size.to_le_bytes()).await?;

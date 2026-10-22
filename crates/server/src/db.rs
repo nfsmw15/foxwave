@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use voicechat_protocol::{ChannelId, ChannelLifetime, GroupInfo, HistoryEntry, InstanceSettings, Permissions};
 
+use crate::channel_files::ChannelFileEntry;
 use crate::files::StoredFile;
 use crate::instance::{InstanceData, VServerEntry};
 use crate::persist::{
@@ -29,7 +30,7 @@ use crate::persist::{
 use crate::state::KnownClientRecord;
 
 pub const DB_FILE: &str = "voicechat.db";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS server_settings (
     next_channel_id INTEGER NOT NULL,
     next_ban_id INTEGER NOT NULL,
     default_channel_group INTEGER NOT NULL,
-    channel_admin_group INTEGER NOT NULL
+    channel_admin_group INTEGER NOT NULL,
+    channel_files INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS channels (
     vserver INTEGER NOT NULL,
@@ -176,6 +178,21 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     removed_by TEXT,
     PRIMARY KEY (vserver, seq)
 );
+CREATE TABLE IF NOT EXISTS channel_files (
+    vserver INTEGER NOT NULL,
+    id INTEGER NOT NULL,
+    channel INTEGER NOT NULL,
+    parent INTEGER,
+    name TEXT NOT NULL,
+    folder INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    blob TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    uploader_uid TEXT NOT NULL,
+    uploader_name TEXT NOT NULL,
+    uploaded_at INTEGER NOT NULL,
+    PRIMARY KEY (vserver, id)
+);
 CREATE TABLE IF NOT EXISTS chat_files (
     vserver INTEGER NOT NULL,
     id TEXT NOT NULL,
@@ -190,15 +207,19 @@ CREATE TABLE IF NOT EXISTS chat_files (
 
 /// Brings a database written by an older version up to `SCHEMA_VERSION`.
 fn migrate(conn: &Connection, from: i64) -> anyhow::Result<()> {
+    // Columns are only added where missing: tables created just now by
+    // `SCHEMA` already have them.
     if from < 2 {
         // Message ids, edits and moderator removals.
-        conn.execute_batch(
-            "BEGIN;
-             ALTER TABLE chat_messages ADD COLUMN msg_id INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE chat_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE chat_messages ADD COLUMN removed_by TEXT;
-             COMMIT;",
-        )?;
+        add_column(conn, "chat_messages", "msg_id", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(conn, "chat_messages", "edited", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(conn, "chat_messages", "removed_by", "TEXT")?;
+    }
+    if from < 3 {
+        // Channel files: the server switch, and everyone may look at and
+        // download them unless an admin decides otherwise (bit 18).
+        add_column(conn, "server_settings", "channel_files", "INTEGER NOT NULL DEFAULT 1")?;
+        conn.execute("UPDATE server_groups SET permissions = permissions | 262144", [])?;
     }
     if from < SCHEMA_VERSION {
         conn.execute(
@@ -206,6 +227,16 @@ fn migrate(conn: &Connection, from: i64) -> anyhow::Result<()> {
             [SCHEMA_VERSION.to_string()],
         )?;
         tracing::info!("database updated from schema {from} to {SCHEMA_VERSION}");
+    }
+    Ok(())
+}
+
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> anyhow::Result<()> {
+    let exists = conn
+        .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?
+        .exists([column])?;
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
     }
     Ok(())
 }
@@ -280,8 +311,27 @@ const SERVER_SETTINGS: Table = Table {
         "next_ban_id",
         "default_channel_group",
         "channel_admin_group",
+        "channel_files",
     ],
     keys: 1,
+};
+const CHANNEL_FILES: Table = Table {
+    name: "channel_files",
+    cols: &[
+        "vserver",
+        "id",
+        "channel",
+        "parent",
+        "name",
+        "folder",
+        "size",
+        "blob",
+        "sha256",
+        "uploader_uid",
+        "uploader_name",
+        "uploaded_at",
+    ],
+    keys: 2,
 };
 const KNOWN_CLIENTS: Table = Table {
     name: "known_clients",
@@ -442,6 +492,7 @@ fn server_rows(vs: u32, db: &Persisted) -> Vec<(&'static Table, Vec<Row>)> {
                 int(db.next_ban_id),
                 int(db.default_channel_group),
                 int(db.channel_admin_group),
+                int(settings.channel_files),
             ]],
         ),
         (
@@ -850,6 +901,60 @@ impl Store {
         Ok(())
     }
 
+    pub fn load_channel_files(&self, vs: u32) -> anyhow::Result<Vec<ChannelFileEntry>> {
+        let inner = self.lock();
+        let entries = inner
+            .conn
+            .prepare(
+                "SELECT id, channel, parent, name, folder, size, blob, sha256, uploader_uid, uploader_name, uploaded_at
+                 FROM channel_files WHERE vserver = ?1",
+            )?
+            .query_map([vs], |r| {
+                Ok(ChannelFileEntry {
+                    id: r.get(0)?,
+                    channel: r.get(1)?,
+                    parent: r.get(2)?,
+                    name: r.get(3)?,
+                    folder: r.get(4)?,
+                    size: r.get(5)?,
+                    blob: r.get(6)?,
+                    sha256: r.get(7)?,
+                    uploader_uid: r.get(8)?,
+                    uploader_name: r.get(9)?,
+                    uploaded_at: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(entries)
+    }
+
+    pub fn save_channel_files(&self, vs: u32, entries: &[ChannelFileEntry]) -> anyhow::Result<()> {
+        let rows: Vec<Row> = entries
+            .iter()
+            .map(|e| {
+                vec![
+                    int(vs),
+                    int(e.id),
+                    int(e.channel),
+                    opt_int(e.parent),
+                    text(&e.name),
+                    int(e.folder),
+                    int(e.size),
+                    text(&e.blob),
+                    text(&e.sha256),
+                    text(&e.uploader_uid),
+                    text(&e.uploader_name),
+                    int(e.uploaded_at),
+                ]
+            })
+            .collect();
+        let mut inner = self.lock();
+        let tx = inner.conn.transaction()?;
+        replace_all(&tx, &CHANNEL_FILES, vs, &rows)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Writes everything of one virtual server at once (for importing old data).
     pub fn import_vserver(
         &self,
@@ -935,7 +1040,8 @@ fn load_vserver(conn: &Connection, vs: u32) -> anyhow::Result<Option<Persisted>>
     let Some(mut db) = conn
         .query_row(
             "SELECT name, description, max_clients, max_channels, min_security_level, password, icon, chat_history,
-                    default_channel, default_group, next_channel_id, next_ban_id, default_channel_group, channel_admin_group
+                    default_channel, default_group, next_channel_id, next_ban_id, default_channel_group, channel_admin_group,
+                    channel_files
              FROM server_settings WHERE vserver = ?1",
             [vs],
             |r| {
@@ -949,6 +1055,7 @@ fn load_vserver(conn: &Connection, vs: u32) -> anyhow::Result<Option<Persisted>>
                     password: parse_opt(r.get(5)?)?,
                     icon: parse(&r.get::<_, String>(6)?)?,
                     chat_history: r.get(7)?,
+                    channel_files: r.get(14)?,
                 });
                 db.default_channel = r.get(8)?;
                 db.default_group = r.get(9)?;
@@ -1099,6 +1206,7 @@ mod tests {
             password: Some(crate::persist::ServerPassword::new("pw")),
             icon: voicechat_protocol::Icon::Default,
             chat_history: true,
+            channel_files: true,
         });
         db.users.insert("u1".into(), StoredUser { group: 1, last_nickname: "anna".into() });
         db.channel_members.entry(1).or_default().insert(

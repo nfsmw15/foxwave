@@ -100,4 +100,6 @@ pub fn valid_quota(q: &VServerQuota) -> bool {
         && q.max_codec_quality <= MAX_CODEC_QUALITY
         && q.max_upload_bytes <= MAX_CONFIGURABLE_UPLOAD_BYTES
         && q.file_storage_bytes <= MAX_CONFIGURABLE_FILE_STORAGE
+        && q.channel_files_bytes <= MAX_CONFIGURABLE_CHANNEL_FILES
+        && q.max_channel_file_bytes <= MAX_CONFIGURABLE_CHANNEL_FILE
 }

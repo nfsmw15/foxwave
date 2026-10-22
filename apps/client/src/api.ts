@@ -151,6 +151,9 @@ export interface Perms {
   assign_channel_groups: boolean;
   delete_messages: boolean;
   create_temporary_channel: boolean;
+  browse_files: boolean;
+  upload_channel_files: boolean;
+  manage_files: boolean;
 }
 
 export interface GroupView {
@@ -185,6 +188,9 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "assign_channel_groups", bit: 1 << 15, label: "Kanalgruppen vergeben", description: "Anderen in einem Kanal z. B. Operator oder Kanal-Admin geben" },
   { name: "grant_talk", bit: 1 << 14, label: "Sprecherlaubnis erteilen", description: "Auch wer zu wenig Sprechkraft hat, darf dann im Kanal sprechen" },
   { name: "create_temporary_channel", bit: 1 << 17, label: "Temporäre Kanäle erstellen", description: "Kanäle, die verschwinden, sobald niemand mehr drin ist" },
+  { name: "browse_files", bit: 1 << 18, label: "Dateien sehen und herunterladen", description: "Die Dateiablage der Kanäle" },
+  { name: "upload_channel_files", bit: 1 << 19, label: "Dateien hochladen", description: "In die Dateiablage der Kanäle, auch Ordner anlegen" },
+  { name: "manage_files", bit: 1 << 20, label: "Fremde Dateien verwalten", description: "Dateien anderer umbenennen und löschen (eigene darf jeder)" },
   { name: "delete_messages", bit: 1 << 16, label: "Fremde Nachrichten löschen", description: "Nachrichten von Nutzern mit niedrigerem Rang entfernen (eigene darf jeder löschen)" },
   { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
@@ -206,6 +212,9 @@ export const CHANNEL_SCOPED = [
   "assign_channel_groups",
   "delete_messages",
   "create_temporary_channel",
+  "browse_files",
+  "upload_channel_files",
+  "manage_files",
 ];
 
 /** Our rights in a channel (falls back to the server-wide ones). */
@@ -273,6 +282,9 @@ export interface VServerQuota {
   rename: boolean;
   max_upload_bytes: number;
   file_storage_bytes: number;
+  /** Space for files in channels; 0 = none. */
+  channel_files_bytes: number;
+  max_channel_file_bytes: number;
 }
 
 export interface VServerInfo {
@@ -332,12 +344,53 @@ export interface ServerSettings {
   icon: Icon;
   default_channel: number;
   chat_history: boolean;
+  channel_files: boolean;
   quota: VServerQuota;
+  channel_files_disabled_by_operator: boolean;
 }
 
 export type PasswordChange = "Keep" | "Remove" | { Set: string };
 
-export type ServerSettingsUpdate = Omit<ServerSettings, "has_password" | "quota"> & { password: PasswordChange };
+export type ServerSettingsUpdate = Omit<
+  ServerSettings,
+  "has_password" | "quota" | "channel_files_disabled_by_operator"
+> & { password: PasswordChange };
+
+/** A file or folder in a channel's file storage. */
+export interface ChannelFileInfo {
+  id: number;
+  parent: number | null;
+  name: string;
+  folder: boolean;
+  size: number;
+  sha256: string;
+  uploader_uid: string;
+  uploader_name: string;
+  /** Unix seconds. */
+  uploaded_at: number;
+}
+
+export interface ChannelFilesEvent {
+  channel: number;
+  entries: ChannelFileInfo[];
+  used: number;
+  capacity: number;
+  max_file: number;
+}
+
+export type TransferState = "queued" | "hashing" | "waiting" | "running" | "verifying" | "done" | "failed";
+
+export interface TransferView {
+  id: number;
+  upload: boolean;
+  name: string;
+  path: string;
+  size: number;
+  done: number;
+  state: TransferState;
+  error: string | null;
+  server: string;
+}
 
 export interface Snapshot {
   connected: boolean;
@@ -349,6 +402,8 @@ export interface Snapshot {
   max_clients: number;
   has_password: boolean;
   server_icon: Icon;
+  /** Channels have file storage here. */
+  channel_files: boolean;
   my_id: number;
   default_channel: number;
   channels: ChannelInfo[];
@@ -438,7 +493,8 @@ export type WindowKind =
   | "clients"
   | "banlist"
   | "instance"
-  | "invite";
+  | "invite"
+  | "files";
 
 /** An event that belongs to one server tab. */
 interface TabPayload<T> {
@@ -531,6 +587,10 @@ export type ClientMsg =
   | { Unban: { ban: number } }
   | "GetServerSettings"
   | { SetServerSettings: ServerSettingsUpdate }
+  | { ListChannelFiles: { channel: number } }
+  | { CreateFileFolder: { channel: number; parent: number | null; name: string } }
+  | { RenameChannelFile: { channel: number; id: number; name: string } }
+  | { DeleteChannelFile: { channel: number; id: number } }
   | { UploadIcon: { data: number[] } }
   | { CreateGroup: { name: string; permissions: number; talk_power: number; icon: Icon } }
   | {
@@ -640,6 +700,14 @@ export const api = {
   shareFile: (target: TextTarget, path: string | null) => invoke<void>("share_file", { target, path }),
   fetchImage: (id: string) => invoke<string | null>("fetch_image", { id }),
   saveAttachment: (id: string, name: string) => invoke<void>("save_attachment", { id, name }),
+  channelFilesUpload: (channel: number, folder: number | null) =>
+    invoke<void>("channel_files_upload", { channel, folder }),
+  channelFilesDownload: (channel: number, f: ChannelFileInfo) =>
+    invoke<void>("channel_files_download", { channel, entry: f.id, name: f.name, size: f.size, sha256: f.sha256 }),
+  transfersList: () => invoke<TransferView[]>("transfers_list"),
+  transferCancel: (id: number) => invoke<void>("transfer_cancel", { id }),
+  transferRetry: (id: number) => invoke<void>("transfer_retry", { id }),
+  transfersClear: () => invoke<void>("transfers_clear"),
   trustFingerprint: (address: string, fingerprint: string) =>
     invoke<void>("trust_fingerprint", { address, fingerprint }),
   disconnect: () => invoke<void>("disconnect"),
@@ -684,6 +752,9 @@ export interface Handlers {
   groupMembers: (m: { group: number; members: GroupMember[] }) => void;
   knownClients: (k: { total: number; offset: number; entries: KnownClient[] }) => void;
   channelGroupMembers: (m: { channel: number; members: ChannelGroupMember[] }) => void;
+  channelFiles: (tab: number, f: ChannelFilesEvent) => void;
+  channelFilesChanged: (tab: number, channel: number) => void;
+  transfers: (list: TransferView[]) => void;
   keyCreated: (key: string) => void;
   connection: (tab: number, state: ConnectionState) => void;
   ping: (ms: number) => void;
@@ -713,6 +784,11 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
     listen<TabPayload<{ id: number; text: string }>>("message-edited", (e) =>
       h.messageEdited?.(e.payload.tab, e.payload.data),
     ),
+    listen<TabPayload<ChannelFilesEvent>>("channel-files", (e) => h.channelFiles?.(e.payload.tab, e.payload.data)),
+    listen<TabPayload<number>>("channel-files-changed", (e) =>
+      h.channelFilesChanged?.(e.payload.tab, e.payload.data),
+    ),
+    listen<TransferView[]>("transfers", (e) => h.transfers?.(e.payload)),
     listen<TabsEvent>("tabs", (e) => h.tabs?.(e.payload)),
     listen<Settings>("settings", (e) => h.settings?.(e.payload)),
     listen<Notice>("notice", (e) => h.notice?.(e.payload)),

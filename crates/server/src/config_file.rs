@@ -16,7 +16,23 @@ pub struct FileConfig {
     pub storage: Storage,
     pub log: Log,
     pub privacy: Privacy,
+    pub channel_files: ChannelFiles,
     pub new_server: NewServer,
+}
+
+/// File storage in channels, for the whole instance.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChannelFiles {
+    /// false: no virtual server gets channel files. Default true.
+    pub enabled: Option<bool>,
+    /// Where the files go (default: `channel-files` in the data directory).
+    pub dir: Option<PathBuf>,
+    /// Space for all virtual servers together, in GB (default: no limit
+    /// besides each server's quota).
+    pub max_total_gb: Option<f64>,
+    /// Largest single file, in GB (default: as each server's quota allows).
+    pub max_file_gb: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

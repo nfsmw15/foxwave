@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use voicechat_server::config_file::FileConfig;
-use voicechat_server::{Config, Limits, Server};
+use voicechat_server::{ChannelFilesConfig, Config, Limits, Server};
 
 /// Settings come from, in order of precedence: command line, environment,
 /// the configuration file (`server.toml`), built-in defaults. Name,
@@ -49,6 +49,10 @@ struct Args {
 }
 
 const DEFAULT_PORT: u16 = 7744;
+
+fn gb(value: f64) -> u64 {
+    (value.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -101,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
         limits,
         reset_settings: args.reset_settings,
         keep_ip_days: file.privacy.keep_ip_days,
+        channel_files: ChannelFilesConfig {
+            enabled: file.channel_files.enabled.unwrap_or(true),
+            dir: file.channel_files.dir,
+            max_total_bytes: file.channel_files.max_total_gb.map(gb),
+            max_file_bytes: file.channel_files.max_file_gb.map(gb),
+        },
     })?;
     tracing::info!("listening on {}", server.local_addr()?);
     tracing::info!("certificate fingerprint: {}", server.fingerprint);

@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -50,6 +50,14 @@ pub const MAX_AVATAR_SIZE_PX: u32 = 128;
 pub const MAX_CONFIGURABLE_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest file storage an instance admin can give one virtual server.
 pub const MAX_CONFIGURABLE_FILE_STORAGE: u64 = 10 * 1024 * 1024 * 1024;
+/// Largest channel file storage an instance admin can give one virtual server.
+pub const MAX_CONFIGURABLE_CHANNEL_FILES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// Largest single channel file an instance admin can allow.
+pub const MAX_CONFIGURABLE_CHANNEL_FILE: u64 = 1024 * 1024 * 1024 * 1024;
+/// Files and folders in one channel's file storage.
+pub const MAX_FILES_PER_CHANNEL: usize = 1000;
+/// Folders inside folders in a channel's file storage.
+pub const MAX_FILE_FOLDER_DEPTH: usize = 8;
 /// Length of a file id (hex) at the start of a download stream.
 pub const FILE_ID_LEN: usize = 32;
 /// Longest validity of an invite with an expiry (30 days).
@@ -82,6 +90,8 @@ pub type ChannelId = u32;
 pub type GroupId = u32;
 /// Chat messages in the server and channel chat and private messages.
 pub type MessageId = u64;
+/// Files and folders in channels' file storage.
+pub type FileEntryId = u64;
 
 /// Bit set of server-wide permissions granted by a group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,8 +124,15 @@ impl Permissions {
     /// Create temporary channels (gone once empty); CREATE_CHANNEL allows
     /// every kind.
     pub const CREATE_TEMPORARY_CHANNEL: Self = Self(1 << 17);
+    /// See a channel's files and download them.
+    pub const BROWSE_FILES: Self = Self(1 << 18);
+    /// Upload files to a channel and create folders there.
+    pub const UPLOAD_CHANNEL_FILES: Self = Self(1 << 19);
+    /// Rename and delete other people's files and folders (one's own
+    /// uploads anyone may manage).
+    pub const MANAGE_FILES: Self = Self(1 << 20);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 18) - 1);
+    pub const KNOWN: Self = Self((1 << 21) - 1);
     /// What a channel group can grant: rights that make sense in one
     /// channel (and its subchannels).
     pub const CHANNEL_SCOPED: Self = Self(
@@ -128,7 +145,10 @@ impl Permissions {
             | Self::GRANT_TALK.0
             | Self::ASSIGN_CHANNEL_GROUPS.0
             | Self::DELETE_MESSAGES.0
-            | Self::CREATE_TEMPORARY_CHANNEL.0,
+            | Self::CREATE_TEMPORARY_CHANNEL.0
+            | Self::BROWSE_FILES.0
+            | Self::UPLOAD_CHANNEL_FILES.0
+            | Self::MANAGE_FILES.0,
     );
     pub const ALL: Self = Self(u64::MAX);
 
@@ -601,6 +621,46 @@ pub enum ClientMsg {
         id: MessageId,
         text: String,
     },
+    /// A channel's files (BROWSE_FILES there); answered with `ChannelFiles`.
+    ListChannelFiles {
+        channel: ChannelId,
+    },
+    /// Requires UPLOAD_CHANNEL_FILES.
+    CreateFileFolder {
+        channel: ChannelId,
+        parent: Option<FileEntryId>,
+        name: String,
+    },
+    /// One's own entries, or others' with MANAGE_FILES.
+    RenameChannelFile {
+        channel: ChannelId,
+        id: FileEntryId,
+        name: String,
+    },
+    /// One's own entries, or others' with MANAGE_FILES; folders with all
+    /// they contain.
+    DeleteChannelFile {
+        channel: ChannelId,
+        id: FileEntryId,
+    },
+    /// Requires UPLOAD_CHANNEL_FILES. Answered with `ChannelUploadReady`;
+    /// the file then goes like a chat upload (token, then exactly `size`
+    /// bytes). The server checks the content against `sha256`.
+    StartChannelUpload {
+        channel: ChannelId,
+        folder: Option<FileEntryId>,
+        name: String,
+        size: u64,
+        sha256: String,
+    },
+    /// Requires BROWSE_FILES. Sent like a chat download, named by
+    /// [`channel_file_stream_id`], starting at `offset` to continue an
+    /// interrupted download: the size in the header is what remains.
+    DownloadChannelFile {
+        channel: ChannelId,
+        id: FileEntryId,
+        offset: u64,
+    },
     /// Everyone who has been here, newest first, filtered by name or id.
     /// Requires ASSIGN_GROUPS or BAN_CLIENTS; answered with `KnownClients`.
     ListKnownClients {
@@ -708,6 +768,24 @@ pub struct HistoryEntry {
     /// Removed by a moderator (their name); text and attachment are gone.
     #[serde(default)]
     pub removed_by: Option<String>,
+}
+
+/// A file or folder in a channel's file storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelFileInfo {
+    pub id: FileEntryId,
+    /// Folder it is in; `None` at the top.
+    pub parent: Option<FileEntryId>,
+    pub name: String,
+    pub folder: bool,
+    /// Bytes (0 for folders).
+    pub size: u64,
+    /// SHA-256 of the content, hex (empty for folders).
+    pub sha256: String,
+    pub uploader_uid: String,
+    pub uploader_name: String,
+    /// Unix seconds.
+    pub uploaded_at: u64,
 }
 
 /// A file shared in the chat. Fetched with `ClientMsg::Download`.
@@ -818,6 +896,11 @@ pub fn image_mime(head: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Stream name of a channel file download: its entry id as 32 hex digits.
+pub fn channel_file_stream_id(entry: FileEntryId) -> String {
+    format!("{entry:032x}")
+}
+
 pub fn is_file_id(id: &str) -> bool {
     id.len() == FILE_ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -847,6 +930,20 @@ pub struct VServerQuota {
     /// Space for shared files; the oldest are deleted beyond this.
     #[serde(default = "default_file_storage")]
     pub file_storage_bytes: u64,
+    /// Space for files in channels (0: no channel files).
+    #[serde(default = "default_channel_files")]
+    pub channel_files_bytes: u64,
+    /// Largest single file in a channel.
+    #[serde(default = "default_channel_file")]
+    pub max_channel_file_bytes: u64,
+}
+
+fn default_channel_files() -> u64 {
+    1024 * 1024 * 1024
+}
+
+fn default_channel_file() -> u64 {
+    512 * 1024 * 1024
 }
 
 fn default_upload_bytes() -> u64 {
@@ -868,6 +965,8 @@ impl Default for VServerQuota {
             rename: true,
             max_upload_bytes: default_upload_bytes(),
             file_storage_bytes: default_file_storage(),
+            channel_files_bytes: default_channel_files(),
+            max_channel_file_bytes: default_channel_file(),
         }
     }
 }
@@ -960,6 +1059,8 @@ pub struct ServerInfo {
     pub max_clients: usize,
     pub has_password: bool,
     pub icon: Icon,
+    /// Channels have file storage (allowed by operator, instance and admin).
+    pub channel_files: bool,
 }
 
 /// Everything an admin can configure (the password itself is never sent back).
@@ -976,8 +1077,12 @@ pub struct ServerSettings {
     pub default_channel: ChannelId,
     /// Server and channel chat is stored and shown to people who join later.
     pub chat_history: bool,
+    /// File storage in channels (if the instance allows it at all).
+    pub channel_files: bool,
     /// Limits set by the instance admin; the values above can't exceed them.
     pub quota: VServerQuota,
+    /// The operator turned channel files off for the whole instance.
+    pub channel_files_disabled_by_operator: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -998,6 +1103,7 @@ pub struct ServerSettingsUpdate {
     pub icon: Icon,
     pub default_channel: ChannelId,
     pub chat_history: bool,
+    pub channel_files: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1170,6 +1276,23 @@ pub enum ServerMsg {
     MessageEdited {
         id: MessageId,
         text: String,
+    },
+    /// Reply to `ListChannelFiles`: all files and folders of the channel,
+    /// and the server's storage use.
+    ChannelFiles {
+        channel: ChannelId,
+        entries: Vec<ChannelFileInfo>,
+        used: u64,
+        capacity: u64,
+        max_file: u64,
+    },
+    /// Something in a channel's files changed; ask again if it's shown.
+    ChannelFilesChanged {
+        channel: ChannelId,
+    },
+    /// Reply to `StartChannelUpload`: send the file with this token now.
+    ChannelUploadReady {
+        upload: u64,
     },
     /// Reply to `ListKnownClients`: one page and the number of matches.
     KnownClients {
@@ -1539,6 +1662,7 @@ mod tests {
                 max_clients: MAX_CONFIGURABLE_CLIENTS,
                 has_password: true,
                 icon: Icon::Custom("a".repeat(64)),
+                channel_files: true,
             },
             default_channel: 1,
             channels: (0..MAX_CONFIGURABLE_CHANNELS as u32).map(channel).collect(),
@@ -1581,6 +1705,29 @@ mod tests {
         assert_eq!(parse_spacer("[cspacerX]x"), None, "only digits may follow the tag");
         assert_eq!(parse_spacer("Lobby"), None);
         assert_eq!(parse_spacer("[AFK] Lounge"), None);
+    }
+
+    #[test]
+    fn full_channel_file_list_fits_in_a_frame() {
+        let entry = |id| ChannelFileInfo {
+            id,
+            parent: Some(u64::MAX),
+            name: "😀".repeat(MAX_FILE_NAME_LEN),
+            folder: false,
+            size: u64::MAX,
+            sha256: "a".repeat(64),
+            uploader_uid: "a".repeat(64),
+            uploader_name: "😀".repeat(MAX_NICKNAME_LEN),
+            uploaded_at: u64::MAX,
+        };
+        let msg = ServerMsg::ChannelFiles {
+            channel: u32::MAX,
+            entries: (0..MAX_FILES_PER_CHANNEL as u64).map(entry).collect(),
+            used: u64::MAX,
+            capacity: u64::MAX,
+            max_file: u64::MAX,
+        };
+        assert!(postcard::to_allocvec(&msg).unwrap().len() <= MAX_FRAME_LEN);
     }
 
     #[test]

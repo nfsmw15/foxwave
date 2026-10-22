@@ -11,6 +11,7 @@ use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
 
+use crate::channel_files::ChannelFileEntry;
 use crate::db::Store;
 use crate::files::StoredFile;
 use crate::instance::InstanceData;
@@ -51,12 +52,17 @@ pub fn default_channel_groups() -> BTreeMap<GroupId, GroupInfo> {
         .union(Permissions::GRANT_TALK)
         .union(Permissions::ASSIGN_CHANNEL_GROUPS)
         .union(Permissions::DELETE_MESSAGES)
-        .union(Permissions::CREATE_TEMPORARY_CHANNEL);
+        .union(Permissions::CREATE_TEMPORARY_CHANNEL)
+        .union(Permissions::BROWSE_FILES)
+        .union(Permissions::UPLOAD_CHANNEL_FILES)
+        .union(Permissions::MANAGE_FILES);
     let operator = Permissions::MOVE_CLIENTS
         .union(Permissions::KICK_CLIENTS)
         .union(Permissions::JOIN_WITHOUT_PASSWORD)
         .union(Permissions::GRANT_TALK)
-        .union(Permissions::DELETE_MESSAGES);
+        .union(Permissions::DELETE_MESSAGES)
+        .union(Permissions::BROWSE_FILES)
+        .union(Permissions::UPLOAD_CHANNEL_FILES);
     [
         (CHANNEL_GROUP_ADMIN, "Kanal-Admin", admin, 50, Icon::Builtin("star".into())),
         (CHANNEL_GROUP_OPERATOR, "Operator", operator, 40, Icon::Builtin("bolt".into())),
@@ -232,6 +238,8 @@ pub struct StoredSettings {
     pub icon: Icon,
     #[serde(default = "enabled")]
     pub chat_history: bool,
+    #[serde(default = "enabled")]
+    pub channel_files: bool,
 }
 
 fn enabled() -> bool {
@@ -239,17 +247,19 @@ fn enabled() -> bool {
 }
 
 impl StoredSettings {
-    pub fn info(&self) -> ServerInfo {
+    /// `channel_files`: whether channels have file storage right now.
+    pub fn info(&self, channel_files: bool) -> ServerInfo {
         ServerInfo {
             name: self.name.clone(),
             description: self.description.clone(),
             max_clients: self.max_clients,
             has_password: self.password.is_some(),
             icon: self.icon.clone(),
+            channel_files,
         }
     }
 
-    pub fn admin_view(&self, default_channel: ChannelId, quota: VServerQuota) -> ServerSettings {
+    pub fn admin_view(&self, default_channel: ChannelId, quota: VServerQuota, files_off_by_operator: bool) -> ServerSettings {
         ServerSettings {
             name: self.name.clone(),
             description: self.description.clone(),
@@ -260,7 +270,9 @@ impl StoredSettings {
             icon: self.icon.clone(),
             default_channel,
             chat_history: self.chat_history,
+            channel_files: self.channel_files,
             quota,
+            channel_files_disabled_by_operator: files_off_by_operator,
         }
     }
 }
@@ -346,7 +358,10 @@ impl Persisted {
             .union(Permissions::UPLOAD_FILES)
             .union(Permissions::GRANT_TALK)
             .union(Permissions::DELETE_MESSAGES)
-            .union(Permissions::CREATE_TEMPORARY_CHANNEL);
+            .union(Permissions::CREATE_TEMPORARY_CHANNEL)
+            .union(Permissions::BROWSE_FILES)
+            .union(Permissions::UPLOAD_CHANNEL_FILES)
+            .union(Permissions::MANAGE_FILES);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL, 100, Icon::Builtin("crown".into())),
@@ -356,7 +371,8 @@ impl Persisted {
                 "Normal",
                 Permissions::TALK
                     .union(Permissions::SEND_TEXT)
-                    .union(Permissions::CREATE_TEMPORARY_CHANNEL),
+                    .union(Permissions::CREATE_TEMPORARY_CHANNEL)
+                    .union(Permissions::BROWSE_FILES),
                 0,
                 Icon::Default,
             ),
@@ -473,6 +489,7 @@ enum Target {
     History(usize, u32),
     Known(usize, u32),
     ChatFiles(usize, u32),
+    ChannelFiles(usize, u32),
 }
 
 enum Op {
@@ -481,6 +498,7 @@ enum Op {
     History(Arc<Store>, u32, Box<ChatHistory>),
     Known(Arc<Store>, u32, HashMap<String, KnownClientRecord>),
     ChatFiles(Arc<Store>, u32, Vec<StoredFile>),
+    ChannelFiles(Arc<Store>, u32, Vec<ChannelFileEntry>),
     Write(PathBuf, Arc<Vec<u8>>),
     Remove(PathBuf),
 }
@@ -493,6 +511,7 @@ impl Op {
             Op::History(store, vs, h) => store.save_history(vs, &h),
             Op::Known(store, vs, k) => store.save_known(vs, &k),
             Op::ChatFiles(store, vs, f) => store.save_chat_files(vs, &f),
+            Op::ChannelFiles(store, vs, f) => store.save_channel_files(vs, &f),
             Op::Write(path, data) => {
                 // Temp file + rename: a crash never leaves a truncated file.
                 let tmp = path.with_extension("tmp");
@@ -620,6 +639,11 @@ impl Persister {
     pub fn save_chat_files(&self, files: Vec<StoredFile>) {
         let op = Op::ChatFiles(self.store.clone(), self.vserver, files);
         self.writer.push(Target::ChatFiles(self.key(), self.vserver), op);
+    }
+
+    pub fn save_channel_files(&self, entries: Vec<ChannelFileEntry>) {
+        let op = Op::ChannelFiles(self.store.clone(), self.vserver, entries);
+        self.writer.push(Target::ChannelFiles(self.key(), self.vserver), op);
     }
 
     /// Writes a file (e.g. an uploaded icon) on the background thread.

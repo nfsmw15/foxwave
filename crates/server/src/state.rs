@@ -1,5 +1,6 @@
 //! In-memory server state and the handling of control messages.
 
+mod channel_files;
 mod channel_groups;
 mod known_clients;
 mod messages;
@@ -136,13 +137,24 @@ pub enum Deferred {
         password: String,
     },
     /// Send a stored file to the client on a new stream.
-    SendFile { id: String, path: PathBuf, size: u64 },
+    /// `size` bytes from `offset` on.
+    SendFile { id: String, path: PathBuf, size: u64, offset: u64 },
+}
+
+/// Where an announced upload goes.
+pub enum UploadDest {
+    Chat(TextTarget),
+    Channel {
+        channel: ChannelId,
+        folder: Option<FileEntryId>,
+        sha256: String,
+    },
 }
 
 /// An upload the client announced and may now send.
 pub struct PendingUpload {
     pub client: ClientId,
-    pub target: TextTarget,
+    pub dest: UploadDest,
     pub name: String,
     pub size: u64,
     created: Instant,
@@ -168,6 +180,8 @@ pub struct State {
     next_id: ClientId,
     pub failures: FailureLimiter,
     files: FileStore,
+    channel_files: crate::channel_files::ChannelFileStore,
+    files_config: crate::ChannelFilesConfig,
     uploads: HashMap<u64, PendingUpload>,
     known: KnownClients,
 }
@@ -302,6 +316,8 @@ impl State {
             next_id: 1,
             failures: FailureLimiter::new(),
             files: FileStore::default(),
+            channel_files: Default::default(),
+            files_config: Default::default(),
             uploads: HashMap::new(),
             known: KnownClients::default(),
         }
@@ -347,7 +363,7 @@ impl State {
             token,
             PendingUpload {
                 client: id,
-                target,
+                dest: UploadDest::Chat(target),
                 name,
                 size,
                 created: now,
@@ -363,7 +379,11 @@ impl State {
         if upload.client != id || upload.created.elapsed() >= UPLOAD_START_TIMEOUT {
             return None;
         }
-        Some((upload, self.files.temp_path()))
+        let temp = match upload.dest {
+            UploadDest::Chat(_) => self.files.temp_path(),
+            UploadDest::Channel { .. } => self.channel_files.temp_path(),
+        };
+        Some((upload, temp))
     }
 
     /// Where a finished upload goes.
@@ -375,6 +395,9 @@ impl State {
     /// to the chat. False if the sender is gone or lost the right meanwhile;
     /// the caller then deletes the file.
     pub fn finish_upload(&mut self, id: ClientId, upload: PendingUpload, file_id: String, image: bool) -> bool {
+        let UploadDest::Chat(target) = upload.dest else {
+            return false;
+        };
         let allowed = self.sessions.contains_key(&id)
             && self.permissions(id).contains(Permissions::UPLOAD_FILES.union(Permissions::SEND_TEXT));
         if !allowed {
@@ -391,7 +414,7 @@ impl State {
         let evicted = self.files.insert(file, self.quota.file_storage_bytes);
         evicted.into_iter().for_each(|p| self.persister.remove_file(p));
         self.persister.save_chat_files(self.files.list());
-        if let Err((code, message)) = self.post(id, upload.target, String::new(), Some(attachment)) {
+        if let Err((code, message)) = self.post(id, target, String::new(), Some(attachment)) {
             self.send_to(id, ServerMsg::Error { code, message });
         }
         true
@@ -406,6 +429,7 @@ impl State {
             id: f.id.clone(),
             path: self.files.path(&f.id),
             size: f.size,
+            offset: 0,
         })
     }
 
@@ -495,6 +519,24 @@ impl State {
         self.history = ChatHistory::default();
         self.history_bytes = 0;
         self.history_dirty = true;
+    }
+
+    pub fn server_info(&self) -> ServerInfo {
+        self.settings().info(self.channel_files_enabled())
+    }
+
+    fn settings_view(&self) -> ServerSettings {
+        self.settings()
+            .admin_view(self.db.default_channel, self.quota, !self.files_config.enabled)
+    }
+
+    pub fn channel_files_used(&self) -> u64 {
+        self.channel_files.used
+    }
+
+    pub fn set_channel_files(&mut self, store: crate::channel_files::ChannelFileStore, config: crate::ChannelFilesConfig) {
+        self.channel_files = store;
+        self.files_config = config;
     }
 
     pub fn settings(&self) -> &StoredSettings {
@@ -645,7 +687,11 @@ impl State {
 
     /// Applies the instance's limits, lowering channels above the codec quality cap.
     pub fn set_quota(&mut self, quota: VServerQuota) {
+        let files_before = self.channel_files_enabled();
         self.quota = quota;
+        if self.channel_files_enabled() != files_before {
+            self.broadcast(&ServerMsg::ServerUpdated(self.server_info()));
+        }
         let mut changed = Vec::new();
         for ch in self.db.channels.values_mut() {
             if ch.codec.quality > quota.max_codec_quality {
@@ -878,7 +924,7 @@ impl State {
 
         let welcome = Welcome {
             your_id: id,
-            server: self.settings().info(),
+            server: self.server_info(),
             instance_admin,
             default_channel: self.db.default_channel,
             channels: self.db.channels.values().map(StoredChannel::info).collect(),
@@ -1044,6 +1090,12 @@ impl State {
                 Ok(deferred) => return Some(deferred),
                 Err(e) => Err(e),
             },
+            ClientMsg::DownloadChannelFile { channel, id: entry, offset } => {
+                match self.download_channel_file(id, channel, entry, offset) {
+                    Ok(deferred) => return Some(deferred),
+                    Err(e) => Err(e),
+                }
+            }
             msg => self.dispatch(id, msg),
         };
         if let Err((code, message)) = result {
@@ -1061,8 +1113,23 @@ impl State {
                 self.send_to(id, ServerMsg::Pong { nonce });
                 Ok(())
             }
-            ClientMsg::JoinChannel { .. } | ClientMsg::Download { .. } => unreachable!("handled in handle()"),
+            ClientMsg::JoinChannel { .. } | ClientMsg::Download { .. } | ClientMsg::DownloadChannelFile { .. } => {
+                unreachable!("handled in handle()")
+            }
             ClientMsg::StartUpload { target, name, size } => self.start_upload(id, target, name, size),
+            ClientMsg::ListChannelFiles { channel } => self.list_channel_files(id, channel),
+            ClientMsg::CreateFileFolder { channel, parent, name } => self.create_file_folder(id, channel, parent, name),
+            ClientMsg::RenameChannelFile { channel, id: entry, name } => {
+                self.rename_channel_file(id, channel, entry, name)
+            }
+            ClientMsg::DeleteChannelFile { channel, id: entry } => self.delete_channel_file(id, channel, entry),
+            ClientMsg::StartChannelUpload {
+                channel,
+                folder,
+                name,
+                size,
+                sha256,
+            } => self.start_channel_upload(id, channel, folder, name, size, sha256),
             // Routed to the instance by the connection task before reaching here.
             ClientMsg::UseInstanceKey { .. }
             | ClientMsg::ListVServers
@@ -1152,7 +1219,7 @@ impl State {
             ClientMsg::Unban { ban } => self.unban(id, ban),
             ClientMsg::GetServerSettings => {
                 self.require(id, Permissions::EDIT_SERVER)?;
-                let view = self.settings().admin_view(self.db.default_channel, self.quota);
+                let view = self.settings_view();
                 self.send_to(id, ServerMsg::ServerSettings(view));
                 Ok(())
             }
@@ -1892,6 +1959,7 @@ impl State {
 
     /// Removes an empty channel without subchannels.
     fn remove_channel(&mut self, channel: ChannelId) {
+        self.drop_channel_files(channel);
         self.db.channels.remove(&channel);
         self.db.channel_members.remove(&channel);
         if let Some(q) = self.history.channels.remove(&channel) {
@@ -2114,12 +2182,13 @@ impl State {
             password,
             icon: u.icon,
             chat_history: u.chat_history,
+            channel_files: u.channel_files,
         });
         if !u.chat_history {
             self.clear_history();
         }
         self.save();
-        let (info, view) = (self.settings().info(), self.settings().admin_view(self.db.default_channel, self.quota));
+        let (info, view) = (self.server_info(), self.settings_view());
         self.broadcast(&ServerMsg::ServerUpdated(info));
         if default_changed {
             let channel = self.db.default_channel;

@@ -11,6 +11,8 @@ import {
   type ChannelLifetime,
   type Bookmark,
   type ChannelGroupMember,
+  type ChannelFilesEvent,
+  type TransferView,
   type ClientMsg,
   type GroupMember,
   type KnownClient,
@@ -36,6 +38,7 @@ import { KnownClientsDialog } from "./KnownClients";
 import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
+import { FilesDialog } from "./Files";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
 import { applyAppearance } from "./appearance";
 
@@ -88,6 +91,8 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
   const [members, setMembers] = useState<{ group: number; list: GroupMember[] } | null>(null);
   const [known, setKnown] = useState<{ total: number; entries: KnownClient[] } | null>(null);
   const [channelMembers, setChannelMembers] = useState<{ channel: number; list: ChannelGroupMember[] } | null>(null);
+  const [files, setFiles] = useState<ChannelFilesEvent | null>(null);
+  const [transfers, setTransfers] = useState<TransferView[]>([]);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
   const [createdInvite, setCreatedInvite] = useState<string | null>(null);
@@ -127,6 +132,11 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
           entries: k.offset === 0 || !old ? k.entries : [...old.entries, ...k.entries],
         })),
       channelGroupMembers: (m) => setChannelMembers({ channel: m.channel, list: m.members }),
+      channelFiles: (t, f) => t === tab && f.channel === params.channel && setFiles(f),
+      // Someone changed something: fetch the list again.
+      channelFilesChanged: (t, channel) =>
+        t === tab && channel === params.channel && api.send({ ListChannelFiles: { channel } }).catch(() => {}),
+      transfers: setTransfers,
       keyCreated: setCreatedKey,
       invites: setInvites,
       inviteCreated: setCreatedInvite,
@@ -157,6 +167,10 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
         }
         if (kind === "invite" && b.snapshot.has_password && b.snapshot.perms.create_invites)
           api.send("ListInvites").catch(() => {});
+        if (kind === "files" && typeof params.channel === "number") {
+          api.send({ ListChannelFiles: { channel: params.channel } }).catch((e) => setError(errorText(e)));
+          api.transfersList().then(setTransfers, () => {});
+        }
       })
       .catch((e) => setError(errorText(e)));
     return () => {
@@ -293,6 +307,10 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
             onClose={close}
           />
         );
+      case "files":
+        return typeof params.channel === "number" ? (
+          <FilesDialog snap={snap} channel={params.channel} data={files} transfers={transfers} onSend={send} onClose={close} />
+        ) : null;
       case "invite":
         return <InviteDialog snap={snap} invites={invites} createdToken={createdInvite} onSend={send} onClose={close} />;
     }

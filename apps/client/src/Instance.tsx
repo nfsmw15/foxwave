@@ -15,6 +15,8 @@ const DEFAULT_QUOTA: VServerQuota = {
   rename: true,
   max_upload_bytes: 8 * MIB,
   file_storage_bytes: 256 * MIB,
+  channel_files_bytes: 1024 * MIB,
+  max_channel_file_bytes: 512 * MIB,
 };
 
 export function InstanceDialog(p: {
@@ -106,7 +108,10 @@ function VServerEditor(p: {
     />
   );
   /** Byte quotas edited in MB. */
-  const mib = (k: "max_upload_bytes" | "file_storage_bytes", max: number) => (
+  const mib = (
+    k: "max_upload_bytes" | "file_storage_bytes" | "channel_files_bytes" | "max_channel_file_bytes",
+    max: number,
+  ) => (
     <input
       type="number"
       min={0}
@@ -190,6 +195,17 @@ function VServerEditor(p: {
           </label>
         </div>
         <p className="hint">Ist der Speicher voll, werden die ältesten geteilten Dateien gelöscht.</p>
+        <div className="grid">
+          <label>
+            Dateiablage in Kanälen (MB, 0 = aus)
+            {mib("channel_files_bytes", 16 * 1024 * 1024)}
+          </label>
+          <label>
+            Größte Datei in Kanälen (MB)
+            {mib("max_channel_file_bytes", 1024 * 1024)}
+          </label>
+        </div>
+        <p className="hint">Dateien in Kanälen bleiben, bis jemand sie löscht; ist der Platz voll, geht nichts Neues mehr hinein.</p>
         <label className="check">
           <input type="checkbox" checked={quota.rename} onChange={(e) => q("rename", e.target.checked)} />
           Admins dürfen den Server umbenennen

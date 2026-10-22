@@ -61,6 +61,15 @@ Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer syst
 
 Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM users WHERE vserver = 1 AND uid = '<Kennung>'"`.
 
+### Dateiablage in Kanälen
+
+Jeder Kanal kann eine Dateiablage mit Ordnern haben (Rechtsklick auf den Kanal → „Dateien …“). Große Dateien werden direkt auf die Platte gestreamt und per SHA-256 geprüft; abgebrochene Downloads lassen sich fortsetzen.
+
+- **Betreiber** (`server.toml`, Abschnitt `[channel_files]`): an/aus für die ganze Instanz, Speicherort, Gesamtgrenze und größte Datei. Liegt der Ordner außerhalb von `/var/lib/voicechat`, muss er beim systemd-Dienst zusätzlich in `ReadWritePaths=` stehen.
+- **Instanz-Admin** („Instanz verwalten“): Speicher und größte Datei pro virtuellem Server; 0 MB schaltet die Ablage dort ab.
+- **Server-Admin** („Server bearbeiten“): Dateiablage an oder aus.
+- **Rechte** (Server- und Kanalgruppen): „Dateien sehen und herunterladen“ (Standard für alle), „Dateien hochladen“, „Fremde Dateien verwalten“. Eigene Uploads darf jeder umbenennen und löschen. Die Dateien eines Kanals sieht nur, wer den Kanal betreten darf; bei Kanälen mit Passwort nur, wer darin ist.
+
 ### Datenbank
 
 Alle Server-Daten liegen in einer SQLite-Datei, `voicechat.db` im Datenverzeichnis (beim Dienst `/var/lib/private/voicechat/`). Icons, Zertifikat und geteilte Dateien bleiben als Dateien daneben. Daten älterer Versionen (`instance.json`, `server.json`, …) übernimmt der Server beim ersten Start automatisch; die alten Dateien bleiben als `*.json.migrated` liegen. Sichern im laufenden Betrieb: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db ".backup /root/voicechat-sicherung.db"`.

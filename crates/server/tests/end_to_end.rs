@@ -56,6 +56,7 @@ async fn start_server_keeping_ips(limits: Limits, password: Option<&str>, keep_i
         limits,
         reset_settings: false,
         keep_ip_days,
+        channel_files: Default::default(),
     })
     .unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -919,6 +920,7 @@ fn settings_update(name: &str, password: PasswordChange) -> ClientMsg {
         icon: Icon::Default,
         default_channel: 1,
         chat_history: true,
+        channel_files: true,
     })
 }
 
@@ -1028,6 +1030,7 @@ fn base_update() -> ServerSettingsUpdate {
         icon: Icon::Default,
         default_channel: 1,
         chat_history: true,
+        channel_files: true,
     }
 }
 
@@ -1060,6 +1063,7 @@ async fn server_settings_survive_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     };
     let server = Server::bind(config("Erststart")).unwrap();
     let (addr, fp, key) = (
@@ -1245,6 +1249,7 @@ async fn uploaded_icons_survive_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
@@ -1351,6 +1356,7 @@ async fn group_management_cannot_escalate() {
     let manager_perms = Permissions::TALK
         .union(Permissions::SEND_TEXT)
         .union(Permissions::CREATE_TEMPORARY_CHANNEL)
+        .union(Permissions::BROWSE_FILES)
         .union(Permissions::MANAGE_GROUPS)
         .union(Permissions::ASSIGN_GROUPS);
     let managers = new_group(&mut admin, "Manager", manager_perms).await;
@@ -1502,6 +1508,7 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
     server.persister().flush();
@@ -1865,6 +1872,7 @@ async fn existing_single_server_data_is_migrated() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     })
     .unwrap();
     // Moved into virtual server 1, imported into the database, kept as backup.
@@ -2122,6 +2130,7 @@ async fn chat_history_survives_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
     let addr = server.local_addr().unwrap().to_string();
@@ -3006,6 +3015,7 @@ async fn only_permanent_channels_are_stored() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
@@ -3056,4 +3066,110 @@ async fn only_permanent_channels_are_stored() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(names, vec!["Lobby", "Fest"]);
+}
+
+// ---- files in channels ----
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data))
+}
+
+async fn channel_files(c: &mut Connected, channel: ChannelId) -> Vec<ChannelFileInfo> {
+    c.session.send(ClientMsg::ListChannelFiles { channel }).unwrap();
+    let ServerMsg::ChannelFiles { entries, .. } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ChannelFiles { channel: ch, .. } if *ch == channel)).await
+    else {
+        unreachable!()
+    };
+    entries
+}
+
+/// Uploads into a channel; `sha256` may be wrong on purpose.
+async fn put_file(c: &mut Connected, channel: ChannelId, folder: Option<FileEntryId>, name: &str, data: &[u8], sha256: String) {
+    c.session
+        .send(ClientMsg::StartChannelUpload { channel, folder, name: name.into(), size: data.len() as u64, sha256 })
+        .unwrap();
+    let ServerMsg::ChannelUploadReady { upload } =
+        expect_msg(&mut c.events, |m| matches!(m, ServerMsg::ChannelUploadReady { .. })).await
+    else {
+        unreachable!()
+    };
+    c.session.upload(upload, data, data.len() as u64, |_| {}).await.unwrap();
+}
+
+async fn get_file(c: &mut Connected, channel: ChannelId, id: FileEntryId, offset: u64) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    c.session.send(ClientMsg::DownloadChannelFile { channel, id, offset }).unwrap();
+    let want = channel_file_stream_id(id);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match c.events.recv().await.expect("event stream ended") {
+                Event::File { id: got, size, mut stream } if got == want => {
+                    let mut data = Vec::new();
+                    (&mut stream).take(size).read_to_end(&mut data).await.unwrap();
+                    return data;
+                }
+                Event::Message(ServerMsg::Error { message, .. }) => panic!("download refused: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the file")
+}
+
+#[tokio::test]
+async fn channel_files_upload_browse_resume_and_rights() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+    let lobby = admin.welcome.default_channel;
+    assert!(admin.welcome.server.channel_files);
+
+    // A folder, and a file in it, checked against its checksum.
+    admin.session.send(ClientMsg::CreateFileFolder { channel: lobby, parent: None, name: "Mods".into() }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { channel } if *channel == lobby)).await;
+    let folder = channel_files(&mut admin, lobby).await[0].id;
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    put_file(&mut admin, lobby, Some(folder), "pack.zip", &data, sha256_hex(&data)).await;
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+
+    // Normal users see and download (also from the middle, to resume) ...
+    let list = channel_files(&mut user, lobby).await;
+    let file = list.iter().find(|e| e.name == "pack.zip").unwrap();
+    assert_eq!((file.parent, file.size, file.sha256.clone()), (Some(folder), data.len() as u64, sha256_hex(&data)));
+    assert_eq!(get_file(&mut user, lobby, file.id, 0).await, data);
+    assert_eq!(get_file(&mut user, lobby, file.id, 150_000).await, data[150_000..]);
+    // ... but may not upload or delete others' files.
+    user.session
+        .send(ClientMsg::StartChannelUpload { channel: lobby, folder: None, name: "x".into(), size: 1, sha256: "0".repeat(64) })
+        .unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    user.session.send(ClientMsg::DeleteChannelFile { channel: lobby, id: folder }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // A damaged upload doesn't stay; the same name twice isn't allowed.
+    put_file(&mut admin, lobby, None, "kaputt.bin", b"hallo", sha256_hex(b"anders")).await;
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { message, .. } if message.contains("Prüfsumme"))).await;
+    admin
+        .session
+        .send(ClientMsg::CreateFileFolder { channel: lobby, parent: None, name: "mods".into() })
+        .unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::NameInUse, .. })).await;
+    assert_eq!(channel_files(&mut admin, lobby).await.len(), 2);
+
+    // Deleting the folder takes its content along.
+    admin.session.send(ClientMsg::DeleteChannelFile { channel: lobby, id: folder }).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+    assert!(channel_files(&mut admin, lobby).await.is_empty());
+
+    // The server admin can turn it off.
+    let mut off = base_update();
+    off.default_channel = lobby;
+    off.channel_files = false;
+    admin.session.send(ClientMsg::SetServerSettings(off)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ServerUpdated(info) if !info.channel_files)).await;
+    user.session.send(ClientMsg::ListChannelFiles { channel: lobby }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }

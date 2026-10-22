@@ -27,6 +27,17 @@ const MIN_TRANSFER_RATE: u64 = 16 * 1024;
 enum Destination {
     Inline,
     Save { path: PathBuf, name: String },
+    /// A channel file for the transfer queue (job id).
+    ChannelFile(u64),
+}
+
+/// The transfer queue asked for a channel file arriving as `stream_id`.
+pub fn expect_channel_file(app: &App, stream_id: String, job: u64) {
+    app.transfers
+        .downloads
+        .lock()
+        .unwrap()
+        .insert(stream_id, (Destination::ChannelFile(job), Instant::now()));
 }
 
 struct PendingUpload {
@@ -77,7 +88,7 @@ impl Transfers {
 }
 
 /// A file name from the server, made safe to suggest when saving.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
@@ -245,6 +256,7 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
         None => {
             let _ = stream.stop(0u32.into());
         }
+        Some(Destination::ChannelFile(job)) => crate::channel_files::receive(app, job, size, stream),
         Some(Destination::Inline) => {
             if size > MAX_INLINE_IMAGE {
                 let _ = stream.stop(0u32.into());

@@ -1,6 +1,7 @@
 //! Tauri client: owns the server connection and audio engine and mirrors the
 //! server state to the web UI through events.
 
+mod channel_files;
 mod files;
 mod identities;
 mod settings;
@@ -40,7 +41,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 18] = [
+const PERMISSION_NAMES: [(Permissions, &str); 21] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -58,6 +59,9 @@ const PERMISSION_NAMES: [(Permissions, &str); 18] = [
     (Permissions::ASSIGN_CHANNEL_GROUPS, "assign_channel_groups"),
     (Permissions::DELETE_MESSAGES, "delete_messages"),
     (Permissions::CREATE_TEMPORARY_CHANNEL, "create_temporary_channel"),
+    (Permissions::BROWSE_FILES, "browse_files"),
+    (Permissions::UPLOAD_CHANNEL_FILES, "upload_channel_files"),
+    (Permissions::MANAGE_FILES, "manage_files"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -81,6 +85,9 @@ struct PermView {
     assign_channel_groups: bool,
     delete_messages: bool,
     create_temporary_channel: bool,
+    browse_files: bool,
+    upload_channel_files: bool,
+    manage_files: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -104,6 +111,9 @@ impl From<Permissions> for PermView {
             assign_channel_groups: p.contains(Permissions::ASSIGN_CHANNEL_GROUPS),
             delete_messages: p.contains(Permissions::DELETE_MESSAGES),
             create_temporary_channel: p.contains(Permissions::CREATE_TEMPORARY_CHANNEL),
+            browse_files: p.contains(Permissions::BROWSE_FILES),
+            upload_channel_files: p.contains(Permissions::UPLOAD_CHANNEL_FILES),
+            manage_files: p.contains(Permissions::MANAGE_FILES),
         }
     }
 }
@@ -120,6 +130,8 @@ struct Snapshot {
     description: String,
     max_clients: usize,
     has_password: bool,
+    /// Channels have file storage on this server.
+    channel_files: bool,
     server_icon: Icon,
     my_id: ClientId,
     default_channel: ChannelId,
@@ -147,6 +159,15 @@ struct ChatEvent {
     time_ms: u64,
     system: bool,
     attachment: Option<Attachment>,
+}
+
+#[derive(Clone, Serialize)]
+struct ChannelFilesEvent {
+    channel: ChannelId,
+    entries: Vec<ChannelFileInfo>,
+    used: u64,
+    capacity: u64,
+    max_file: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -364,6 +385,7 @@ impl Active {
             max_clients: self.server.max_clients,
             has_password: self.server.has_password,
             server_icon: self.server.icon.clone(),
+            channel_files: self.server.channel_files,
             my_id: self.my_id,
             default_channel: self.default_channel,
             channels: self.channels.values().cloned().collect(),
@@ -509,6 +531,8 @@ pub struct App {
     /// Registered global keys by shortcut id.
     hotkeys: Mutex<HashMap<u32, Hotkey>>,
     transfers: files::Transfers,
+    /// Uploads and downloads of channel files.
+    file_queue: channel_files::Queue,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -643,6 +667,7 @@ impl App {
             pending_link: Mutex::new(None),
             hotkeys: Mutex::new(HashMap::new()),
             transfers: files::Transfers::default(),
+            file_queue: channel_files::Queue::default(),
         })
     }
 
@@ -1113,6 +1138,7 @@ impl App {
     fn drop_connection(&self, tab: TabId) {
         // Nothing announced to one server may go to another.
         self.transfers.reset(tab);
+        channel_files::connection_lost(&files::app_arc(self), tab);
         let old = self.tabs.lock().unwrap().get_mut(&tab).and_then(|t| t.active.take());
         if let Some(a) = old {
             a.session.close();
@@ -1402,6 +1428,18 @@ impl App {
                 changed = false;
                 self.emit_tab(tab, "message-edited", MessageEditedEvent { id, text });
             }
+            ServerMsg::ChannelUploadReady { upload } => {
+                changed = false;
+                channel_files::upload_ready(&files::app_arc(self), tab, upload);
+            }
+            ServerMsg::ChannelFiles { channel, entries, used, capacity, max_file } => {
+                changed = false;
+                self.emit_tab(tab, "channel-files", ChannelFilesEvent { channel, entries, used, capacity, max_file });
+            }
+            ServerMsg::ChannelFilesChanged { channel } => {
+                changed = false;
+                self.emit_tab(tab, "channel-files-changed", channel);
+            }
             ServerMsg::UploadReady { upload } => {
                 changed = false;
                 files::start_upload(files::app_arc(self), tab, a.session.clone(), upload);
@@ -1410,6 +1448,7 @@ impl App {
                 changed = false;
                 // If it was the answer to an announced upload, that upload is off.
                 self.transfers.reset(tab);
+                channel_files::server_error(&files::app_arc(self), tab, &message);
                 self.notice("error", message);
             }
             ServerMsg::ServerUpdated(info) => {
@@ -2214,6 +2253,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("banlist", "Bannliste", 720.0, 520.0, true),
     ("instance", "Instanz verwalten", 800.0, 700.0, true),
     ("invite", "Einladen", 680.0, 600.0, true),
+    ("files", "Dateien", 900.0, 640.0, true),
 ];
 
 /// Opens a dialog in its own window (or brings an open one to the front).
@@ -2490,6 +2530,12 @@ pub fn run() {
             files::share_file,
             files::fetch_image,
             files::save_attachment,
+            channel_files::channel_files_upload,
+            channel_files::channel_files_download,
+            channel_files::transfers_list,
+            channel_files::transfer_cancel,
+            channel_files::transfer_retry,
+            channel_files::transfers_clear,
             trust_fingerprint,
             disconnect,
             quit_app,

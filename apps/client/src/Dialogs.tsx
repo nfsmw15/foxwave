@@ -590,7 +590,7 @@ export function ServerSettingsDialog(p: {
   );
   const submit = () => {
     const change: PasswordChange = removePassword ? "Remove" : password ? { Set: password } : "Keep";
-    const { has_password: _, quota: _q, ...rest } = s;
+    const { has_password: _, quota: _q, channel_files_disabled_by_operator: _o, ...rest } = s;
     p.onSubmit({ SetServerSettings: { ...rest, password: change } });
     p.onClose();
   };
@@ -652,6 +652,17 @@ export function ServerSettingsDialog(p: {
         <input type="checkbox" checked={s.chat_history} onChange={(e) => set("chat_history", e.target.checked)} />
         Chatverlauf speichern (Server- und Kanal-Chat, die letzten 100 Nachrichten je Kanal; Abschalten löscht ihn)
       </label>
+      {s.channel_files_disabled_by_operator || s.quota.channel_files_bytes === 0 ? (
+        <p className="hint">
+          Dateiablage in Kanälen: {s.channel_files_disabled_by_operator ? "vom Betreiber abgeschaltet" : "von der Instanz nicht freigegeben"}.
+        </p>
+      ) : (
+        <label className="check">
+          <input type="checkbox" checked={s.channel_files} onChange={(e) => set("channel_files", e.target.checked)} />
+          Dateiablage in Kanälen (bis {Math.round(s.quota.channel_files_bytes / (1024 * 1024 * 1024))} GB; wer was darf,
+          steht unter Gruppen & Rechte)
+        </label>
+      )}
       <fieldset>
         <legend>Server-Icon</legend>
         <IconPicker value={s.icon} fallback="server" onChange={(icon) => set("icon", icon)} />

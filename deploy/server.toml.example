@@ -26,6 +26,19 @@ level = "info"
 # nächsten Besuch (dann wird sie durch die neue ersetzt).
 keep_ip_days = 30
 
+[channel_files]
+# Dateiablage in Kanälen. false schaltet sie für alle virtuellen Server ab.
+enabled = true
+# Wo die Dateien liegen (Standard: channel-files im Datenverzeichnis).
+# Beim systemd-Dienst muss ein anderer Ordner zusätzlich in
+# ReadWritePaths= der Dienst-Datei stehen.
+#dir = "/srv/voicechat-dateien"
+# Platz für alle virtuellen Server zusammen, in GB (Standard: kein
+# Gesamtlimit, nur das Kontingent jedes Servers).
+#max_total_gb = 100
+# Größte einzelne Datei in GB (Standard: wie im Kontingent des Servers).
+#max_file_gb = 4
+
 # Startwerte für einen neuen Server. Sie gelten nur beim allerersten Start;
 # danach ändern Admins alles im Client („Server bearbeiten“).
 [new_server]
