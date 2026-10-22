@@ -86,7 +86,11 @@ export interface ChannelInfo {
   /** Talk power needed to speak here; 0 = everyone who may talk. */
   needed_talk_power: number;
   access: ChannelAccess;
+  lifetime: ChannelLifetime;
 }
+
+/** Stored for good, gone at the next server restart, or gone once empty. */
+export type ChannelLifetime = "Permanent" | "SemiPermanent" | "Temporary";
 
 /** Group ids per action; null = everyone. Admins are never restricted. */
 export interface ChannelAccess {
@@ -146,6 +150,7 @@ export interface Perms {
   grant_talk: boolean;
   assign_channel_groups: boolean;
   delete_messages: boolean;
+  create_temporary_channel: boolean;
 }
 
 export interface GroupView {
@@ -179,6 +184,7 @@ export const PERMISSIONS: { name: string; bit: number; label: string; descriptio
   { name: "create_invites", bit: 1 << 12, label: "Einladungen erstellen", description: "Einladungslinks, die am Server-Passwort vorbei führen" },
   { name: "assign_channel_groups", bit: 1 << 15, label: "Kanalgruppen vergeben", description: "Anderen in einem Kanal z. B. Operator oder Kanal-Admin geben" },
   { name: "grant_talk", bit: 1 << 14, label: "Sprecherlaubnis erteilen", description: "Auch wer zu wenig Sprechkraft hat, darf dann im Kanal sprechen" },
+  { name: "create_temporary_channel", bit: 1 << 17, label: "Temporäre Kanäle erstellen", description: "Kanäle, die verschwinden, sobald niemand mehr drin ist" },
   { name: "delete_messages", bit: 1 << 16, label: "Fremde Nachrichten löschen", description: "Nachrichten von Nutzern mit niedrigerem Rang entfernen (eigene darf jeder löschen)" },
   { name: "upload_files", bit: 1 << 13, label: "Dateien teilen", description: "Bilder und Dateien im Chat senden" },
   { name: "edit_server", bit: 1 << 10, label: "Server bearbeiten", description: "Name, Passwort, Limits, Icon" },
@@ -199,6 +205,7 @@ export const CHANNEL_SCOPED = [
   "grant_talk",
   "assign_channel_groups",
   "delete_messages",
+  "create_temporary_channel",
 ];
 
 /** Our rights in a channel (falls back to the server-wide ones). */
@@ -496,6 +503,7 @@ export type ClientMsg =
         icon: Icon;
         needed_talk_power: number;
         access: ChannelAccess;
+        lifetime: ChannelLifetime;
       };
     }
   | {
@@ -509,6 +517,7 @@ export type ClientMsg =
         icon: Icon | null;
         needed_talk_power: number | null;
         access: ChannelAccess | null;
+        lifetime: ChannelLifetime | null;
       };
     }
   | { DeleteChannel: { channel: number } }

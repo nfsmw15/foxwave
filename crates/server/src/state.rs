@@ -24,6 +24,8 @@ use crate::persist::{
     StoredUser, GROUP_ADMIN,
 };
 
+const LIFETIME_BELOW: &str = "Ein Kanal kann nicht länger bestehen als sein Oberkanal";
+
 /// Uploaded icons kept at most (each up to MAX_ICON_BYTES).
 const MAX_STORED_ICONS: usize = 256;
 /// Icon downloads per client: sustained rate and burst.
@@ -901,6 +903,7 @@ impl State {
             self.broadcast(&ServerMsg::ClientLeft { id, reason });
         }
         self.collect_avatars();
+        self.collect_temporary_channels();
     }
 
     /// Drops pictures no online client uses any more.
@@ -1082,7 +1085,8 @@ impl State {
                 icon,
                 needed_talk_power,
                 access,
-            } => self.create_channel(id, parent, name, topic, password, codec, icon, needed_talk_power, access),
+                lifetime,
+            } => self.create_channel(id, parent, name, topic, password, codec, icon, needed_talk_power, access, lifetime),
             ClientMsg::EditChannel {
                 channel,
                 name,
@@ -1092,7 +1096,8 @@ impl State {
                 icon,
                 needed_talk_power,
                 access,
-            } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access),
+                lifetime,
+            } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access, lifetime),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveChannel { channel, parent, after } => self.move_channel(id, channel, parent, after),
             ClientMsg::MoveClient { client, channel } => {
@@ -1394,6 +1399,7 @@ impl State {
             c.channel_group = channel_group;
         });
         self.send_history(client, Some(channel));
+        self.collect_temporary_channels();
         Ok(())
     }
 
@@ -1517,23 +1523,25 @@ impl State {
         icon: Icon,
         needed_talk_power: u32,
         access: ChannelAccess,
+        lifetime: ChannelLifetime,
     ) -> Reply {
-        match parent {
-            // Below a channel, its channel admins may create too.
-            Some(p) => self.require_in(id, p, Permissions::CREATE_CHANNEL)?,
-            None => self.require(id, Permissions::CREATE_CHANNEL)?,
-        }
+        // Below a channel, its channel admins may create too.
+        self.create_permission(id, parent, lifetime)?;
         self.rate(id, |s| &mut s.channel_ops)?;
         if let Some(p) = parent {
             let Some(parent) = self.db.channels.get(&p) else {
                 return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
             };
+            if !lifetime.fits_below(parent.lifetime) {
+                return deny(ErrorCode::InvalidRequest, LIFETIME_BELOW);
+            }
             // The access list limits server groups; a channel group that grants
             // creating here (the parent's channel admin) isn't limited by it.
             let uid = &self.sessions[&id].info.uid;
-            let by_channel_group = self
-                .channel_group_perms(self.channel_group_of(uid, p))
-                .contains(Permissions::CREATE_CHANNEL);
+            let group_perms = self.channel_group_perms(self.channel_group_of(uid, p));
+            let by_channel_group = group_perms.contains(Permissions::CREATE_CHANNEL)
+                || (lifetime == ChannelLifetime::Temporary
+                    && group_perms.contains(Permissions::CREATE_TEMPORARY_CHANNEL));
             if !self.unrestricted(id)
                 && !by_channel_group
                 && !ChannelAccess::allows(&parent.access.subchannels, self.group_of(id))
@@ -1594,6 +1602,7 @@ impl State {
             icon,
             needed_talk_power,
             access,
+            lifetime,
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
@@ -1603,7 +1612,53 @@ impl State {
         // Like TeamSpeak: whoever creates a channel is its channel admin.
         self.make_channel_admin(id, new_id);
         self.save();
+        // A temporary channel would be gone at once without anyone in it:
+        // its creator goes in.
+        if lifetime == ChannelLifetime::Temporary {
+            self.move_client(id, new_id)?;
+        }
         Ok(())
+    }
+
+    /// Creating a channel of this kind under `parent`: CREATE_CHANNEL allows
+    /// every kind, CREATE_TEMPORARY_CHANNEL only temporary ones.
+    fn create_permission(&self, id: ClientId, parent: Option<ChannelId>, lifetime: ChannelLifetime) -> Reply {
+        let perms = match parent {
+            Some(p) => self.perms_in(id, p),
+            None => self.permissions(id),
+        };
+        let temporary_ok =
+            lifetime == ChannelLifetime::Temporary && perms.contains(Permissions::CREATE_TEMPORARY_CHANNEL);
+        if perms.contains(Permissions::CREATE_CHANNEL) || temporary_ok {
+            Ok(())
+        } else {
+            deny(ErrorCode::PermissionDenied, "Dafür fehlen dir die Rechte")
+        }
+    }
+
+    /// Deletes temporary channels nobody is in (nor in their subchannels),
+    /// parents after their last subchannel.
+    pub(super) fn collect_temporary_channels(&mut self) {
+        loop {
+            let empty: Vec<ChannelId> = self
+                .db
+                .channels
+                .values()
+                .filter(|c| {
+                    c.lifetime == ChannelLifetime::Temporary
+                        && c.id != self.db.default_channel
+                        && !self.sessions.values().any(|s| s.info.channel == c.id)
+                        && !self.db.channels.values().any(|x| x.parent == Some(c.id))
+                })
+                .map(|c| c.id)
+                .collect();
+            if empty.is_empty() {
+                break;
+            }
+            for channel in empty {
+                self.remove_channel(channel);
+            }
+        }
     }
 
     fn edit_channel(
@@ -1617,12 +1672,27 @@ impl State {
         icon: Option<Icon>,
         needed_talk_power: Option<u32>,
         access: Option<ChannelAccess>,
+        lifetime: Option<ChannelLifetime>,
     ) -> Reply {
         self.require_in(id, channel, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
-        let Some(parent) = self.db.channels.get(&channel).map(|c| c.parent) else {
+        let Some((parent, current)) = self.db.channels.get(&channel).map(|c| (c.parent, c.lifetime)) else {
             return deny(ErrorCode::NotFound, "Kanal existiert nicht");
         };
+        let lifetime = lifetime.filter(|l| *l != current);
+        if let Some(l) = lifetime {
+            if channel == self.db.default_channel && l != ChannelLifetime::Permanent {
+                return deny(ErrorCode::InvalidRequest, "Der Standardkanal muss dauerhaft sein");
+            }
+            // Making it last longer is like creating it as such.
+            self.create_permission(id, parent, l)?;
+            if parent.is_some_and(|p| !l.fits_below(self.db.channels[&p].lifetime)) {
+                return deny(ErrorCode::InvalidRequest, LIFETIME_BELOW);
+            }
+            if self.db.channels.values().any(|c| c.parent == Some(channel) && !c.lifetime.fits_below(l)) {
+                return deny(ErrorCode::InvalidRequest, "Erst die Unterkanäle ändern: sie dürfen nicht länger bestehen");
+            }
+        }
         let name = match name {
             Some(n) => {
                 let Some(n) = clean_name(&n, MAX_CHANNEL_NAME_LEN) else {
@@ -1682,9 +1752,13 @@ impl State {
         if let Some(i) = icon {
             ch.icon = i;
         }
+        if let Some(l) = lifetime {
+            ch.lifetime = l;
+        }
         let info = ch.info();
         self.save();
         self.broadcast(&ServerMsg::ChannelUpdated(info));
+        self.collect_temporary_channels();
         Ok(())
     }
 
@@ -1746,6 +1820,9 @@ impl State {
             }
             if self.is_within(Some(p), channel) {
                 return deny(ErrorCode::InvalidRequest, "Ein Kanal kann nicht in sich selbst verschoben werden");
+            }
+            if !self.db.channels[&channel].lifetime.fits_below(self.db.channels[&p].lifetime) {
+                return deny(ErrorCode::InvalidRequest, LIFETIME_BELOW);
             }
         }
         if self.depth(parent) + self.subtree_height(channel) > MAX_CHANNEL_DEPTH {
@@ -1809,6 +1886,12 @@ impl State {
         if occupied || has_children {
             return deny(ErrorCode::ChannelNotEmpty, "Kanal ist nicht leer");
         }
+        self.remove_channel(channel);
+        Ok(())
+    }
+
+    /// Removes an empty channel without subchannels.
+    fn remove_channel(&mut self, channel: ChannelId) {
         self.db.channels.remove(&channel);
         self.db.channel_members.remove(&channel);
         if let Some(q) = self.history.channels.remove(&channel) {
@@ -1817,7 +1900,6 @@ impl State {
         }
         self.save();
         self.broadcast(&ServerMsg::ChannelDeleted { id: channel });
-        Ok(())
     }
 
     fn kick(&mut self, id: ClientId, client: ClientId, reason: String) -> Reply {
@@ -1999,6 +2081,9 @@ impl State {
         }
         if !self.db.channels.contains_key(&u.default_channel) {
             return deny(ErrorCode::NotFound, "Standardkanal existiert nicht");
+        }
+        if self.db.channels[&u.default_channel].lifetime != ChannelLifetime::Permanent {
+            return deny(ErrorCode::InvalidRequest, "Der Standardkanal muss dauerhaft sein");
         }
         let password_changed = !matches!(u.password, PasswordChange::Keep);
         let password = match u.password {

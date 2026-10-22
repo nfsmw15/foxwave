@@ -7,6 +7,8 @@ import {
   channelLabel,
   errorText,
   type BanInfo,
+  type ChannelInfo,
+  type ChannelLifetime,
   type Bookmark,
   type ChannelGroupMember,
   type ClientMsg,
@@ -49,6 +51,22 @@ export function windowRoute(): { kind: WindowKind; params: Record<string, unknow
     params = {};
   }
   return { kind, params };
+}
+
+/** Kinds a new or edited channel may be: CREATE_CHANNEL allows all,
+ * CREATE_TEMPORARY_CHANNEL only temporary ones; none may outlive the
+ * parent, and the default channel stays permanent. */
+function channelLifetimes(snap: Snapshot, parent: number | null, edit: ChannelInfo | undefined): ChannelLifetime[] {
+  const order: ChannelLifetime[] = ["Temporary", "SemiPermanent", "Permanent"];
+  const here = parent === null ? snap.perms : permsIn(snap, parent);
+  const parentKind = snap.channels.find((c) => c.id === parent)?.lifetime ?? "Permanent";
+  const longest = order.indexOf(parentKind);
+  const allowed = order.filter(
+    (l, i) => i <= longest && (here.create_channel || (l === "Temporary" && here.create_temporary_channel)),
+  );
+  if (edit?.id === snap.default_channel) return ["Permanent"];
+  if (edit && !allowed.includes(edit.lifetime)) allowed.push(edit.lifetime);
+  return order.filter((l) => allowed.includes(l)).reverse();
 }
 
 /** Requests a dialog sends when it opens; the replies arrive as events. */
@@ -225,6 +243,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
                 />
               ) : undefined
             }
+            lifetimes={channelLifetimes(snap, parent, edit)}
             onSubmit={send}
             onClose={close}
           />

@@ -126,6 +126,12 @@ export function ChannelTree(p: Props) {
               <StatusIcon name="talker" title={`Moderiert: Sprechkraft ${ch.needed_talk_power} nötig`} tone="warn" />
             )
           )}
+          {ch.lifetime === "Temporary" && (
+            <StatusIcon name="hourglass" title="Temporär: verschwindet, sobald niemand mehr drin ist" tone="muted" />
+          )}
+          {ch.lifetime === "SemiPermanent" && (
+            <StatusIcon name="clock" title="Besteht bis zum Neustart des Servers" tone="muted" />
+          )}
           {ch.access.join !== null && <StatusIcon name="shieldSmall" title="Nur für bestimmte Gruppen" tone="muted" />}
           {ch.id === p.snap.default_channel && <StatusIcon name="star" title="Standardkanal für neue Nutzer" tone="warn" />}
         </div>

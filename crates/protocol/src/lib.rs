@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -111,8 +111,11 @@ impl Permissions {
     pub const ASSIGN_CHANNEL_GROUPS: Self = Self(1 << 15);
     /// Remove other people's chat messages (own ones anyone may delete).
     pub const DELETE_MESSAGES: Self = Self(1 << 16);
+    /// Create temporary channels (gone once empty); CREATE_CHANNEL allows
+    /// every kind.
+    pub const CREATE_TEMPORARY_CHANNEL: Self = Self(1 << 17);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 17) - 1);
+    pub const KNOWN: Self = Self((1 << 18) - 1);
     /// What a channel group can grant: rights that make sense in one
     /// channel (and its subchannels).
     pub const CHANNEL_SCOPED: Self = Self(
@@ -124,7 +127,8 @@ impl Permissions {
             | Self::JOIN_WITHOUT_PASSWORD.0
             | Self::GRANT_TALK.0
             | Self::ASSIGN_CHANNEL_GROUPS.0
-            | Self::DELETE_MESSAGES.0,
+            | Self::DELETE_MESSAGES.0
+            | Self::CREATE_TEMPORARY_CHANNEL.0,
     );
     pub const ALL: Self = Self(u64::MAX);
 
@@ -297,6 +301,34 @@ pub struct ChannelInfo {
     /// Talk power needed to speak here (0: everyone who may talk at all).
     pub needed_talk_power: u32,
     pub access: ChannelAccess,
+    pub lifetime: ChannelLifetime,
+}
+
+/// How long a channel exists (as in TeamSpeak).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelLifetime {
+    /// Stored; stays until deleted.
+    #[default]
+    Permanent,
+    /// Not stored: gone when the server restarts.
+    SemiPermanent,
+    /// Deleted as soon as nobody is in it (or its subchannels).
+    Temporary,
+}
+
+impl ChannelLifetime {
+    /// A channel may only lie below one that lives at least as long.
+    pub fn fits_below(self, parent: Self) -> bool {
+        self.rank() <= parent.rank()
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Temporary => 0,
+            Self::SemiPermanent => 1,
+            Self::Permanent => 2,
+        }
+    }
 }
 
 /// Which groups may do what in a channel. `None` means everyone; admins
@@ -403,6 +435,7 @@ pub enum ClientMsg {
         icon: Icon,
         needed_talk_power: u32,
         access: ChannelAccess,
+        lifetime: ChannelLifetime,
     },
     EditChannel {
         channel: ChannelId,
@@ -414,6 +447,7 @@ pub enum ClientMsg {
         icon: Option<Icon>,
         needed_talk_power: Option<u32>,
         access: Option<ChannelAccess>,
+        lifetime: Option<ChannelLifetime>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -1462,6 +1496,7 @@ mod tests {
             codec: Codec::DEFAULT,
             icon: Icon::Custom("a".repeat(64)),
             needed_talk_power: u32::MAX,
+            lifetime: ChannelLifetime::Temporary,
             access: ChannelAccess {
                 join: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),
                 text: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),

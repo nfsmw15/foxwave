@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
-import { channelLabel, codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type SpacerAlign } from "./api";
+import { channelLabel, codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type ChannelLifetime, type SpacerAlign } from "./api";
 import type {
   BanInfo,
   ChannelAccess,
@@ -138,6 +138,12 @@ function AccessEditor(p: { value: ChannelAccess; groups: GroupView[]; isDefault:
   );
 }
 
+const LIFETIMES: [ChannelLifetime, string][] = [
+  ["Permanent", "Dauerhaft"],
+  ["SemiPermanent", "Bis zum Neustart des Servers"],
+  ["Temporary", "Temporär (bis er leer ist)"],
+];
+
 export function ChannelDialog(p: {
   parent: number | null;
   parentName?: string;
@@ -148,9 +154,14 @@ export function ChannelDialog(p: {
   siblingNames: string[];
   /** Shown before the buttons (e.g. the channel's group members). */
   extra?: ReactNode;
+  /** Kinds this channel may be (by rights and the parent's kind). */
+  lifetimes: ChannelLifetime[];
   onSubmit: (msg: ClientMsg) => void;
   onClose: () => void;
 }) {
+  const [lifetime, setLifetime] = useState<ChannelLifetime>(
+    p.edit?.lifetime ?? (p.lifetimes.includes("Permanent") ? "Permanent" : (p.lifetimes[0] ?? "Temporary")),
+  );
   const [talkPower, setTalkPower] = useState(p.edit?.needed_talk_power ?? 0);
   const [access, setAccess] = useState<ChannelAccess>(p.edit?.access ?? OPEN_ACCESS);
   const existingSpacer = p.edit ? parseSpacer(p.edit.name) : null;
@@ -186,6 +197,7 @@ export function ChannelDialog(p: {
           icon: JSON.stringify(icon) !== JSON.stringify(p.edit.icon) ? icon : null,
           needed_talk_power: talkPower !== p.edit.needed_talk_power ? talkPower : null,
           access: JSON.stringify(access) !== JSON.stringify(p.edit.access) ? access : null,
+          lifetime: lifetime !== p.edit.lifetime ? lifetime : null,
         },
       });
     } else {
@@ -199,6 +211,7 @@ export function ChannelDialog(p: {
           icon,
           needed_talk_power: talkPower,
           access,
+          lifetime,
         },
       });
     }
@@ -268,6 +281,27 @@ export function ChannelDialog(p: {
           Name
           <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
         </label>
+      )}
+      {p.lifetimes.length > 1 && (
+        <label>
+          Bestehen
+          <select value={lifetime} onChange={(e) => setLifetime(e.target.value as ChannelLifetime)}>
+            {LIFETIMES.filter(([l]) => p.lifetimes.includes(l)).map(([l, label]) => (
+              <option key={l} value={l}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {lifetime !== "Permanent" && (
+        <p className="hint">
+          {lifetime === "Temporary"
+            ? p.edit
+              ? "Der Kanal wird gelöscht, sobald niemand mehr darin oder in seinen Unterkanälen ist."
+              : "Du kommst direkt in den Kanal. Er wird gelöscht, sobald niemand mehr darin ist."
+            : "Der Kanal verschwindet, wenn der Server neu startet."}
+        </p>
       )}
       <label>
         Thema

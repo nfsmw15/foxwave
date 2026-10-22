@@ -19,7 +19,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use voicechat_protocol::{GroupInfo, HistoryEntry, InstanceSettings, Permissions};
+use voicechat_protocol::{ChannelId, ChannelLifetime, GroupInfo, HistoryEntry, InstanceSettings, Permissions};
 
 use crate::files::StoredFile;
 use crate::instance::{InstanceData, VServerEntry};
@@ -418,8 +418,10 @@ fn group_rows(vs: u32, groups: &BTreeMap<u32, GroupInfo>) -> Vec<Row> {
         .collect()
 }
 
-/// A virtual server's data as table rows.
+/// A virtual server's data as table rows. Channels that don't outlive a
+/// restart (and channel group assignments in them) are left out.
 fn server_rows(vs: u32, db: &Persisted) -> Vec<(&'static Table, Vec<Row>)> {
+    let stored = |c: &ChannelId| db.channels.get(c).is_some_and(|c| c.lifetime == ChannelLifetime::Permanent);
     let settings = db.settings.as_ref().expect("settings exist once a server is open");
     vec![
         (
@@ -446,6 +448,7 @@ fn server_rows(vs: u32, db: &Persisted) -> Vec<(&'static Table, Vec<Row>)> {
             &CHANNELS,
             db.channels
                 .values()
+                .filter(|c| stored(&c.id))
                 .map(|c| {
                     vec![
                         int(vs),
@@ -476,6 +479,7 @@ fn server_rows(vs: u32, db: &Persisted) -> Vec<(&'static Table, Vec<Row>)> {
             &CHANNEL_MEMBERS,
             db.channel_members
                 .iter()
+                .filter(|(ch, _)| stored(ch))
                 .flat_map(|(ch, members)| {
                     members
                         .iter()
@@ -979,6 +983,7 @@ fn load_vserver(conn: &Connection, vs: u32) -> anyhow::Result<Option<Persisted>>
                     icon: parse(&r.get::<_, String>(7)?)?,
                     needed_talk_power: r.get(8)?,
                     access: parse(&r.get::<_, String>(9)?)?,
+                    lifetime: ChannelLifetime::Permanent,
                 },
             ))
         })?

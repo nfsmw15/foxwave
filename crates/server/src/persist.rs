@@ -15,7 +15,7 @@ use crate::db::Store;
 use crate::files::StoredFile;
 use crate::instance::InstanceData;
 use crate::state::KnownClientRecord;
-use voicechat_protocol::{BanInfo, ChannelAccess, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use voicechat_protocol::{BanInfo, ChannelAccess, ChannelLifetime, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -50,7 +50,8 @@ pub fn default_channel_groups() -> BTreeMap<GroupId, GroupInfo> {
         .union(Permissions::JOIN_WITHOUT_PASSWORD)
         .union(Permissions::GRANT_TALK)
         .union(Permissions::ASSIGN_CHANNEL_GROUPS)
-        .union(Permissions::DELETE_MESSAGES);
+        .union(Permissions::DELETE_MESSAGES)
+        .union(Permissions::CREATE_TEMPORARY_CHANNEL);
     let operator = Permissions::MOVE_CLIENTS
         .union(Permissions::KICK_CLIENTS)
         .union(Permissions::JOIN_WITHOUT_PASSWORD)
@@ -118,6 +119,9 @@ pub struct StoredChannel {
     pub needed_talk_power: u32,
     #[serde(default)]
     pub access: ChannelAccess,
+    /// Only permanent channels are ever stored, so this is never written.
+    #[serde(default, skip_serializing)]
+    pub lifetime: ChannelLifetime,
 }
 
 impl StoredChannel {
@@ -133,6 +137,7 @@ impl StoredChannel {
             icon: self.icon.clone(),
             needed_talk_power: self.needed_talk_power,
             access: self.access.clone(),
+            lifetime: self.lifetime,
         }
     }
 }
@@ -340,7 +345,8 @@ impl Persisted {
             .union(Permissions::CREATE_INVITES)
             .union(Permissions::UPLOAD_FILES)
             .union(Permissions::GRANT_TALK)
-            .union(Permissions::DELETE_MESSAGES);
+            .union(Permissions::DELETE_MESSAGES)
+            .union(Permissions::CREATE_TEMPORARY_CHANNEL);
         // EDIT_SERVER stays with Admin (ALL).
         let groups = [
             (GROUP_ADMIN, "Admin", Permissions::ALL, 100, Icon::Builtin("crown".into())),
@@ -348,7 +354,9 @@ impl Persisted {
             (
                 GROUP_NORMAL,
                 "Normal",
-                Permissions::TALK.union(Permissions::SEND_TEXT),
+                Permissions::TALK
+                    .union(Permissions::SEND_TEXT)
+                    .union(Permissions::CREATE_TEMPORARY_CHANNEL),
                 0,
                 Icon::Default,
             ),
@@ -378,6 +386,7 @@ impl Persisted {
             icon: Icon::Default,
             needed_talk_power: 0,
             access: ChannelAccess::default(),
+            lifetime: ChannelLifetime::Permanent,
         };
         Self {
             channels: BTreeMap::from([(1, lobby)]),

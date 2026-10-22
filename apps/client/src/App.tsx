@@ -66,6 +66,7 @@ const EMPTY: Snapshot = {
     grant_talk: false,
     assign_channel_groups: false,
     delete_messages: false,
+    create_temporary_channel: false,
   },
   can_talk_here: true,
   server_version: "",
@@ -412,7 +413,7 @@ export default function App() {
       });
     // Rights in this channel: server group plus channel group.
     const here = permsIn(snap, ch.id);
-    if (here.create_channel)
+    if (here.create_channel || here.create_temporary_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     if (here.edit_channel)
       items.push({
@@ -600,7 +601,7 @@ export default function App() {
         action: () => openWindow("instance"),
       });
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
-    if (snap.perms.create_channel) {
+    if (snap.perms.create_channel || snap.perms.create_temporary_channel) {
       items.push({ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) });
     }
     // Also for channel admins: they see the rights of their channels there.
@@ -886,7 +887,7 @@ export default function App() {
         {snap.connected && (
           <>
             <span className="sep" />
-            {snap.perms.create_channel && (
+            {(snap.perms.create_channel || snap.perms.create_temporary_channel) && (
               <ToolButton icon="channelAdd" label="Kanal erstellen …" onClick={() => openWindow("channel", { parent: null })} />
             )}
             <ToolButton icon="invite" label="Einladen …" onClick={openInvite} />

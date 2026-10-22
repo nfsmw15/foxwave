@@ -40,7 +40,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 17] = [
+const PERMISSION_NAMES: [(Permissions, &str); 18] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -57,6 +57,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 17] = [
     (Permissions::GRANT_TALK, "grant_talk"),
     (Permissions::ASSIGN_CHANNEL_GROUPS, "assign_channel_groups"),
     (Permissions::DELETE_MESSAGES, "delete_messages"),
+    (Permissions::CREATE_TEMPORARY_CHANNEL, "create_temporary_channel"),
     (Permissions::EDIT_SERVER, "edit_server"),
 ];
 
@@ -79,6 +80,7 @@ struct PermView {
     grant_talk: bool,
     assign_channel_groups: bool,
     delete_messages: bool,
+    create_temporary_channel: bool,
 }
 
 impl From<Permissions> for PermView {
@@ -101,6 +103,7 @@ impl From<Permissions> for PermView {
             grant_talk: p.contains(Permissions::GRANT_TALK),
             assign_channel_groups: p.contains(Permissions::ASSIGN_CHANNEL_GROUPS),
             delete_messages: p.contains(Permissions::DELETE_MESSAGES),
+            create_temporary_channel: p.contains(Permissions::CREATE_TEMPORARY_CHANNEL),
         }
     }
 }
