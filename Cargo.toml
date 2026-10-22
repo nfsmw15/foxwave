@@ -37,6 +37,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Smaller debug builds; dependencies optimized so audio DSP runs in real time.
 [profile.dev]
 debug = "line-tables-only"
+# Incremental data grows by gigabytes with every build and is never cleaned
+# up; full builds of the changed crates are only a little slower.
+incremental = false
 
 [profile.dev.package."*"]
 debug = false
