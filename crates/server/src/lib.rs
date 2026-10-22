@@ -2,6 +2,7 @@
 //! voice forwarding over QUIC.
 
 pub mod config_file;
+mod db;
 mod files;
 mod instance;
 mod limits;
@@ -25,6 +26,7 @@ use voicechat_protocol::*;
 pub use limits::Limits;
 use limits::{Bucket, ConnectionCounter};
 use instance::{valid_quota, vserver_dir, InstanceData, VServerEntry};
+use db::Store;
 use persist::{load_icons, PasswordHash, Persisted, Persister, ServerPassword, StoredSettings};
 use state::{Deferred, Outgoing, State, OUTBOX_CAPACITY};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,6 +79,9 @@ struct VServer {
 
 struct Shared {
     data_dir: PathBuf,
+    store: Arc<Store>,
+    /// Writes the instance data (virtual servers, instance admins).
+    instance_writer: Persister,
     /// Lock order: `instance`, then `vservers`, then a vserver's `state`.
     instance: Mutex<InstanceData>,
     vservers: RwLock<HashMap<u32, Arc<VServer>>>,
@@ -89,14 +94,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn instance_path(&self) -> PathBuf {
-        self.data_dir.join("instance.json")
-    }
-
     fn save_instance(&self, data: &InstanceData) {
-        if let Err(e) = data.save(&self.instance_path()) {
-            tracing::error!("saving instance data failed: {e:#}");
-        }
+        self.instance_writer.save_instance(data);
     }
 
     fn vserver(&self, id: u32) -> Option<Arc<VServer>> {
@@ -144,8 +143,27 @@ pub struct Server {
     pub instance_key: Option<String>,
 }
 
+/// Settings of a new server, from the startup configuration.
+fn initial_settings(name: &str, defaults: &Config, quota: VServerQuota) -> StoredSettings {
+    StoredSettings {
+        name: name.to_string(),
+        description: defaults.description.clone(),
+        max_clients: defaults.limits.max_clients.min(quota.max_clients),
+        max_channels: defaults.limits.max_channels.min(quota.max_channels),
+        min_security_level: defaults.limits.min_security_level,
+        password: defaults
+            .server_password
+            .clone()
+            .filter(|p| !p.is_empty())
+            .map(|p| ServerPassword::new(&p)),
+        icon: Icon::Default,
+        chat_history: true,
+    }
+}
+
 /// Loads (or creates) one virtual server's data and state.
 fn open_vserver(
+    store: &Arc<Store>,
     dir: &std::path::Path,
     id: u32,
     name: &str,
@@ -154,36 +172,25 @@ fn open_vserver(
     reset_settings: bool,
 ) -> anyhow::Result<(Arc<VServer>, Option<String>)> {
     std::fs::create_dir_all(dir)?;
-    let db_path = dir.join("server.json");
-    let mut db = Persisted::load_or_create(&db_path)?;
+    let mut db = match store.load_vserver(id)? {
+        Some(db) => db,
+        None => Persisted::fresh(),
+    };
+    db.upgrade();
     let admin_key = db.ensure_admin_key();
     if db.settings.is_none() || reset_settings {
-        db.settings = Some(StoredSettings {
-            name: name.to_string(),
-            description: defaults.description.clone(),
-            max_clients: defaults.limits.max_clients.min(quota.max_clients),
-            max_channels: defaults.limits.max_channels.min(quota.max_channels),
-            min_security_level: defaults.limits.min_security_level,
-            password: defaults
-                .server_password
-                .clone()
-                .filter(|p| !p.is_empty())
-                .map(|p| ServerPassword::new(&p)),
-            icon: Icon::Default,
-            chat_history: true,
-        });
+        db.settings = Some(initial_settings(name, defaults, quota));
     }
-    db.save(&db_path)?;
-    let persister = Persister::start(db_path)?;
+    store.save_vserver(id, &db)?;
+    let persister = Persister::start(store.clone(), id)?;
     let icons_dir = dir.join("icons");
     let icons = load_icons(&icons_dir)?;
-    let history_path = dir.join("history.json");
-    let history = persist::ChatHistory::load(&history_path);
+    let history = store.load_history(id)?;
     let mut state = State::new(db, persister.clone(), icons_dir, icons);
-    state.set_history(history, history_path);
+    state.set_history(history);
     state.set_quota(quota);
-    state.set_files(files::FileStore::open(dir.join("files"))?);
-    state.set_known_clients(state::KnownClients::load(dir.join("clients.json"), defaults.keep_ip_days));
+    state.set_files(files::FileStore::open(dir.join("files"), store.load_chat_files(id)?)?);
+    state.set_known_clients(state::KnownClients::new(store.load_known(id)?, defaults.keep_ip_days));
     Ok((
         Arc::new(VServer {
             id,
@@ -211,7 +218,7 @@ fn migrate_single_server(data_dir: &std::path::Path, config: &Config) -> anyhow:
     let old_db = data_dir.join("server.json");
     if old_db.exists() {
         tracing::warn!("migrating the existing server into virtual server 1");
-        if let Ok(db) = Persisted::load_or_create(&old_db) {
+        if let Ok(db) = Persisted::load_json(&old_db) {
             if let Some(s) = db.settings {
                 name = s.name;
             }
@@ -236,6 +243,43 @@ fn migrate_single_server(data_dir: &std::path::Path, config: &Config) -> anyhow:
     });
     data.settings.max_connections_per_ip = config.limits.max_connections_per_ip;
     Ok(data)
+}
+
+/// Moves the JSON files of versions before the database into it. The files
+/// are kept, renamed to `*.migrated`, as a backup.
+fn import_json_data(store: &Store, data_dir: &std::path::Path, data: &InstanceData, defaults: &Config) -> anyhow::Result<()> {
+    let mut done = Vec::new();
+    for entry in &data.vservers {
+        let dir = vserver_dir(data_dir, entry.id);
+        let server_json = dir.join("server.json");
+        if !server_json.exists() {
+            continue;
+        }
+        tracing::warn!("importing virtual server {} into the database", entry.id);
+        let mut db = Persisted::load_json(&server_json)?;
+        if db.settings.is_none() {
+            db.settings = Some(initial_settings(&entry.name, defaults, entry.quota));
+        }
+        let history = persist::ChatHistory::load_json(&dir.join("history.json"));
+        let known = state::KnownClients::load_json(&dir.join("clients.json"));
+        let files: Vec<_> = files::FileStore::load_json_index(&dir.join("files")).into();
+        store.import_vserver(entry.id, &db, &history, &known, &files)?;
+        done.push((server_json, dir.join("server.json.migrated")));
+        done.push((dir.join("history.json"), dir.join("history.json.migrated")));
+        done.push((dir.join("clients.json"), dir.join("clients.json.migrated")));
+        // Not inside files/: unknown files there are cleaned up.
+        done.push((dir.join("files/index.json"), dir.join("files-index.json.migrated")));
+    }
+    // The instance row marks the import as complete; only then are the old
+    // files moved aside (a crash before this simply imports again).
+    store.save_instance(data)?;
+    done.push((data_dir.join("instance.json"), data_dir.join("instance.json.migrated")));
+    for (from, to) in done {
+        if from.exists() {
+            std::fs::rename(&from, &to).with_context(|| format!("renaming {}", from.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Releases a connection slot when the connection task ends, however it ends.
@@ -281,13 +325,21 @@ impl Server {
             }
         }
         let identity = ServerIdentity::load_or_create(&config.data_dir)?;
-        let instance_path = config.data_dir.join("instance.json");
-        let mut data = match InstanceData::load(&instance_path)? {
+        let store = Arc::new(Store::open(&config.data_dir.join(db::DB_FILE))?);
+        let mut data = match store.load_instance()? {
             Some(d) => d,
-            None => migrate_single_server(&config.data_dir, &config)?,
+            None => {
+                // First start with the database: take over older JSON data.
+                let data = match InstanceData::load_json(&config.data_dir.join("instance.json"))? {
+                    Some(d) => d,
+                    None => migrate_single_server(&config.data_dir, &config)?,
+                };
+                import_json_data(&store, &config.data_dir, &data, &config)?;
+                data
+            }
         };
         let instance_key = data.ensure_instance_key();
-        data.save(&instance_path)?;
+        store.save_instance(&data)?;
         if config.reset_settings {
             tracing::warn!("resetting the default server's settings to the startup values");
         }
@@ -297,6 +349,7 @@ impl Server {
         for entry in &data.vservers {
             let is_default = entry.slug.is_empty();
             let (vs, key) = open_vserver(
+                &store,
                 &vserver_dir(&config.data_dir, entry.id),
                 entry.id,
                 &entry.name,
@@ -316,6 +369,8 @@ impl Server {
             endpoint,
             shared: Arc::new(Shared {
                 data_dir: config.data_dir.clone(),
+                instance_writer: Persister::start(store.clone(), 0)?,
+                store,
                 instance: Mutex::new(data),
                 vservers: RwLock::new(vservers),
                 connections: Mutex::new(ConnectionCounter::default()),
@@ -424,19 +479,13 @@ fn save_histories(shared: &Shared) {
     let servers: Vec<Arc<VServer>> = shared.vservers.read().values().cloned().collect();
     for vs in servers {
         let snapshot = vs.state.lock().take_history_snapshot();
-        if let Some((path, history)) = snapshot {
-            match serde_json::to_vec(&history) {
-                Ok(data) => vs.persister.write_file(path, Arc::new(data)),
-                Err(e) => tracing::error!("serializing chat history failed: {e}"),
-            }
+        if let Some(history) = snapshot {
+            vs.persister.save_history(history);
         }
         // The client database, the same way (it changes on every connect).
         let known = vs.state.lock().take_known_clients_snapshot();
-        if let Some((path, map)) = known {
-            match serde_json::to_vec(&map) {
-                Ok(data) => vs.persister.write_file(path, Arc::new(data)),
-                Err(e) => tracing::error!("serializing client database failed: {e}"),
-            }
+        if let Some(map) = known {
+            vs.persister.save_known(map);
         }
     }
 }
@@ -674,7 +723,7 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
             if dir.exists() {
                 return deny(ErrorCode::InvalidRequest, "Datenordner existiert bereits");
             }
-            let (vs_new, _) = match open_vserver(&dir, new_id, &name, &shared.defaults, quota, false) {
+            let (vs_new, _) = match open_vserver(&shared.store, &dir, new_id, &name, &shared.defaults, quota, false) {
                 Ok(v) => v,
                 Err(e) => {
                     // Don't leave a half-created directory that blocks this id.

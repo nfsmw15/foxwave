@@ -1,13 +1,20 @@
-//! Server data that survives restarts, stored as JSON in the data directory.
+//! Server data that survives restarts: the in-memory model, and the
+//! background writer that puts changes into the database (`db.rs`). JSON
+//! files of older versions are only read once, to import them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::Context;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use serde::{Deserialize, Serialize};
+
+use crate::db::Store;
+use crate::files::StoredFile;
+use crate::instance::InstanceData;
+use crate::state::KnownClientRecord;
 use voicechat_protocol::{BanInfo, ChannelAccess, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
@@ -389,40 +396,30 @@ impl Persisted {
         }
     }
 
-    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let mut db: Self =
-                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-            // Only users with a non-default group are worth remembering.
-            let default_group = db.default_group;
-            db.users.retain(|_, u| u.group != default_group);
-            // IP bans used to store the exact address; IPv6 bans now cover the /64.
-            for ban in &mut db.bans {
-                if let Some(ip) = ban.ip.as_deref().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
-                    ban.ip = Some(crate::limits::ban_key(ip));
-                }
-            }
-            if db.channel_groups.is_empty() {
-                db.channel_groups = default_channel_groups();
-                db.default_channel_group = CHANNEL_GROUP_GUEST;
-                db.channel_admin_group = CHANNEL_GROUP_ADMIN;
-            }
-            return Ok(db);
-        }
-        let fresh = Self::fresh();
-        fresh.save(path)?;
-        Ok(fresh)
+    /// Reads a `server.json` written by versions before the database.
+    pub fn load_json(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut db: Self = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        db.upgrade();
+        Ok(db)
     }
 
-    /// Writes atomically via a temp file so a crash never leaves a half-written
-    /// file. Readable by the server's user only: it holds hashes and admin keys.
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let tmp = path.with_extension("json.tmp");
-        crate::tls::write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+    /// Brings data written by older versions up to date.
+    pub fn upgrade(&mut self) {
+        // Only users with a non-default group are worth remembering.
+        let default_group = self.default_group;
+        self.users.retain(|_, u| u.group != default_group);
+        // IP bans used to store the exact address; IPv6 bans now cover the /64.
+        for ban in &mut self.bans {
+            if let Some(ip) = ban.ip.as_deref().and_then(|s| s.parse::<std::net::IpAddr>().ok()) {
+                ban.ip = Some(crate::limits::ban_key(ip));
+            }
+        }
+        if self.channel_groups.is_empty() {
+            self.channel_groups = default_channel_groups();
+            self.default_channel_group = CHANNEL_GROUP_GUEST;
+            self.channel_admin_group = CHANNEL_GROUP_ADMIN;
+        }
     }
 
     pub fn group_permissions(&self, group: GroupId) -> Permissions {
@@ -454,18 +451,62 @@ impl Persisted {
     }
 }
 
-enum Op {
-    Save(Box<Persisted>),
-    Write(std::sync::Arc<Vec<u8>>),
-    Remove,
+/// What a queued job writes. Jobs for the same target replace each other.
+#[derive(Clone, PartialEq, Eq)]
+enum Target {
+    File(PathBuf),
+    /// Database jobs, by store (address) and virtual server.
+    Instance(usize),
+    Server(usize, u32),
+    History(usize, u32),
+    Known(usize, u32),
+    ChatFiles(usize, u32),
 }
 
-/// Pending disk work, at most one operation per file: a newer save or write
-/// replaces an older one that hasn't run yet. So the queue never holds more
-/// entries than there are files, however fast changes come in.
+enum Op {
+    Instance(Arc<Store>, Box<InstanceData>),
+    Server(Arc<Store>, u32, Box<Persisted>),
+    History(Arc<Store>, u32, Box<ChatHistory>),
+    Known(Arc<Store>, u32, HashMap<String, KnownClientRecord>),
+    ChatFiles(Arc<Store>, u32, Vec<StoredFile>),
+    Write(PathBuf, Arc<Vec<u8>>),
+    Remove(PathBuf),
+}
+
+impl Op {
+    fn run(self) {
+        let result = match self {
+            Op::Instance(store, data) => store.save_instance(&data),
+            Op::Server(store, vs, db) => store.save_vserver(vs, &db),
+            Op::History(store, vs, h) => store.save_history(vs, &h),
+            Op::Known(store, vs, k) => store.save_known(vs, &k),
+            Op::ChatFiles(store, vs, f) => store.save_chat_files(vs, &f),
+            Op::Write(path, data) => {
+                // Temp file + rename: a crash never leaves a truncated file.
+                let tmp = path.with_extension("tmp");
+                crate::tls::write_private(&tmp, &data)
+                    .and_then(|()| std::fs::rename(&tmp, &path))
+                    .with_context(|| format!("writing {}", path.display()))
+            }
+            Op::Remove(path) => {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::warn!("removing {} failed: {e}", path.display());
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            tracing::error!("saving failed: {e:#}");
+        }
+    }
+}
+
+/// Pending work, at most one job per target: a newer save replaces an older
+/// one that hasn't run yet. So the queue never holds more entries than there
+/// are targets, however fast changes come in.
 #[derive(Default)]
 struct Queue {
-    ops: Vec<(PathBuf, Op)>,
+    ops: Vec<(Target, Op)>,
     acks: Vec<mpsc::Sender<()>>,
 }
 
@@ -475,11 +516,11 @@ struct Writer {
 }
 
 impl Writer {
-    fn push(&self, path: PathBuf, op: Op) {
+    fn push(&self, target: Target, op: Op) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        match q.ops.iter_mut().find(|(p, _)| *p == path) {
+        match q.ops.iter_mut().find(|(t, _)| *t == target) {
             Some(entry) => entry.1 = op,
-            None => q.ops.push((path, op)),
+            None => q.ops.push((target, op)),
         }
         self.wake.notify_one();
     }
@@ -493,28 +534,8 @@ impl Writer {
                 }
                 (std::mem::take(&mut q.ops), std::mem::take(&mut q.acks))
             };
-            for (path, op) in ops {
-                match op {
-                    Op::Save(db) => {
-                        if let Err(e) = db.save(&path) {
-                            tracing::error!("saving {} failed: {e:#}", path.display());
-                        }
-                    }
-                    Op::Write(data) => {
-                        // Temp file + rename: a crash never leaves a truncated file.
-                        let tmp = path.with_extension("tmp");
-                        let result =
-                            crate::tls::write_private(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &path));
-                        if let Err(e) = result {
-                            tracing::error!("writing {} failed: {e}", path.display());
-                        }
-                    }
-                    Op::Remove => {
-                        if let Err(e) = std::fs::remove_file(&path) {
-                            tracing::warn!("removing {} failed: {e}", path.display());
-                        }
-                    }
-                }
+            for (_, op) in ops {
+                op.run();
             }
             for ack in acks {
                 let _ = ack.send(());
@@ -541,33 +562,64 @@ fn writer() -> std::io::Result<&'static Writer> {
     Ok(WRITER.get().expect("set above"))
 }
 
-/// Writes a server's data on the shared background thread, so disk I/O never
-/// happens while the server state is locked.
+/// Writes a server's data on the shared background thread, so database and
+/// disk I/O never happen while the server state is locked.
 #[derive(Clone)]
 pub struct Persister {
     writer: &'static Writer,
-    path: PathBuf,
+    store: Arc<Store>,
+    vserver: u32,
 }
 
 impl Persister {
-    pub fn start(path: PathBuf) -> std::io::Result<Self> {
-        Ok(Self { writer: writer()?, path })
+    /// For one virtual server (`vserver` is ignored by `save_instance`).
+    pub fn start(store: Arc<Store>, vserver: u32) -> std::io::Result<Self> {
+        Ok(Self {
+            writer: writer()?,
+            store,
+            vserver,
+        })
+    }
+
+    fn key(&self) -> usize {
+        Arc::as_ptr(&self.store) as usize
     }
 
     pub fn save(&self, db: &Persisted) {
-        self.writer.push(self.path.clone(), Op::Save(Box::new(db.clone())));
+        let op = Op::Server(self.store.clone(), self.vserver, Box::new(db.clone()));
+        self.writer.push(Target::Server(self.key(), self.vserver), op);
+    }
+
+    pub fn save_instance(&self, data: &InstanceData) {
+        let op = Op::Instance(self.store.clone(), Box::new(data.clone()));
+        self.writer.push(Target::Instance(self.key()), op);
+    }
+
+    pub fn save_history(&self, history: ChatHistory) {
+        let op = Op::History(self.store.clone(), self.vserver, Box::new(history));
+        self.writer.push(Target::History(self.key(), self.vserver), op);
+    }
+
+    pub fn save_known(&self, known: HashMap<String, KnownClientRecord>) {
+        let op = Op::Known(self.store.clone(), self.vserver, known);
+        self.writer.push(Target::Known(self.key(), self.vserver), op);
+    }
+
+    pub fn save_chat_files(&self, files: Vec<StoredFile>) {
+        let op = Op::ChatFiles(self.store.clone(), self.vserver, files);
+        self.writer.push(Target::ChatFiles(self.key(), self.vserver), op);
     }
 
     /// Writes a file (e.g. an uploaded icon) on the background thread.
-    pub fn write_file(&self, path: PathBuf, data: std::sync::Arc<Vec<u8>>) {
-        self.writer.push(path, Op::Write(data));
+    pub fn write_file(&self, path: PathBuf, data: Arc<Vec<u8>>) {
+        self.writer.push(Target::File(path.clone()), Op::Write(path, data));
     }
 
     pub fn remove_file(&self, path: PathBuf) {
-        self.writer.push(path, Op::Remove);
+        self.writer.push(Target::File(path.clone()), Op::Remove(path));
     }
 
-    /// Blocks until everything queued so far is on disk.
+    /// Blocks until everything queued so far is written.
     pub fn flush(&self) {
         let (ack, done) = mpsc::channel();
         {
@@ -580,7 +632,7 @@ impl Persister {
 }
 
 /// Loads stored icons, skipping anything whose name or content is not valid.
-pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<Vec<u8>>>> {
+pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, Arc<Vec<u8>>>> {
     std::fs::create_dir_all(dir)?;
     let mut icons = HashMap::new();
     for entry in std::fs::read_dir(dir)? {
@@ -610,7 +662,7 @@ pub fn load_icons(dir: &Path) -> anyhow::Result<HashMap<String, std::sync::Arc<V
     Ok(icons)
 }
 
-/// Server and channel chat kept for people who join later (`history.json`).
+/// Server and channel chat kept for people who join later.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChatHistory {
     pub server: std::collections::VecDeque<voicechat_protocol::HistoryEntry>,
@@ -618,7 +670,8 @@ pub struct ChatHistory {
 }
 
 impl ChatHistory {
-    pub fn load(path: &Path) -> Self {
+    /// Reads a `history.json` written by versions before the database.
+    pub fn load_json(path: &Path) -> Self {
         match std::fs::read(path) {
             Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
                 tracing::warn!("ignoring unreadable {}: {e}", path.display());

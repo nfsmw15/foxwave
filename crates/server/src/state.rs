@@ -3,7 +3,7 @@
 mod channel_groups;
 mod known_clients;
 
-pub use known_clients::KnownClients;
+pub use known_clients::{KnownClientRecord, KnownClients};
 use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
@@ -151,7 +151,6 @@ pub struct State {
     history: ChatHistory,
     history_bytes: usize,
     history_dirty: bool,
-    history_path: std::path::PathBuf,
     /// Limits from the instance admin for this virtual server.
     quota: VServerQuota,
     icons: HashMap<String, Arc<Vec<u8>>>,
@@ -286,7 +285,6 @@ impl State {
             history: ChatHistory::default(),
             history_bytes: 0,
             history_dirty: false,
-            history_path: std::path::PathBuf::new(),
             quota: VServerQuota::default(),
             icons,
             icons_dir,
@@ -309,8 +307,7 @@ impl State {
         let evicted = self.files.shrink(self.quota.file_storage_bytes);
         if !evicted.is_empty() {
             evicted.into_iter().for_each(|p| self.persister.remove_file(p));
-            self.persister
-                .write_file(self.files.index_path(), Arc::new(self.files.index_json()));
+            self.persister.save_chat_files(self.files.list());
         }
     }
 
@@ -384,8 +381,7 @@ impl State {
         let attachment = file.attachment();
         let evicted = self.files.insert(file, self.quota.file_storage_bytes);
         evicted.into_iter().for_each(|p| self.persister.remove_file(p));
-        self.persister
-            .write_file(self.files.index_path(), Arc::new(self.files.index_json()));
+        self.persister.save_chat_files(self.files.list());
         if let Err((code, message)) = self.post(id, upload.target, String::new(), Some(attachment)) {
             self.send_to(id, ServerMsg::Error { code, message });
         }
@@ -404,7 +400,7 @@ impl State {
         })
     }
 
-    pub fn set_history(&mut self, history: ChatHistory, path: std::path::PathBuf) {
+    pub fn set_history(&mut self, history: ChatHistory) {
         // Channels deleted while the history wasn't saved yet: drop their part.
         let mut history = history;
         history.channels.retain(|id, _| self.db.channels.contains_key(id));
@@ -415,17 +411,16 @@ impl State {
             .map(entry_size)
             .sum();
         self.history = history;
-        self.history_path = path;
         self.trim_history();
     }
 
     /// The history to write, if it changed since last time.
-    pub fn take_history_snapshot(&mut self) -> Option<(std::path::PathBuf, ChatHistory)> {
+    pub fn take_history_snapshot(&mut self) -> Option<ChatHistory> {
         if !self.history_dirty {
             return None;
         }
         self.history_dirty = false;
-        Some((self.history_path.clone(), self.history.clone()))
+        Some(self.history.clone())
     }
 
     fn record_history(&mut self, channel: Option<ChannelId>, entry: HistoryEntry) {

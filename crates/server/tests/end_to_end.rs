@@ -582,9 +582,9 @@ async fn throwaway_identities_are_not_persisted() {
         let c = join(&server, &format!("gast{i}")).await;
         c.session.close();
     }
-    let data = std::fs::read_to_string(server.dir.0.join("vservers/1/server.json")).unwrap();
-    let json: serde_json::Value = serde_json::from_str(&data).unwrap();
-    assert_eq!(json["users"].as_object().unwrap().len(), 0);
+    let db = open_db(&server.dir.0);
+    let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+    assert_eq!(users, 0);
 }
 
 #[cfg(unix)]
@@ -592,7 +592,7 @@ async fn throwaway_identities_are_not_persisted() {
 async fn data_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let server = start_server().await;
-    for f in ["vservers/1/server.json", "instance.json", "key.der"] {
+    for f in ["voicechat.db", "key.der"] {
         let mode = std::fs::metadata(server.dir.0.join(f)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{f}");
     }
@@ -1495,21 +1495,23 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
         reset_settings: false,
         keep_ip_days: None,
     };
-    drop(Server::bind(config()).unwrap());
+    let server = Server::bind(config()).unwrap();
+    server.persister().flush();
+    drop(server);
     // Simulate a ban written by an older version: exact IPv6 address.
-    let path = dir.join("vservers/1/server.json");
-    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    json["bans"] = serde_json::json!([{
-        "id": 1, "uid": null, "ip": "2001:db8:1:2::5", "nickname": "alt", "reason": "",
-        "banned_by": "admin", "created_at": 0, "expires_at": null
-    }]);
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    open_db(&dir)
+        .execute(
+            "INSERT INTO bans (vserver, id, uid, ip, nickname, reason, banned_by, created_at, expires_at)
+             VALUES (1, 1, NULL, '2001:db8:1:2::5', 'alt', '', 'admin', 0, NULL)",
+            [],
+        )
+        .unwrap();
 
     let server = Server::bind(config()).unwrap();
     server.persister().flush();
     drop(server);
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(json["bans"][0]["ip"], "2001:db8:1:2::/64");
+    let ip: String = open_db(&dir).query_row("SELECT ip FROM bans WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(ip, "2001:db8:1:2::/64");
 }
 
 // ---- away, poke, default channel ----
@@ -1841,25 +1843,7 @@ async fn existing_single_server_data_is_migrated() {
     let _cleanup = TempDir(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     // Layout of versions before virtual servers: server.json at the top.
-    let mut old: serde_json::Value;
-    {
-        let s = Server::bind(Config {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            data_dir: dir.join("tmp-fresh"),
-            server_name: "Alt".into(),
-            description: String::new(),
-            server_password: None,
-            limits: test_limits(),
-            reset_settings: false,
-            keep_ip_days: None,
-        })
-        .unwrap();
-        s.persister().flush();
-        drop(s);
-        old = serde_json::from_str(&std::fs::read_to_string(dir.join("tmp-fresh/vservers/1/server.json")).unwrap()).unwrap();
-    }
-    old["settings"]["name"] = "Mein alter Server".into();
-    std::fs::write(dir.join("server.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+    std::fs::write(dir.join("server.json"), OLD_SERVER_JSON).unwrap();
 
     let server = Server::bind(Config {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -1872,8 +1856,10 @@ async fn existing_single_server_data_is_migrated() {
         keep_ip_days: None,
     })
     .unwrap();
+    // Moved into virtual server 1, imported into the database, kept as backup.
     assert!(!dir.join("server.json").exists());
-    assert!(dir.join("vservers/1/server.json").exists());
+    assert!(dir.join("vservers/1/server.json.migrated").exists());
+    assert!(dir.join("voicechat.db").exists());
     let addr = server.local_addr().unwrap().to_string();
     let fp = server.fingerprint.clone();
     tokio::spawn(server.run());
@@ -2547,7 +2533,7 @@ async fn profiles_with_status_text_and_picture() {
 #[tokio::test]
 async fn away_clients_are_not_heard() {
     let server = start_server().await;
-    let mut a = join(&server, "anna").await;
+    let a = join(&server, "anna").await;
     let mut b = join(&server, "bernd").await;
     let a_id = a.welcome.your_id;
     a.session.send(ClientMsg::SetAway { message: Some("Bin essen".into()) }).unwrap();
@@ -2594,7 +2580,7 @@ async fn group_members_are_listed_and_managed_offline() {
     let server = start_server().await;
     let mut admin = join_admin(&server, "admin", &test_identity()).await;
     let mod_id = test_identity();
-    let mut moderator = connect(&server.addr, "moddi", &mod_id, Some(&server.fingerprint), None, None).await.unwrap();
+    let moderator = connect(&server.addr, "moddi", &mod_id, Some(&server.fingerprint), None, None).await.unwrap();
     let mod_client = moderator.welcome.your_id;
     admin.session.send(ClientMsg::SetClientGroup { client: mod_client, group: 2 }).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == mod_client && c.group == 2)).await;
@@ -2843,3 +2829,28 @@ async fn client_database_can_skip_addresses() {
     };
     assert_eq!(entries[0].last_ip.as_deref(), Some(""));
 }
+
+fn open_db(dir: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join("voicechat.db")).unwrap()
+}
+
+/// A `server.json` as written by versions before virtual servers.
+const OLD_SERVER_JSON: &str = r#"{
+  "channels": {
+    "1": {"id": 1, "parent": null, "name": "Lobby", "topic": "", "password": null, "order": 0},
+    "2": {"id": 2, "parent": null, "name": "Spiele", "topic": "", "password": null, "order": 1}
+  },
+  "groups": {
+    "1": {"id": 1, "name": "Admin", "permissions": 4294967295},
+    "3": {"id": 3, "name": "Normal", "permissions": 3}
+  },
+  "users": {"abc": {"group": 1, "last_nickname": "chef"}},
+  "privilege_keys": [],
+  "default_channel": 1,
+  "default_group": 3,
+  "next_channel_id": 3,
+  "settings": {
+    "name": "Mein alter Server", "description": "", "max_clients": 32, "max_channels": 100,
+    "min_security_level": 8, "password": null
+  }
+}"#;

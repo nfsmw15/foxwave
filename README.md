@@ -45,7 +45,7 @@ Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Serv
 - Beim ersten Start gibt der Server einen **Instanz-Schlüssel** aus. Einlösen per Rechtsklick auf den Server → „Instanz-Schlüssel einlösen“. Instanz-Admins haben auf jedem VServer volle Rechte und stehen im Rang über allen VServer-Admins.
 - „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben, nicht gelöscht), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
 - Ein bestehender Einzelserver wird beim ersten Start automatisch zum Standard-VServer.
-- Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und seine Kennung aus `admins` in `instance.json` löscht (`/var/lib/private/voicechat/instance.json`). Ist die Liste leer, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
+- Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und ihn aus der Datenbank löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM instance_admins WHERE uid = '<Kennung>'"`. Gibt es keinen mehr, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
 
 ### Als Dienst (für den Dauerbetrieb)
 
@@ -59,7 +59,11 @@ journalctl -u voicechat-server -f     # Log
 
 Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer systemd-Sandbox: Schreibzugriff nur auf `/var/lib/voicechat`, kein Zugriff auf `/home`, nur IPv4/IPv6-Sockets, Speicher- und Prozesslimits.
 
-Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag unter `users` in `server.json` löscht (`/var/lib/private/voicechat/server.json`).
+Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM users WHERE vserver = 1 AND uid = '<Kennung>'"`.
+
+### Datenbank
+
+Alle Server-Daten liegen in einer SQLite-Datei, `voicechat.db` im Datenverzeichnis (beim Dienst `/var/lib/private/voicechat/`). Icons, Zertifikat und geteilte Dateien bleiben als Dateien daneben. Daten älterer Versionen (`instance.json`, `server.json`, …) übernimmt der Server beim ersten Start automatisch; die alten Dateien bleiben als `*.json.migrated` liegen. Sichern im laufenden Betrieb: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db ".backup /root/voicechat-sicherung.db"`.
 
 ### Schutzmaßnahmen
 

@@ -1,5 +1,5 @@
 //! Instance-wide data: the virtual servers, their quotas and the instance
-//! admins. Stored as `instance.json` next to the `vservers/` directory.
+//! admins. Stored in the database; older versions used `instance.json`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -51,20 +51,13 @@ impl InstanceData {
         }
     }
 
-    pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
+    /// Reads an `instance.json` written by versions before the database.
+    pub fn load_json(path: &Path) -> anyhow::Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(Some(serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?))
-    }
-
-    /// Atomic and readable by the server's user only (holds the instance key).
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let tmp = path.with_extension("json.tmp");
-        crate::tls::write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
     }
 
     /// The instance key, created while no instance admin exists. (A key an

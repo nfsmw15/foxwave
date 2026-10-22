@@ -15,25 +15,27 @@ pub struct KnownClientRecord {
     pub last_ip: String,
 }
 
-/// Stored as `clients.json`, written in the background like the chat history.
+/// Written to the database in the background, like the chat history.
 #[derive(Default)]
 pub struct KnownClients {
     pub map: HashMap<String, KnownClientRecord>,
-    pub path: PathBuf,
     pub dirty: bool,
     /// How long the last address is kept, in seconds (see `Config::keep_ip_days`).
     pub keep_ip_secs: Option<u64>,
 }
 
 impl KnownClients {
-    pub fn load(path: PathBuf, keep_ip_days: Option<u32>) -> Self {
-        let map = std::fs::read(&path)
+    /// Reads a `clients.json` written by versions before the database.
+    pub fn load_json(path: &std::path::Path) -> HashMap<String, KnownClientRecord> {
+        std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn new(map: HashMap<String, KnownClientRecord>, keep_ip_days: Option<u32>) -> Self {
         let mut me = Self {
             map,
-            path,
             dirty: false,
             keep_ip_secs: keep_ip_days.map(|d| u64::from(d) * 24 * 3600),
         };
@@ -86,14 +88,14 @@ impl State {
     }
 
     /// The database to write, if it changed since the last call.
-    pub fn take_known_clients_snapshot(&mut self) -> Option<(PathBuf, HashMap<String, KnownClientRecord>)> {
+    pub fn take_known_clients_snapshot(&mut self) -> Option<HashMap<String, KnownClientRecord>> {
         let online = self.sessions.values().map(|s| s.info.uid.clone()).collect();
         self.known.forget_old_ips(&online);
-        if !self.known.dirty || self.known.path.as_os_str().is_empty() {
+        if !self.known.dirty {
             return None;
         }
         self.known.dirty = false;
-        Some((self.known.path.clone(), self.known.map.clone()))
+        Some(self.known.map.clone())
     }
 
     pub(super) fn send_known_clients(&mut self, id: ClientId, query: &str, offset: u32) -> Reply {

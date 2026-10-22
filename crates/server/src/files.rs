@@ -1,5 +1,5 @@
-//! Files shared in the chat, per virtual server: `files/<id>` plus
-//! `files/index.json`. When the storage quota is full the oldest files go.
+//! Files shared in the chat, per virtual server: the data in `files/<id>`,
+//! the index in the database. When the storage quota is full the oldest go.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -37,14 +37,18 @@ pub struct FileStore {
 }
 
 impl FileStore {
-    /// Loads the index and cleans up: entries whose file is gone are dropped,
-    /// files nobody knows (e.g. interrupted uploads) are deleted.
-    pub fn open(dir: PathBuf) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&dir)?;
-        let index: VecDeque<StoredFile> = std::fs::read(dir.join("index.json"))
+    /// Reads a `files/index.json` written by versions before the database.
+    pub fn load_json_index(dir: &std::path::Path) -> VecDeque<StoredFile> {
+        std::fs::read(dir.join("index.json"))
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Takes the stored index and cleans up: entries whose file is gone are
+    /// dropped, files nobody knows (e.g. interrupted uploads) are deleted.
+    pub fn open(dir: PathBuf, index: VecDeque<StoredFile>) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
         let files: VecDeque<StoredFile> = index
             .into_iter()
             .filter(|f| is_file_id(&f.id))
@@ -52,7 +56,7 @@ impl FileStore {
             .collect();
         for entry in std::fs::read_dir(&dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "index.json" && !files.iter().any(|f| f.id == name) {
+            if !files.iter().any(|f| f.id == name) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -71,10 +75,6 @@ impl FileStore {
     /// Where an upload is written before it is complete.
     pub fn temp_path(&self) -> PathBuf {
         self.dir.join(format!("tmp-{}", hex::encode(rand::random::<[u8; 8]>())))
-    }
-
-    pub fn index_path(&self) -> PathBuf {
-        self.dir.join("index.json")
     }
 
     /// Records a file that is already in place. Returns the files evicted to
@@ -102,8 +102,9 @@ impl FileStore {
         evicted
     }
 
-    pub fn index_json(&self) -> Vec<u8> {
-        serde_json::to_vec(&self.files).unwrap_or_default()
+    /// The index to store, oldest first.
+    pub fn list(&self) -> Vec<StoredFile> {
+        self.files.iter().cloned().collect()
     }
 }
 
