@@ -2,7 +2,7 @@
 //! checks for uploads and downloads (the transfer itself runs outside the lock).
 
 use super::*;
-use crate::channel_files::ChannelFileEntry;
+use crate::channel_files::{ChannelFileEntry, Reservation};
 
 impl State {
     /// Allowed by the operator, the instance (a quota) and the server admin.
@@ -180,6 +180,26 @@ impl State {
         }
     }
 
+    /// Room for `size` more bytes, besides what is stored and what others are
+    /// uploading right now.
+    fn check_space(&self, size: u64) -> Reply {
+        if self.channel_files.claimed().saturating_add(size) > self.file_capacity() {
+            return deny(ErrorCode::LimitReached, "Der Speicherplatz dieses Servers für Dateien ist voll");
+        }
+        let total = self.channel_files.total_claimed().saturating_add(size);
+        if self.files_config.max_total_bytes.is_some_and(|t| total > t) {
+            return deny(ErrorCode::LimitReached, "Der Speicherplatz für Dateien ist auf diesem Rechner voll");
+        }
+        Ok(())
+    }
+
+    /// Sets space aside while an upload is coming in, so several at once
+    /// can't exceed the limits together.
+    pub(super) fn reserve_channel_space(&self, size: u64) -> Result<Reservation, (ErrorCode, String)> {
+        self.check_space(size)?;
+        Ok(self.channel_files.reserve(size))
+    }
+
     /// Checks done when announcing an upload, and again when it arrived.
     fn check_upload(&self, id: ClientId, channel: ChannelId, folder: Option<FileEntryId>, name: &str, size: u64) -> Result<String, (ErrorCode, String)> {
         self.require_files(id, channel, Permissions::UPLOAD_CHANNEL_FILES)?;
@@ -188,16 +208,7 @@ impl State {
         if size == 0 || size > max {
             return Err((ErrorCode::LimitReached, format!("Dateien dürfen hier höchstens {} groß sein", format_size(max))));
         }
-        if self.channel_files.used + size > self.file_capacity() {
-            return Err((ErrorCode::LimitReached, "Der Speicherplatz dieses Servers für Dateien ist voll".into()));
-        }
-        if self
-            .files_config
-            .max_total_bytes
-            .is_some_and(|t| self.channel_files.total_used() + size > t)
-        {
-            return Err((ErrorCode::LimitReached, "Der Speicherplatz für Dateien ist auf diesem Rechner voll".into()));
-        }
+        self.check_space(size)?;
         if self.channel_files.count(channel) >= MAX_FILES_PER_CHANNEL {
             return Err((ErrorCode::LimitReached, "In diesem Kanal liegen schon zu viele Dateien".into()));
         }
@@ -234,6 +245,7 @@ impl State {
                 name,
                 size,
                 created: now,
+                reservation: None,
             },
         );
         self.send_to(id, ServerMsg::ChannelUploadReady { upload: token });
@@ -249,6 +261,8 @@ impl State {
     /// if it may not stay (rights, space or name changed meanwhile); the
     /// caller then deletes it.
     pub fn finish_channel_upload(&mut self, id: ClientId, upload: PendingUpload, blob: String, sha256: String) -> bool {
+        // Its reserved space becomes used space below.
+        drop(upload.reservation);
         let UploadDest::Channel { channel, folder, .. } = upload.dest else {
             return false;
         };

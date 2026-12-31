@@ -12,13 +12,15 @@ use sha2::{Digest, Sha256};
 use tauri_plugin_dialog::DialogExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use voicechat_client_core::protocol::*;
-use voicechat_client_core::RecvStream;
+use voicechat_client_core::{RecvStream, Session};
 
 use crate::files::{self, safe_name};
 use crate::{App, AppState, TabId};
 
 /// A requested download must start arriving by then.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// A download that delivers nothing for this long has failed.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Finished and failed transfers kept in the list.
 const MAX_KEPT: usize = 200;
 
@@ -67,9 +69,17 @@ enum Kind {
 
 struct Job {
     view: TransferView,
+    /// The server this belongs to (`Active::server_id`): the only one it may
+    /// ever go to or come from, whatever the tab is connected to by then.
+    server_id: String,
+    /// The connection used for the current attempt (at first only the tab
+    /// it was queued in).
     tab: TabId,
+    generation: u64,
     kind: Kind,
     local: PathBuf,
+    /// Where a download is written until it is complete.
+    part: PathBuf,
     /// The task moving the data, to stop it on cancel.
     task: Option<tauri::async_runtime::JoinHandle<()>>,
     started: Instant,
@@ -88,12 +98,6 @@ impl Job {
 pub struct Queue {
     jobs: Mutex<Vec<Job>>,
     next: AtomicU64,
-}
-
-fn part_path(path: &std::path::Path) -> PathBuf {
-    let mut p = path.as_os_str().to_owned();
-    p.push(".part");
-    PathBuf::from(p)
 }
 
 fn emit(app: &App) {
@@ -122,8 +126,20 @@ fn fail(app: &App, id: u64, error: impl Into<String>) {
     pump(&files::app_arc(app));
 }
 
-fn add(app: &Arc<App>, tab: TabId, name: String, local: PathBuf, size: u64, kind: Kind) {
-    let server = app.with_active(tab, |a| a.server.name.clone()).unwrap_or_default();
+/// The server a transfer is for, noted before any dialog opens.
+struct Target {
+    tab: TabId,
+    server_id: String,
+    name: String,
+}
+
+fn target(app: &App) -> Result<Target, String> {
+    let tab = app.focused();
+    app.with_active(tab, |a| Target { tab, server_id: a.server_id(), name: a.server.name.clone() })
+        .ok_or_else(|| "Nicht verbunden".to_string())
+}
+
+fn add(app: &Arc<App>, target: &Target, name: String, local: PathBuf, size: u64, kind: Kind) {
     let upload = matches!(kind, Kind::Upload { .. });
     {
         let mut jobs = app.file_queue.jobs.lock().unwrap();
@@ -136,6 +152,7 @@ fn add(app: &Arc<App>, tab: TabId, name: String, local: PathBuf, size: u64, kind
                 None => break,
             }
         }
+        let part = files::free_part_path(&local, |p| jobs.iter().any(|j| j.part == p));
         jobs.push(Job {
             view: TransferView {
                 id: app.file_queue.next.fetch_add(1, Ordering::Relaxed) + 1,
@@ -146,11 +163,14 @@ fn add(app: &Arc<App>, tab: TabId, name: String, local: PathBuf, size: u64, kind
                 done: 0,
                 state: TransferState::Queued,
                 error: None,
-                server,
+                server: target.name.clone(),
             },
-            tab,
+            server_id: target.server_id.clone(),
+            tab: target.tab,
+            generation: 0,
             kind,
             local,
+            part,
             task: None,
             started: Instant::now(),
         });
@@ -159,8 +179,11 @@ fn add(app: &Arc<App>, tab: TabId, name: String, local: PathBuf, size: u64, kind
     pump(app);
 }
 
-/// Starts the next upload and the next download if none is running.
+/// Starts the next upload and the next download if none is running. Those
+/// for servers we aren't connected to keep waiting.
+/// Must not be called while `App::tabs` is locked.
 pub fn pump(app: &Arc<App>) {
+    let connected = app.connected_servers();
     let mut start = Vec::new();
     {
         let mut jobs = app.file_queue.jobs.lock().unwrap();
@@ -168,7 +191,10 @@ pub fn pump(app: &Arc<App>) {
             if jobs.iter().any(|j| j.view.upload == upload && j.busy()) {
                 continue;
             }
-            if let Some(j) = jobs.iter_mut().find(|j| j.view.upload == upload && j.view.state == TransferState::Queued) {
+            let next = |j: &&mut Job| {
+                j.view.upload == upload && j.view.state == TransferState::Queued && connected.contains(&j.server_id)
+            };
+            if let Some(j) = jobs.iter_mut().find(next) {
                 j.view.state = if upload { TransferState::Hashing } else { TransferState::Waiting };
                 j.view.error = None;
                 j.started = Instant::now();
@@ -194,6 +220,45 @@ pub fn pump(app: &Arc<App>) {
             start_download(app.clone(), id);
         }
     }
+}
+
+/// Picks the connection for a job's current attempt: one to its own server,
+/// or none.
+fn connect_job(app: &App, id: u64) -> Option<Session> {
+    let (server_id, tab) = {
+        let jobs = app.file_queue.jobs.lock().unwrap();
+        let j = jobs.iter().find(|j| j.view.id == id)?;
+        (j.server_id.clone(), j.tab)
+    };
+    let c = app.connection_to(&server_id, tab)?;
+    let mut jobs = app.file_queue.jobs.lock().unwrap();
+    let j = jobs.iter_mut().find(|j| j.view.id == id)?;
+    (j.tab, j.generation) = (c.tab, c.generation);
+    Some(c.session)
+}
+
+const NOT_CONNECTED: &str = "Nicht mit diesem Server verbunden";
+
+/// Gives up on a transfer the server doesn't answer.
+fn watch_waiting(app: &Arc<App>, id: u64) {
+    let attempt = Instant::now();
+    if let Some(j) = app.file_queue.jobs.lock().unwrap().iter_mut().find(|j| j.view.id == id) {
+        j.started = attempt;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(START_TIMEOUT).await;
+        let waiting = app
+            .file_queue
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|j| j.view.id == id && j.view.state == TransferState::Waiting && j.started == attempt);
+        if waiting {
+            fail(&app, id, "Der Server hat nicht geantwortet");
+        }
+    });
 }
 
 fn start_upload(app: Arc<App>, id: u64) {
@@ -236,45 +301,47 @@ fn start_upload(app: Arc<App>, id: u64) {
             Ok(h) => h,
             Err(e) => return fail(&app, id, format!("Datei nicht lesbar: {e}")),
         };
+        // Hashing may have taken minutes: look for the connection only now.
+        let Some(session) = connect_job(&app, id) else {
+            return fail(&app, id, NOT_CONNECTED);
+        };
         let mut request = None;
         update(&app, id, |j| {
             j.view.state = TransferState::Waiting;
             j.view.done = 0;
             if let Kind::Upload { channel, folder, sha256: s } = &mut j.kind {
                 *s = Some(sha256.clone());
-                request = Some((
-                    j.tab,
-                    ClientMsg::StartChannelUpload {
-                        channel: *channel,
-                        folder: *folder,
-                        name: j.view.name.clone(),
-                        size: j.view.size,
-                        sha256,
-                    },
-                ));
+                request = Some(ClientMsg::StartChannelUpload {
+                    channel: *channel,
+                    folder: *folder,
+                    name: j.view.name.clone(),
+                    size: j.view.size,
+                    sha256,
+                });
             }
         });
-        if let Some((tab, msg)) = request {
-            if let Err(e) = app.send_to(tab, msg) {
-                fail(&app, id, e);
+        if let Some(msg) = request {
+            watch_waiting(&app, id);
+            if let Err(e) = session.send(msg) {
+                fail(&app, id, e.to_string());
             }
         }
     });
     update(&app, id, |j| j.task = Some(task));
 }
 
-/// The server accepted our announced upload: send it.
-pub fn upload_ready(app: &Arc<App>, tab: TabId, token: u64) {
+/// The server accepted our announced upload: send it over the connection it
+/// answered on. Called with `App::tabs` locked.
+pub fn upload_ready(app: &Arc<App>, tab: TabId, generation: u64, session: Session, token: u64) {
     let found = {
         let jobs = app.file_queue.jobs.lock().unwrap();
         jobs.iter()
-            .find(|j| j.tab == tab && j.view.upload && j.view.state == TransferState::Waiting)
+            .find(|j| {
+                (j.tab, j.generation) == (tab, generation) && j.view.upload && j.view.state == TransferState::Waiting
+            })
             .map(|j| (j.view.id, j.local.clone(), j.view.size))
     };
     let Some((id, path, size)) = found else { return };
-    let Some(session) = app.with_active(tab, |a| a.session.clone()) else {
-        return fail(app, id, "Nicht verbunden");
-    };
     update(app, id, |j| j.view.state = TransferState::Running);
     let worker = app.clone();
     let task = tauri::async_runtime::spawn(async move {
@@ -311,33 +378,25 @@ fn start_download(app: Arc<App>, id: u64) {
     let found = {
         let jobs = app.file_queue.jobs.lock().unwrap();
         jobs.iter().find(|j| j.view.id == id).and_then(|j| match j.kind {
-            Kind::Download { channel, entry, .. } => Some((j.tab, channel, entry, j.local.clone(), j.view.size)),
+            Kind::Download { channel, entry, .. } => Some((channel, entry, j.part.clone(), j.view.size)),
             Kind::Upload { .. } => None,
         })
     };
-    let Some((tab, channel, entry, path, size)) = found else { return };
+    let Some((channel, entry, part, size)) = found else { return };
+    let Some(session) = connect_job(&app, id) else {
+        return fail(&app, id, NOT_CONNECTED);
+    };
+    let Some(tab) = app.file_queue.jobs.lock().unwrap().iter().find(|j| j.view.id == id).map(|j| j.tab) else {
+        return;
+    };
     // Continue a download that was interrupted before.
-    let offset = std::fs::metadata(part_path(&path)).map(|m| m.len()).unwrap_or(0).min(size);
+    let offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(size);
     update(&app, id, |j| j.view.done = offset);
-    files::expect_channel_file(&app, channel_file_stream_id(entry), id);
-    if let Err(e) = app.send_to(tab, ClientMsg::DownloadChannelFile { channel, id: entry, offset }) {
-        return fail(&app, id, e);
+    files::expect_channel_file(&app, tab, channel_file_stream_id(entry), id);
+    watch_waiting(&app, id);
+    if let Err(e) = session.send(ClientMsg::DownloadChannelFile { channel, id: entry, offset }) {
+        fail(&app, id, e.to_string());
     }
-    // Nothing arrives (server busy or refused without saying so): give up.
-    let watcher = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(START_TIMEOUT).await;
-        let waiting = watcher
-            .file_queue
-            .jobs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|j| j.view.id == id && j.view.state == TransferState::Waiting);
-        if waiting {
-            fail(&watcher, id, "Der Server hat nicht geantwortet");
-        }
-    });
 }
 
 /// A channel file we asked for arrives: `size` bytes from where we were.
@@ -347,11 +406,11 @@ pub fn receive(app: Arc<App>, id: u64, size: u64, mut stream: RecvStream) {
         jobs.iter()
             .find(|j| j.view.id == id && j.view.state == TransferState::Waiting)
             .and_then(|j| match &j.kind {
-                Kind::Download { sha256, .. } => Some((j.local.clone(), j.view.size, sha256.clone())),
+                Kind::Download { sha256, .. } => Some((j.local.clone(), j.part.clone(), j.view.size, sha256.clone())),
                 Kind::Upload { .. } => None,
             })
     };
-    let Some((path, total, sha256)) = found else {
+    let Some((path, part, total, sha256)) = found else {
         let _ = stream.stop(0u32.into());
         return;
     };
@@ -359,17 +418,18 @@ pub fn receive(app: Arc<App>, id: u64, size: u64, mut stream: RecvStream) {
     let worker = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let app = worker;
-        let part = part_path(&path);
         let received = async {
             let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&part).await?;
             let offset = file.metadata().await?.len();
-            anyhow::ensure!(offset + size == total, "Der Server schickt einen anderen Teil als erwartet");
+            anyhow::ensure!(total.checked_sub(offset) == Some(size), "Der Server schickt einen anderen Teil als erwartet");
             let mut buf = vec![0u8; 256 * 1024];
             let mut got = 0u64;
             let mut last = Instant::now();
             while got < size {
                 let want = buf.len().min((size - got) as usize);
-                let Some(n) = stream.read(&mut buf[..want]).await? else {
+                let read = tokio::time::timeout(STALL_TIMEOUT, stream.read(&mut buf[..want])).await;
+                let read = read.map_err(|_| anyhow::anyhow!("Der Server schickt nichts mehr"))?;
+                let Some(n) = read? else {
                     anyhow::bail!("Verbindung unterbrochen");
                 };
                 file.write_all(&buf[..n]).await?;
@@ -428,7 +488,8 @@ pub fn receive(app: Arc<App>, id: u64, size: u64, mut stream: RecvStream) {
 }
 
 /// The server refused something in this tab: a transfer waiting for its
-/// answer failed with that message.
+/// answer failed with that message. Must not be called while `App::tabs` is
+/// locked.
 pub fn server_error(app: &Arc<App>, tab: TabId, message: &str) {
     let waiting: Vec<u64> = app
         .file_queue
@@ -476,7 +537,7 @@ fn pick_files(app: &App, title: &str) -> tokio::sync::oneshot::Receiver<Option<V
 /// Asks which files to upload into a channel's folder and queues them.
 #[tauri::command]
 pub async fn channel_files_upload(app: AppState<'_>, channel: ChannelId, folder: Option<FileEntryId>) -> Result<(), String> {
-    let tab = app.focused();
+    let target = target(&app)?;
     let Some(picked) = pick_files(&app, "Dateien hochladen").await.ok().flatten() else {
         return Ok(());
     };
@@ -488,7 +549,7 @@ pub async fn channel_files_upload(app: AppState<'_>, channel: ChannelId, folder:
             continue;
         }
         let name = safe_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        add(&app, tab, name, path, meta.len(), Kind::Upload { channel, folder, sha256: None });
+        add(&app, &target, name, path, meta.len(), Kind::Upload { channel, folder, sha256: None });
     }
     Ok(())
 }
@@ -503,7 +564,7 @@ pub async fn channel_files_download(
     size: u64,
     sha256: String,
 ) -> Result<(), String> {
-    let tab = app.focused();
+    let target = target(&app)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.handle
         .dialog()
@@ -518,9 +579,7 @@ pub async fn channel_files_download(
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     let app = files::app_arc(&app);
-    // A different file of the same name may have left a part behind.
-    let _ = tokio::fs::remove_file(part_path(&path)).await;
-    add(&app, tab, safe_name(&name), path, size, Kind::Download { channel, entry, sha256 });
+    add(&app, &target, safe_name(&name), path, size, Kind::Download { channel, entry, sha256 });
     Ok(())
 }
 
@@ -543,7 +602,7 @@ pub fn transfer_cancel(app: AppState, id: u64) {
             t.abort();
         }
         if !job.view.upload && job.view.state != TransferState::Done {
-            let _ = std::fs::remove_file(part_path(&job.local));
+            let _ = std::fs::remove_file(&job.part);
         }
     }
     let app = files::app_arc(&app);

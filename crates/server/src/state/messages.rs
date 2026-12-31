@@ -226,6 +226,10 @@ impl State {
         if m.removed {
             return deny(ErrorCode::InvalidRequest, "Die Nachricht wurde entfernt");
         }
+        // Editing is writing: not where they may no longer write.
+        if let Scope::Channel(c) = m.scope {
+            self.may_write_in(id, c)?;
+        }
         if m.attachment.is_some() {
             return deny(ErrorCode::InvalidRequest, "Nachrichten mit Dateien lassen sich nicht bearbeiten");
         }

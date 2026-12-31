@@ -16,6 +16,18 @@ pub fn limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The larger network behind an IPv6 address: a /48 is what one customer can
+/// get at most, and holds 65536 of the /64s above. `None` for IPv4.
+fn wide_key(ip: IpAddr) -> Option<IpAddr> {
+    match limit_key(ip) {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0)))
+        }
+    }
+}
+
 /// How an IP ban is stored and matched: the address for IPv4, the /64 for IPv6.
 pub fn ban_key(ip: IpAddr) -> String {
     match limit_key(ip) {
@@ -110,28 +122,44 @@ impl Bucket {
 /// from that address so reconnecting doesn't reset the counter.
 pub struct FailureLimiter {
     buckets: HashMap<IpAddr, Bucket>,
+    /// The same per IPv6 /48, with more room: hopping between the /64s of
+    /// one network doesn't give endless attempts.
+    wide: HashMap<IpAddr, Bucket>,
 }
 
 const FAILURE_BURST: f64 = 5.0;
 /// One more attempt every 20 seconds after the burst is used up.
 const FAILURE_REFILL_PER_SEC: f64 = 1.0 / 20.0;
+const WIDE_FAILURE_BURST: f64 = 30.0;
+const WIDE_FAILURE_REFILL_PER_SEC: f64 = 1.0 / 5.0;
 const MAX_TRACKED_IPS: usize = 4096;
 
 impl FailureLimiter {
     pub fn new() -> Self {
         Self {
             buckets: HashMap::new(),
+            wide: HashMap::new(),
         }
     }
 
     pub fn allowed(&mut self, ip: IpAddr) -> bool {
-        self.buckets.get_mut(&limit_key(ip)).is_none_or(Bucket::has_token)
+        let wide_ok = wide_key(ip).is_none_or(|k| self.wide.get_mut(&k).is_none_or(Bucket::has_token));
+        wide_ok && self.buckets.get_mut(&limit_key(ip)).is_none_or(Bucket::has_token)
     }
 
     pub fn record_failure(&mut self, ip: IpAddr) {
         if self.buckets.len() >= MAX_TRACKED_IPS {
             // Forget addresses that have fully recovered.
             self.buckets.retain(|_, b| !b.is_full());
+        }
+        if self.wide.len() >= MAX_TRACKED_IPS {
+            self.wide.retain(|_, b| !b.is_full());
+        }
+        if let Some(key) = wide_key(ip) {
+            self.wide
+                .entry(key)
+                .or_insert_with(|| Bucket::new(WIDE_FAILURE_REFILL_PER_SEC, WIDE_FAILURE_BURST))
+                .charge();
         }
         self.buckets
             .entry(limit_key(ip))
@@ -151,50 +179,63 @@ impl FailureLimiter {
     }
 
     pub fn refund(&mut self, ip: IpAddr) {
-        if let Some(b) = self.buckets.get_mut(&limit_key(ip)) {
+        let wide = wide_key(ip).and_then(|k| self.wide.get_mut(&k));
+        for b in self.buckets.get_mut(&limit_key(ip)).into_iter().chain(wide) {
             b.refill();
             b.tokens = (b.tokens + 1.0).min(b.burst);
         }
     }
 }
 
-/// Counts open connections in total and per IP.
+/// Handshakes at once from one IPv4 address or IPv6 /48, so a single network
+/// can't take up all of them.
+const MAX_HANDSHAKES_PER_NETWORK: usize = 16;
+
 /// Open connections per network, and how many are still in the handshake.
 #[derive(Default)]
 pub struct ConnectionCounter {
     handshaking: usize,
+    /// Of those, per IPv4 address or IPv6 /48.
+    handshaking_per_network: HashMap<IpAddr, usize>,
     per_ip: HashMap<IpAddr, usize>,
+}
+
+fn decrement(map: &mut HashMap<IpAddr, usize>, key: IpAddr) {
+    if let Some(n) = map.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            map.remove(&key);
+        }
+    }
 }
 
 impl ConnectionCounter {
     /// A new connection starts in the handshake; `max_handshaking` bounds
     /// those server-wide, `max_per_ip` all connections of one network.
     pub fn try_acquire(&mut self, ip: IpAddr, max_handshaking: usize, max_per_ip: usize) -> bool {
+        let network = wide_key(ip).unwrap_or(limit_key(ip));
         let ip = limit_key(ip);
         let n = self.per_ip.get(&ip).copied().unwrap_or(0);
-        if self.handshaking >= max_handshaking || n >= max_per_ip {
+        let from_network = self.handshaking_per_network.get(&network).copied().unwrap_or(0);
+        if self.handshaking >= max_handshaking || from_network >= MAX_HANDSHAKES_PER_NETWORK || n >= max_per_ip {
             return false;
         }
         self.handshaking += 1;
+        self.handshaking_per_network.insert(network, from_network + 1);
         self.per_ip.insert(ip, n + 1);
         true
     }
 
-    pub fn end_handshake(&mut self) {
+    pub fn end_handshake(&mut self, ip: IpAddr) {
         self.handshaking = self.handshaking.saturating_sub(1);
+        decrement(&mut self.handshaking_per_network, wide_key(ip).unwrap_or(limit_key(ip)));
     }
 
     pub fn release(&mut self, ip: IpAddr, still_handshaking: bool) {
-        let ip = limit_key(ip);
         if still_handshaking {
-            self.end_handshake();
+            self.end_handshake(ip);
         }
-        if let Some(n) = self.per_ip.get_mut(&ip) {
-            *n -= 1;
-            if *n == 0 {
-                self.per_ip.remove(&ip);
-            }
-        }
+        decrement(&mut self.per_ip, limit_key(ip));
     }
 }
 
@@ -240,6 +281,22 @@ mod tests {
     }
 
     #[test]
+    fn one_ipv6_network_cannot_hop_around_the_limits() {
+        let host = |i: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, i, 0, 0, 0, 1));
+        let elsewhere: IpAddr = "2001:db8:2::1".parse().unwrap();
+        let mut f = FailureLimiter::new();
+        assert_eq!((0..100).filter(|&i| f.begin_attempt(host(i))).count(), WIDE_FAILURE_BURST as usize);
+        assert!(f.allowed(elsewhere));
+
+        let mut c = ConnectionCounter::default();
+        let accepted = (0..100).filter(|&i| c.try_acquire(host(i), 1000, 4)).count();
+        assert_eq!(accepted, MAX_HANDSHAKES_PER_NETWORK);
+        assert!(c.try_acquire(elsewhere, 1000, 4));
+        c.release(host(0), true);
+        assert!(c.try_acquire(host(200), 1000, 4), "slot freed");
+    }
+
+    #[test]
     fn attempts_are_charged_up_front() {
         let mut f = FailureLimiter::new();
         let ip: IpAddr = "203.0.113.9".parse().unwrap();
@@ -262,8 +319,8 @@ mod tests {
         assert!(c.try_acquire(b, 3, 2));
         assert!(!c.try_acquire(b, 3, 2), "handshake cap");
         // Finished handshakes free handshake capacity but still count per IP.
-        c.end_handshake();
-        c.end_handshake();
+        c.end_handshake(a);
+        c.end_handshake(a);
         assert!(c.try_acquire(b, 3, 2));
         assert!(!c.try_acquire(a, 3, 2), "a's established connections still count");
         c.release(a, false);

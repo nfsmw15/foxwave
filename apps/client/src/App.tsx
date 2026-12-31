@@ -117,6 +117,8 @@ const EMPTY_TAB: TabData = {
   connection: { state: "disconnected" },
 };
 
+const NO_IMAGES: Record<string, string | null> = {};
+
 type Update<T> = T | ((old: T) => T);
 const apply = <T,>(u: Update<T>, old: T): T => (typeof u === "function" ? (u as (o: T) => T)(old) : u);
 
@@ -149,7 +151,8 @@ export default function App() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
-  const [images, setImages] = useState<Record<string, string | null>>({});
+  /** Loaded images by server address, then file id: one server can't supply another's pictures. */
+  const [images, setImages] = useState<Record<string, Record<string, string | null>>>({});
   const [upload, setUpload] = useState<UploadProgress | null>(null);
   const [profileInfo, setProfileInfo] = useState<{ client: number; about: string; connected_secs: number } | null>(
     null,
@@ -299,7 +302,10 @@ export default function App() {
       messageRemoved: (tabId, { id, removed_by }) =>
         changeLine(tabId, id, (l) => (removed_by === null ? null : { ...l, text: "", attachment: null, removed_by })),
       messageEdited: (tabId, { id, text }) => changeLine(tabId, id, (l) => ({ ...l, text, edited: true })),
-      fileImage: ({ id, url }) => setImages((m) => ({ ...m, [id]: url })),
+      fileImage: (tabId, { id, url }) => {
+        const { address } = (tabDataRef.current[tabId] ?? EMPTY_TAB).snap;
+        setImages((all) => ({ ...all, [address]: { ...all[address], [id]: url } }));
+      },
       uploadProgress: setUpload,
       settings: setSettings,
       avatar: avatarArrived,
@@ -953,7 +959,7 @@ export default function App() {
             }}
             clientsById={clientsById}
             mentioned={mentioned}
-            images={images}
+            images={images[snap.address] ?? NO_IMAGES}
             upload={upload}
             onError={(e) => toast({ level: "error", text: e })}
           />

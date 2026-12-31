@@ -19,6 +19,8 @@ use voicechat_protocol::*;
 pub use voicechat_protocol as protocol;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// An upload the server takes nothing of for this long has failed.
+const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Security level new identities are raised to right away (well below a second).
 pub const DEFAULT_SECURITY_LEVEL: u8 = 20;
@@ -113,13 +115,15 @@ impl Identity {
 #[cfg(unix)]
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // `mode` only applies to new files; tighten an existing one too.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(data)
 }
 
@@ -193,14 +197,20 @@ impl Session {
             if n == 0 {
                 bail!("Datei ist kürzer als angekündigt");
             }
-            send.write_all(&buf[..n]).await?;
+            tokio::time::timeout(UPLOAD_STALL_TIMEOUT, send.write_all(&buf[..n]))
+                .await
+                .map_err(|_| anyhow!("Der Server nimmt nichts mehr an"))??;
             sent += n as u64;
             progress(sent);
         }
         send.finish()?;
         // Done once the server has read everything.
-        let _ = send.stopped().await;
-        Ok(())
+        match tokio::time::timeout(UPLOAD_STALL_TIMEOUT, send.stopped()).await {
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(_))) => bail!("Der Server hat die Datei abgelehnt"),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => bail!("Der Server nimmt nichts mehr an"),
+        }
     }
 
     pub fn rtt(&self) -> Duration {

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/protocol", "crates/server", "crates/client-core", "crates/audio", "apps/client/src-tauri"]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.24.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -15,7 +15,7 @@ thiserror = "2"
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 tokio = { version = "1", features = ["full"] }
 quinn = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
@@ -32,7 +32,8 @@ subtle = "2"
 parking_lot = "0.12"
 unicode-security = "0.1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["fallible_uint", "bundled"] }
+rustix = { version = "1", features = ["fs"] }
 
 # Smaller debug builds; dependencies optimized so audio DSP runs in real time.
 [profile.dev]

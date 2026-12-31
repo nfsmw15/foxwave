@@ -3173,3 +3173,99 @@ async fn channel_files_upload_browse_resume_and_rights() {
     user.session.send(ClientMsg::ListChannelFiles { channel: lobby }).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+#[tokio::test]
+async fn uploads_running_at_once_cannot_exceed_the_quota_together() {
+    use tokio::io::AsyncWriteExt;
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let quota = VServerQuota { channel_files_bytes: 1000, ..VServerQuota::default() };
+    boss.session.send(ClientMsg::UpdateVServer { id: 1, name: None, enabled: None, quota: Some(quota) }).unwrap();
+    expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::VServerList { .. })).await;
+    let lobby = boss.welcome.default_channel;
+    let mut other = join_admin(&server, "admin", &test_identity()).await;
+
+    // The first upload stops halfway; its space stays set aside.
+    let data = [7u8; 700];
+    let start = |name: &str| ClientMsg::StartChannelUpload {
+        channel: lobby,
+        folder: None,
+        name: name.into(),
+        size: 700,
+        sha256: sha256_hex(&data),
+    };
+    boss.session.send(start("a.bin")).unwrap();
+    let ServerMsg::ChannelUploadReady { upload } =
+        expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::ChannelUploadReady { .. })).await
+    else {
+        unreachable!()
+    };
+    let (mut feed, reader) = tokio::io::duplex(1024);
+    feed.write_all(&data[..300]).await.unwrap();
+    let session = boss.session.clone();
+    let sending = tokio::spawn(async move { session.upload(upload, reader, 700, |_| {}).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    other.session.send(start("b.bin")).unwrap();
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::LimitReached, .. })).await;
+
+    // It still arrives whole, and an aborted one gives its space back.
+    feed.write_all(&data[300..]).await.unwrap();
+    sending.await.unwrap().unwrap();
+    expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+    let id = channel_files(&mut boss, lobby).await[0].id;
+    boss.session.send(ClientMsg::DeleteChannelFile { channel: lobby, id }).unwrap();
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+    put_file(&mut other, lobby, None, "b.bin", &data, "0".repeat(64)).await;
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::Error { message, .. } if message.contains("Prüfsumme"))).await;
+    put_file(&mut other, lobby, None, "b.bin", &data, sha256_hex(&data)).await;
+    expect_msg(&mut other.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+}
+
+#[tokio::test]
+async fn access_lists_also_cover_editing_and_moving() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let room = new_channel(&mut admin, "Raum", 0, ChannelAccess::default()).await;
+    let closed = ChannelAccess { subchannels: Some(vec![]), ..ChannelAccess::default() };
+    let parent = new_channel(&mut admin, "Bereich", 0, closed).await;
+
+    let mut user = join(&server, "user").await;
+    enter(&mut user, room).await;
+    let msg = say(&mut user, TextTarget::Channel, "hallo").await;
+    // From now on nobody but admins writes here, so nobody edits either.
+    let edit = |channel, access, password| ClientMsg::EditChannel {
+        channel,
+        name: None,
+        topic: None,
+        password,
+        codec: None,
+        icon: None,
+        needed_talk_power: None,
+        access,
+        lifetime: None,
+    };
+    let read_only = ChannelAccess { text: Some(vec![]), ..ChannelAccess::default() };
+    admin.session.send(edit(room, Some(read_only), None)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == room)).await;
+    user.session.send(ClientMsg::EditMessage { id: msg, text: "anders".into() }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // A moderator may move channels, but not below one closed for them.
+    let me = user.welcome.your_id;
+    admin.session.send(ClientMsg::SetClientGroup { client: me, group: 2 }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == me && c.group == 2)).await;
+    user.session.send(ClientMsg::MoveChannel { channel: room, parent: Some(parent), after: None }).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // Setting and removing a password.
+    admin.session.send(edit(room, None, Some(Some("geheim".into())))).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == room && c.has_password)).await;
+    let mut late = join(&server, "late").await;
+    late.session.send(ClientMsg::JoinChannel { channel: room, password: Some("falsch".into()) }).unwrap();
+    expect_msg(&mut late.events, |m| matches!(m, ServerMsg::Error { .. })).await;
+    late.session.send(ClientMsg::JoinChannel { channel: room, password: Some("geheim".into()) }).unwrap();
+    let late_id = late.welcome.your_id;
+    expect_msg(&mut late.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == late_id && c.channel == room)).await;
+    admin.session.send(edit(room, None, Some(None))).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == room && !c.has_password)).await;
+}

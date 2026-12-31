@@ -32,12 +32,12 @@ enum Destination {
 }
 
 /// The transfer queue asked for a channel file arriving as `stream_id`.
-pub fn expect_channel_file(app: &App, stream_id: String, job: u64) {
+pub fn expect_channel_file(app: &App, tab: TabId, stream_id: String, job: u64) {
     app.transfers
         .downloads
         .lock()
         .unwrap()
-        .insert(stream_id, (Destination::ChannelFile(job), Instant::now()));
+        .insert((tab, stream_id), (Destination::ChannelFile(job), Instant::now()));
 }
 
 struct PendingUpload {
@@ -72,7 +72,8 @@ impl ImageCache {
 #[derive(Default)]
 pub struct Transfers {
     upload: Mutex<Option<PendingUpload>>,
-    downloads: Mutex<HashMap<String, (Destination, Instant)>>,
+    /// By the tab (server) we asked, so no other server can answer.
+    downloads: Mutex<HashMap<(TabId, String), (Destination, Instant)>>,
     images: Mutex<ImageCache>,
 }
 
@@ -85,6 +86,27 @@ impl Transfers {
             *upload = None;
         }
     }
+
+    /// The tab's connection ended: nothing it announced or asked for counts
+    /// for the next one.
+    pub fn connection_lost(&self, tab: TabId) {
+        self.reset(tab);
+        self.downloads.lock().unwrap().retain(|(t, _), _| *t != tab);
+    }
+}
+
+/// Where a download for `path` is written until it is complete: a name that
+/// isn't in use, so files of other programs (browsers use `.part` too) stay
+/// untouched.
+pub(crate) fn free_part_path(path: &std::path::Path, taken: impl Fn(&std::path::Path) -> bool) -> PathBuf {
+    (1u32..)
+        .map(|i| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(if i == 1 { ".part".to_string() } else { format!(".{i}.part") });
+            PathBuf::from(p)
+        })
+        .find(|p| !taken(p) && std::fs::symlink_metadata(p).is_err())
+        .expect("infinite iterator")
 }
 
 /// A file name from the server, made safe to suggest when saving.
@@ -125,6 +147,10 @@ fn file_name_of(path: &std::path::Path) -> String {
 /// Shares a file in the chat; without `path` the user picks one.
 #[tauri::command]
 pub async fn share_file(app: AppState<'_>, target: TextTarget, path: Option<String>) -> Result<(), String> {
+    // The server it is meant for; another tab may be in front once the
+    // dialog closes, and the same person has another number there.
+    let tab = app.focused();
+    let server = app.with_active(tab, |a| (a.server_id(), a.generation)).ok_or("Nicht verbunden")?;
     let path = match path {
         Some(p) => PathBuf::from(p),
         None => {
@@ -146,17 +172,16 @@ pub async fn share_file(app: AppState<'_>, target: TextTarget, path: Option<Stri
         return Err("Die Datei ist leer".into());
     }
     let name = file_name_of(&path);
+    if app.with_active(tab, |a| (a.server_id(), a.generation)) != Some(server) {
+        return Err("Die Verbindung hat sich geändert, bitte noch einmal teilen".into());
+    }
     *app.transfers.upload.lock().unwrap() = Some(PendingUpload {
-        tab: app.focused(),
+        tab,
         path,
         name: name.clone(),
         size: meta.len(),
     });
-    app.send(ClientMsg::StartUpload {
-        target,
-        name,
-        size: meta.len(),
-    })
+    app.send_to(tab, ClientMsg::StartUpload { target, name, size: meta.len() })
 }
 
 /// The server accepted the announced upload: send it.
@@ -201,18 +226,23 @@ pub fn start_upload(app: Arc<App>, tab: TabId, session: Session, token: u64) {
 /// Returns a cached image, or asks the server for it (arrives as a "file-image" event).
 #[tauri::command]
 pub fn fetch_image(app: AppState, id: String) -> Option<String> {
-    if let Some(url) = app.transfers.images.lock().unwrap().urls.get(&id) {
-        return Some(url.clone());
+    let tab = app.focused();
+    let server = app.with_active(tab, |a| a.server_id())?;
+    let cached = app.transfers.images.lock().unwrap().urls.get(&format!("{server}/{id}")).cloned();
+    if let Some(url) = cached {
+        app.emit_tab(tab, "file-image", ImageEvent { id, url: Some(url.clone()) });
+        return Some(url);
     }
-    if is_file_id(&id) && request(&app, id.clone(), Destination::Inline) {
-        let _ = app.send(ClientMsg::Download { id });
+    if is_file_id(&id) && request(&app, tab, id.clone(), Destination::Inline) {
+        let _ = app.send_to(tab, ClientMsg::Download { id });
     }
     None
 }
 
 /// Records a download; false if the same file is already on its way.
-fn request(app: &App, id: String, dest: Destination) -> bool {
+fn request(app: &App, tab: TabId, id: String, dest: Destination) -> bool {
     let mut downloads = app.transfers.downloads.lock().unwrap();
+    let id = (tab, id);
     if downloads.get(&id).is_some_and(|(_, at)| at.elapsed() < DOWNLOAD_RETRY) {
         return false;
     }
@@ -226,6 +256,9 @@ pub async fn save_attachment(app: AppState<'_>, id: String, name: String) -> Res
     if !is_file_id(&id) {
         return Err("Ungültige Datei".into());
     }
+    // The server it is on; another tab may be in front once the dialog closes.
+    let tab = app.focused();
+    let server = app.with_active(tab, |a| a.server_id()).ok_or("Nicht verbunden")?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.handle
         .dialog()
@@ -239,18 +272,19 @@ pub async fn save_attachment(app: AppState<'_>, id: String, name: String) -> Res
         return Ok(());
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
+    let connection = app.connection_to(&server, tab).ok_or("Nicht mehr mit diesem Server verbunden")?;
     // An explicit save always goes ahead, even if the image is still loading.
     app.transfers
         .downloads
         .lock()
         .unwrap()
-        .insert(id.clone(), (Destination::Save { path, name }, Instant::now()));
-    app.send(ClientMsg::Download { id })
+        .insert((connection.tab, id.clone()), (Destination::Save { path, name }, Instant::now()));
+    connection.session.send(ClientMsg::Download { id }).map_err(|e| e.to_string())
 }
 
 /// A requested file arrives; anything we didn't ask for is refused.
-pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
-    let dest = app.transfers.downloads.lock().unwrap().remove(&id).map(|(d, _)| d);
+pub fn receive(app: Arc<App>, tab: TabId, server: String, id: String, size: u64, mut stream: RecvStream) {
+    let dest = app.transfers.downloads.lock().unwrap().remove(&(tab, id.clone())).map(|(d, _)| d);
     let limit = Duration::from_secs(30 + size / MIN_TRANSFER_RATE);
     match dest {
         None => {
@@ -260,7 +294,7 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
         Some(Destination::Inline) => {
             if size > MAX_INLINE_IMAGE {
                 let _ = stream.stop(0u32.into());
-                app.emit("file-image", ImageEvent { id, url: None });
+                app.emit_tab(tab, "file-image", ImageEvent { id, url: None });
                 return;
             }
             tauri::async_runtime::spawn(async move {
@@ -274,23 +308,25 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
                             "data:{mime};base64,{}",
                             base64::engine::general_purpose::STANDARD.encode(&data)
                         );
-                        app.transfers.images.lock().unwrap().insert(id.clone(), url.clone());
+                        app.transfers.images.lock().unwrap().insert(format!("{server}/{id}"), url.clone());
                         Some(url)
                     }
                     _ => None,
                 };
-                app.emit("file-image", ImageEvent { id, url });
+                app.emit_tab(tab, "file-image", ImageEvent { id, url });
             });
+        }
+        Some(Destination::Save { name, .. }) if size > MAX_CONFIGURABLE_UPLOAD_BYTES => {
+            let _ = stream.stop(0u32.into());
+            app.notice("error", format!("{name} ist größer, als Dateien im Chat sein dürfen"));
         }
         Some(Destination::Save { path, name }) => {
             tauri::async_runtime::spawn(async move {
                 // Written next to the target and renamed when complete, so a
                 // failed download never destroys a file the user replaced.
-                let mut part = path.clone().into_os_string();
-                part.push(".part");
-                let part = PathBuf::from(part);
+                let part = free_part_path(&path, |_| false);
                 let result = async {
-                    let mut file = tokio::fs::File::create(&part).await?;
+                    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await?;
                     let copied = tokio::io::copy(&mut (&mut stream).take(size), &mut file).await?;
                     file.flush().await?;
                     drop(file);
@@ -311,6 +347,35 @@ pub fn receive(app: Arc<App>, id: String, size: u64, mut stream: RecvStream) {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_files_never_reuse_an_existing_name() {
+        let dir = std::env::temp_dir().join(format!("part-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("a.zip");
+        assert_eq!(free_part_path(&target, |_| false), dir.join("a.zip.part"));
+        std::fs::write(dir.join("a.zip.part"), b"from a browser").unwrap();
+        assert_eq!(free_part_path(&target, |_| false), dir.join("a.zip.2.part"));
+        let second = dir.join("a.zip.2.part");
+        assert_eq!(free_part_path(&target, |p| p == second), dir.join("a.zip.3.part"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_connection_forgets_only_its_own_requests() {
+        let t = Transfers::default();
+        for tab in [1, 2] {
+            t.downloads.lock().unwrap().insert((tab, "x".into()), (Destination::Inline, Instant::now()));
+        }
+        t.connection_lost(1);
+        let left: Vec<TabId> = t.downloads.lock().unwrap().keys().map(|(tab, _)| *tab).collect();
+        assert_eq!(left, [2]);
     }
 }
 

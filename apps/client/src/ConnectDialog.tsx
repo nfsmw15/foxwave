@@ -48,6 +48,9 @@ export function ConnectDialog(p: {
   /** Pasted or opened invite links fill in the address and remember the rest. */
   const changeAddress = async (text: string) => {
     setAddress(text);
+    // A fingerprint shown for the previous address must not be trusted for this one.
+    setUnknown(null);
+    setMismatch(null);
     if (!isLink(text)) {
       if (link && text !== link.address) setLink(null);
       return;
@@ -113,6 +116,8 @@ export function ConnectDialog(p: {
                 className="link"
                 onClick={() => {
                   setAddress(b.address);
+                  setUnknown(null);
+                  setMismatch(null);
                   setNickname(b.nickname || nickname);
                   setPassword(b.password ?? "");
                   setIdentity(b.identity ?? "");

@@ -171,7 +171,11 @@ impl Settings {
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!("ignoring unreadable {}: {e}", path.display());
+            // Keep it: the next save would overwrite favorites, or the
+            // certificates we trust, for good.
+            let aside = path.with_extension("json.defekt");
+            tracing::warn!("{} is unreadable ({e}), kept as {}", path.display(), aside.display());
+            let _ = std::fs::copy(path, aside);
             T::default()
         }),
         Err(_) => T::default(),
@@ -192,13 +196,15 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // `mode` only applies to new files; tighten an existing one too.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(data)
 }
 

@@ -770,7 +770,7 @@ export interface Handlers {
   inviteLink: () => void;
   avatar: (id: string, url: string) => void;
   profile: (p: { client: number; about: string; connected_secs: number }) => void;
-  fileImage: (e: { id: string; url: string | null }) => void;
+  fileImage: (tab: number, e: { id: string; url: string | null }) => void;
   uploadProgress: (p: UploadProgress) => void;
 }
 
@@ -824,7 +824,9 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
     listen<null>("invite-link", () => h.inviteLink?.()),
     listen<{ id: string; url: string }>("avatar", (e) => h.avatar?.(e.payload.id, e.payload.url)),
     listen<{ client: number; about: string; connected_secs: number }>("profile", (e) => h.profile?.(e.payload)),
-    listen<{ id: string; url: string | null }>("file-image", (e) => h.fileImage?.(e.payload)),
+    listen<TabPayload<{ id: string; url: string | null }>>("file-image", (e) =>
+      h.fileImage?.(e.payload.tab, e.payload.data),
+    ),
     listen<UploadProgress>("upload-progress", (e) => h.uploadProgress?.(e.payload)),
   ]);
   return () => offs.forEach((off) => off());

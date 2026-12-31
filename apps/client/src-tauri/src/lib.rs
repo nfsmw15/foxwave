@@ -286,7 +286,21 @@ struct Active {
     groups: BTreeMap<GroupId, GroupInfo>,
 }
 
+/// A live connection to send transfers over.
+pub(crate) struct Connection {
+    pub tab: TabId,
+    pub generation: u64,
+    pub session: Session,
+}
+
 impl Active {
+    /// Tells servers apart whatever address was typed: the certificate and
+    /// the virtual server.
+    fn server_id(&self) -> String {
+        let vserver = voicechat_client_core::split_vserver(&self.address).1.to_lowercase();
+        format!("{}/{vserver}", self.session.fingerprint)
+    }
+
     /// Voice may only come from people in our channel (or from ourselves,
     /// for the server echo test); a server can't invent speakers.
     fn may_speak_to_us(&self, from: ClientId) -> bool {
@@ -694,6 +708,21 @@ impl App {
         self.tabs.lock().unwrap().get_mut(&tab).and_then(|t| t.active.as_mut()).map(f)
     }
 
+    /// A connection to this very server, preferably in `tab`.
+    fn connection_to(&self, server_id: &str, tab: TabId) -> Option<Connection> {
+        let tabs = self.tabs.lock().unwrap();
+        let connection = |(id, t): (&TabId, &Tab)| {
+            let a = t.active.as_ref().filter(|a| a.server_id() == server_id)?;
+            Some(Connection { tab: *id, generation: a.generation, session: a.session.clone() })
+        };
+        tabs.get_key_value(&tab).and_then(connection).or_else(|| tabs.iter().find_map(connection))
+    }
+
+    /// The servers connected right now.
+    fn connected_servers(&self) -> HashSet<String> {
+        self.tabs.lock().unwrap().values().filter_map(|t| t.active.as_ref()).map(Active::server_id).collect()
+    }
+
     fn snapshot(&self, tab: TabId) -> Snapshot {
         self.with_active(tab, |a| a.snapshot()).unwrap_or_default()
     }
@@ -925,13 +954,14 @@ impl App {
         let identity = identity
             .filter(|id| self.identities.lock().unwrap().exists(id))
             .unwrap_or_else(|| self.settings.lock().unwrap().default_identity.clone());
-        {
+        let epoch = {
             let mut tabs = self.tabs.lock().unwrap();
             let t = tabs.get_mut(&tab).ok_or("Tab existiert nicht")?;
             t.epoch += 1;
             t.reconnect_streak = 0;
             t.resume = None;
-        }
+            t.epoch
+        };
         self.drop_connection(tab);
         let address = address.trim().to_string();
         // From an invite link: the expected certificate, if none is pinned yet.
@@ -946,14 +976,14 @@ impl App {
             return Err(format!("NEW_SERVER:{seen}"));
         }
         if let Err(f) = self
-            .connect_inner(tab, &identity, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
+            .connect_inner(tab, epoch, &identity, address.clone(), nickname.clone(), password.clone(), fingerprint, invite)
             .await
         {
             self.log_connection(&format!("Verbinden mit {address} fehlgeschlagen: {}", f.message));
             return Err(f.message);
         }
         self.log_connection(&format!("Verbunden mit {address}"));
-        if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab) {
+        if let Some(t) = self.tabs.lock().unwrap().get_mut(&tab).filter(|t| t.epoch == epoch) {
             t.resume = Some(Resume {
                 identity,
                 address,
@@ -973,6 +1003,7 @@ impl App {
     async fn connect_inner(
         self: &Arc<Self>,
         tab: TabId,
+        epoch: u64,
         identity_id: &str,
         address: String,
         nickname: String,
@@ -1046,7 +1077,7 @@ impl App {
         let w = connected.welcome;
         let installed = {
             let mut tabs = self.tabs.lock().unwrap();
-            match tabs.get_mut(&tab) {
+            match tabs.get_mut(&tab).filter(|t| t.epoch == epoch) {
                 Some(t) => {
                     t.kicked = false;
                     t.connected_since = Some(Instant::now());
@@ -1073,10 +1104,11 @@ impl App {
             }
         };
         if !installed {
-            // The tab was closed while we were connecting.
+            // The user closed the tab, disconnected or chose another server
+            // while we were connecting.
             connected.session.close();
             return Err(ConnectFailure {
-                message: "Tab geschlossen".into(),
+                message: "Verbinden abgebrochen".into(),
                 fatal: true,
             });
         }
@@ -1097,6 +1129,8 @@ impl App {
                 }
             }
         });
+        // Transfers may have been waiting for this server.
+        channel_files::pump(self);
         Ok(())
     }
 
@@ -1136,10 +1170,10 @@ impl App {
     }
 
     fn drop_connection(&self, tab: TabId) {
-        // Nothing announced to one server may go to another.
-        self.transfers.reset(tab);
-        channel_files::connection_lost(&files::app_arc(self), tab);
         let old = self.tabs.lock().unwrap().get_mut(&tab).and_then(|t| t.active.take());
+        // Nothing announced to one server may go to another.
+        self.transfers.connection_lost(tab);
+        channel_files::connection_lost(&files::app_arc(self), tab);
         if let Some(a) = old {
             a.session.close();
             self.speaking.lock().unwrap().retain(|(t, _), _| *t != tab);
@@ -1192,6 +1226,7 @@ impl App {
             match self
                 .connect_inner(
                     tab,
+                    epoch,
                     &resume.identity,
                     resume.address.clone(),
                     resume.nickname.clone(),
@@ -1297,6 +1332,8 @@ impl App {
                 };
                 if let Some((kicked, resume, epoch)) = lost {
                     self.log_connection(&format!("Verbindung getrennt (Tab {tab}): {reason}"));
+                    self.transfers.connection_lost(tab);
+                    channel_files::connection_lost(self, tab);
                     self.speaking.lock().unwrap().retain(|(t, _), _| *t != tab);
                     self.sync_audio();
                     self.emit_snapshot(tab);
@@ -1314,7 +1351,10 @@ impl App {
             }
             Event::Message(msg) => self.handle_message(tab, generation, msg),
             Event::File { id, size, stream } => {
-                files::receive(self.clone(), id, size, stream);
+                match self.with_active(tab, |a| (a.generation == generation).then(|| a.server_id())).flatten() {
+                    Some(server) => files::receive(self.clone(), tab, server, id, size, stream),
+                    None => return false,
+                }
                 true
             }
         }
@@ -1337,6 +1377,9 @@ impl App {
         }
         let mut changed = true;
         let mut tabs_changed = false;
+        // The server refused something; handled once `tabs` is unlocked,
+        // because the next transfer that starts then needs it.
+        let mut refused = None;
         match msg {
             ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => {
                 a.channels.insert(c.id, c);
@@ -1430,7 +1473,8 @@ impl App {
             }
             ServerMsg::ChannelUploadReady { upload } => {
                 changed = false;
-                channel_files::upload_ready(&files::app_arc(self), tab, upload);
+                // Gets the session handed over: `tabs` is locked here.
+                channel_files::upload_ready(&files::app_arc(self), tab, generation, a.session.clone(), upload);
             }
             ServerMsg::ChannelFiles { channel, entries, used, capacity, max_file } => {
                 changed = false;
@@ -1448,7 +1492,7 @@ impl App {
                 changed = false;
                 // If it was the answer to an announced upload, that upload is off.
                 self.transfers.reset(tab);
-                channel_files::server_error(&files::app_arc(self), tab, &message);
+                refused = Some(message.clone());
                 self.notice("error", message);
             }
             ServerMsg::ServerUpdated(info) => {
@@ -1635,6 +1679,9 @@ impl App {
         }
         let snap = changed.then(|| a.snapshot());
         drop(tabs);
+        if let Some(message) = refused {
+            channel_files::server_error(&files::app_arc(self), tab, &message);
+        }
         if let Some(s) = snap {
             self.emit_tab(tab, "snapshot", s);
             // Our channel or its codec may have changed.
@@ -2205,7 +2252,10 @@ fn request_icon(app: AppState, id: String) -> Option<String> {
     }
     if is_icon_id(&id) {
         let mut pending = app.icon_requests.lock().unwrap();
-        if pending.len() < MAX_CACHED_ICONS && pending.insert(id.clone()) {
+        if pending.len() >= MAX_CACHED_ICONS {
+            pending.clear(); // never answered; don't let them block new ones
+        }
+        if pending.insert(id.clone()) {
             drop(pending);
             let _ = app.send(ClientMsg::GetIcon { id });
         }
@@ -2221,7 +2271,10 @@ fn request_avatar(app: AppState, id: String) -> Option<String> {
     }
     if is_icon_id(&id) {
         let mut pending = app.avatar_requests.lock().unwrap();
-        if pending.len() < MAX_CACHED_ICONS && pending.insert(id.clone()) {
+        if pending.len() >= MAX_CACHED_ICONS {
+            pending.clear();
+        }
+        if pending.insert(id.clone()) {
             drop(pending);
             let _ = app.send(ClientMsg::GetAvatar { id });
         }

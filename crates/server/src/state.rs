@@ -57,6 +57,10 @@ pub const OUTBOX_CAPACITY: usize = 512;
 /// Bytes queued for one client, so a few large messages (icons, long texts)
 /// can't add up to megabytes per client either.
 const MAX_QUEUED_BYTES: usize = 256 * 1024;
+/// Lists a client asked for can be larger than that budget, so they count at
+/// most this much: one or two may wait at a time, further ones are refused
+/// (see `deliver`).
+const MAX_LIST_CHARGE: usize = 120 * 1024;
 /// Stored bans at most; keeps the ban list well within one frame.
 const MAX_BANS: usize = 500;
 
@@ -72,7 +76,37 @@ fn entry_size(e: &HistoryEntry) -> usize {
 /// A queued message and its approximate size, released by the writer.
 pub type Outgoing = (ServerMsg, usize);
 
-/// Rough serialized size, for the per-client byte budget.
+/// Replies that list many things at once.
+fn is_list(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::BanList(_)
+            | ServerMsg::PrivilegeKeys(_)
+            | ServerMsg::Invites(_)
+            | ServerMsg::GroupMembers { .. }
+            | ServerMsg::ChannelGroupMembers { .. }
+            | ServerMsg::KnownClients { .. }
+            | ServerMsg::ChannelFiles { .. }
+            | ServerMsg::VServerList { .. }
+    )
+}
+
+/// What a message costs of the per-client byte budget.
+fn charge(msg: &ServerMsg) -> usize {
+    let size = approx_size(msg);
+    if is_list(msg) {
+        size.min(MAX_LIST_CHARGE)
+    } else {
+        size
+    }
+}
+
+fn client_size(c: &ClientInfo) -> usize {
+    let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    c.uid.len() + c.nickname.len() + c.status.len() + opt(&c.away) + opt(&c.talk_request) + opt(&c.avatar) + 64
+}
+
+/// Rough serialized size.
 fn approx_size(msg: &ServerMsg) -> usize {
     match msg {
         ServerMsg::IconData { data, .. } | ServerMsg::AvatarData { data, .. } => data.len() + 96,
@@ -80,7 +114,18 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::Text { text, from_name, attachment, .. } => {
             text.len() + from_name.len() + attachment.as_ref().map_or(0, |a| a.name.len() + 64) + 32
         }
-        ServerMsg::BanList(list) => list.len() * 512 + 16,
+        ServerMsg::BanList(list) => list.iter().map(|b| b.reason.len() + b.nickname.len() + b.banned_by.len() + 160).sum(),
+        ServerMsg::ChannelFiles { entries, .. } => {
+            entries
+                .iter()
+                .map(|e| e.name.len() + e.sha256.len() + e.uploader_uid.len() + e.uploader_name.len() + 48)
+                .sum::<usize>()
+                + 64
+        }
+        ServerMsg::VServerList { vservers, admins, .. } => (vservers.len() + admins.len()) * 256 + 64,
+        ServerMsg::ClientJoined(c) | ServerMsg::ClientUpdated(c) => client_size(c),
+        ServerMsg::MessageEdited { text, .. } => text.len() + 32,
+        ServerMsg::Kicked { reason } | ServerMsg::KickedFromChannel { reason, .. } => reason.len() + 256,
         ServerMsg::PrivilegeKeys(list) => list.len() * 256 + 16,
         ServerMsg::Invites(list) => list.len() * 256 + 16,
         ServerMsg::GroupMembers { members, .. } => members.len() * 200 + 16,
@@ -90,7 +135,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
         ServerMsg::History { entries, .. } => entries.iter().map(entry_size).sum::<usize>() + 16,
         ServerMsg::ServerUpdated(info) => info.name.len() + info.description.len() + 256,
         ServerMsg::ServerSettings(s) => s.name.len() + s.description.len() + 256,
-        ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => c.name.len() + c.topic.len() + 256,
+        ServerMsg::ChannelCreated(c) | ServerMsg::ChannelUpdated(c) => c.name.len() + c.topic.len() + 640,
         _ => 512,
     }
 }
@@ -119,6 +164,8 @@ pub struct Session {
     channel_ops: Bucket,
     password_checks: Bucket,
     icon_fetches: Bucket,
+    /// New passwords hashed for this client (see `may_hash`).
+    hashes: Bucket,
     uploads: Bucket,
     downloads: Bucket,
     dropped: u32,
@@ -158,6 +205,8 @@ pub struct PendingUpload {
     pub name: String,
     pub size: u64,
     created: Instant,
+    /// Space set aside once the data is coming (channel files).
+    reservation: Option<crate::channel_files::Reservation>,
 }
 
 pub struct State {
@@ -184,6 +233,9 @@ pub struct State {
     files_config: crate::ChannelFilesConfig,
     uploads: HashMap<u64, PendingUpload>,
     known: KnownClients,
+    /// Hash of the new password in the message being handled, computed
+    /// before the state was locked.
+    new_password: Option<PasswordHash>,
 }
 
 type Reply = Result<(), (ErrorCode, String)>;
@@ -274,8 +326,14 @@ fn valid_password(p: &Option<String>) -> bool {
 
 /// Drops a client that can't keep up; its connection task then unregisters it.
 fn deliver(s: &Session, msg: ServerMsg) {
-    let size = approx_size(&msg);
+    let size = charge(&msg);
     let over_budget = s.queued.load(Ordering::Relaxed) + size > MAX_QUEUED_BYTES;
+    if over_budget && is_list(&msg) {
+        // Asking for lists faster than the line can carry them is no reason
+        // to disconnect, but no reason to pile them up either.
+        let message = "Bitte kurz warten, die letzte Liste wird noch übertragen".into();
+        return deliver(s, ServerMsg::Error { code: ErrorCode::RateLimited, message });
+    }
     if over_budget {
         tracing::warn!(id = s.info.id, "client too slow (queue full), disconnecting");
         s.conn.close(2u32.into(), b"too slow");
@@ -289,6 +347,16 @@ fn deliver(s: &Session, msg: ServerMsg) {
             s.conn.close(2u32.into(), b"too slow");
         }
     }
+}
+
+/// The new password a message sets, if it needs hashing.
+pub fn new_password(msg: &ClientMsg) -> Option<&str> {
+    let password = match msg {
+        ClientMsg::CreateChannel { password: Some(p), .. } | ClientMsg::EditChannel { password: Some(Some(p)), .. } => p,
+        ClientMsg::SetServerSettings(ServerSettingsUpdate { password: PasswordChange::Set(p), .. }) => p,
+        _ => return None,
+    };
+    (!password.is_empty() && password.chars().count() <= MAX_PASSWORD_LEN).then_some(password)
 }
 
 impl State {
@@ -320,6 +388,7 @@ impl State {
             files_config: Default::default(),
             uploads: HashMap::new(),
             known: KnownClients::default(),
+            new_password: None,
         }
     }
 
@@ -345,11 +414,7 @@ impl State {
             let mib = limit as f64 / (1024.0 * 1024.0);
             return deny(ErrorCode::LimitReached, format!("Dateien dürfen höchstens {mib:.1} MiB groß sein"));
         }
-        if let TextTarget::Client(other) = target {
-            if !self.sessions.contains_key(&other) {
-                return deny(ErrorCode::NotFound, "Client existiert nicht");
-            }
-        }
+        self.may_post(id, target)?;
         let name = clean_file_name(&name);
         if name.is_empty() {
             return deny(ErrorCode::InvalidRequest, "Ungültiger Dateiname");
@@ -367,6 +432,7 @@ impl State {
                 name,
                 size,
                 created: now,
+                reservation: None,
             },
         );
         self.send_to(id, ServerMsg::UploadReady { upload: token });
@@ -375,9 +441,21 @@ impl State {
 
     /// The announced upload for this token, if it belongs to `id` and is recent.
     pub fn claim_upload(&mut self, id: ClientId, token: u64) -> Option<(PendingUpload, PathBuf)> {
-        let upload = self.uploads.remove(&token)?;
-        if upload.client != id || upload.created.elapsed() >= UPLOAD_START_TIMEOUT {
+        if self.uploads.get(&token)?.client != id {
             return None;
+        }
+        let mut upload = self.uploads.remove(&token)?;
+        if upload.created.elapsed() >= UPLOAD_START_TIMEOUT {
+            return None;
+        }
+        if let UploadDest::Channel { .. } = upload.dest {
+            match self.reserve_channel_space(upload.size) {
+                Ok(r) => upload.reservation = Some(r),
+                Err((code, message)) => {
+                    self.send_to(id, ServerMsg::Error { code, message });
+                    return None;
+                }
+            }
         }
         let temp = match upload.dest {
             UploadDest::Chat(_) => self.files.temp_path(),
@@ -401,6 +479,12 @@ impl State {
         let allowed = self.sessions.contains_key(&id)
             && self.permissions(id).contains(Permissions::UPLOAD_FILES.union(Permissions::SEND_TEXT));
         if !allowed {
+            return false;
+        }
+        // Checked before storing: a file nobody gets to see must not take up
+        // space or push out others' files.
+        if let Err((code, message)) = self.may_post(id, target) {
+            self.send_to(id, ServerMsg::Error { code, message });
             return false;
         }
         let file = StoredFile {
@@ -908,6 +992,7 @@ impl State {
                 channel_ops: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
                 password_checks: Bucket::new(PASSWORD_CHECK_RATE.0, PASSWORD_CHECK_RATE.1),
                 icon_fetches: Bucket::new(ICON_FETCH_RATE.0, ICON_FETCH_RATE.1),
+                hashes: Bucket::new(CHANNEL_OPS_RATE.0, CHANNEL_OPS_RATE.1),
                 uploads: Bucket::new(UPLOAD_RATE.0, UPLOAD_RATE.1),
                 downloads: Bucket::new(DOWNLOAD_RATE.0, DOWNLOAD_RATE.1),
                 dropped: 0,
@@ -1077,7 +1162,30 @@ impl State {
         false
     }
 
-    pub fn handle(&mut self, id: ClientId, msg: ClientMsg) -> Option<Deferred> {
+    /// Whether to hash a new password for this client now; charged up front.
+    pub fn may_hash(&mut self, id: ClientId) -> bool {
+        self.sessions
+            .get_mut(&id)
+            .is_some_and(|s| s.control.has_token() && s.hashes.take())
+    }
+
+    /// The hash of the new password in the current message.
+    fn take_new_password(&mut self) -> Result<PasswordHash, (ErrorCode, String)> {
+        self.new_password
+            .take()
+            .ok_or((ErrorCode::RateLimited, "Zu viele Anfragen, bitte kurz warten".into()))
+    }
+
+    /// `new_password`: hash of the password in `msg`, if it sets one (see
+    /// [`new_password`]). Hashing is slow, so it happens before locking.
+    pub fn handle(&mut self, id: ClientId, msg: ClientMsg, new_password: Option<PasswordHash>) -> Option<Deferred> {
+        self.new_password = new_password;
+        let deferred = self.handle_admitted(id, msg);
+        self.new_password = None;
+        deferred
+    }
+
+    fn handle_admitted(&mut self, id: ClientId, msg: ClientMsg) -> Option<Deferred> {
         if !self.admit(id) {
             return None;
         }
@@ -1481,14 +1589,28 @@ impl State {
     }
 
     /// Delivers a chat message (checked by the caller) and records it.
-    fn post(&mut self, id: ClientId, target: TextTarget, text: String, attachment: Option<Attachment>) -> Reply {
-        if target == TextTarget::Channel && !self.unrestricted(id) {
-            let channel = self.sessions[&id].info.channel;
-            let list = self.db.channels.get(&channel).and_then(|c| c.access.text.clone());
-            if !ChannelAccess::allows(&list, self.group_of(id)) {
-                return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf in diesem Kanal nicht schreiben");
-            }
+    /// Whether the channel's access list lets them write there.
+    fn may_write_in(&self, id: ClientId, channel: ChannelId) -> Reply {
+        let list = self.db.channels.get(&channel).and_then(|c| c.access.text.as_ref());
+        let allowed = list.is_none_or(|l| l.contains(&self.group_of(id)));
+        if allowed || self.unrestricted(id) {
+            Ok(())
+        } else {
+            deny(ErrorCode::PermissionDenied, "Deine Gruppe darf in diesem Kanal nicht schreiben")
         }
+    }
+
+    fn may_post(&self, id: ClientId, target: TextTarget) -> Reply {
+        match target {
+            TextTarget::Server => Ok(()),
+            TextTarget::Channel => self.may_write_in(id, self.sessions[&id].info.channel),
+            TextTarget::Client(other) if self.sessions.contains_key(&other) => Ok(()),
+            TextTarget::Client(_) => deny(ErrorCode::NotFound, "Client existiert nicht"),
+        }
+    }
+
+    fn post(&mut self, id: ClientId, target: TextTarget, text: String, attachment: Option<Attachment>) -> Reply {
+        self.may_post(id, target)?;
         let msg_id = self.new_message_id();
         let sender = &self.sessions[&id].info;
         let entry = HistoryEntry {
@@ -1602,19 +1724,7 @@ impl State {
             if !lifetime.fits_below(parent.lifetime) {
                 return deny(ErrorCode::InvalidRequest, LIFETIME_BELOW);
             }
-            // The access list limits server groups; a channel group that grants
-            // creating here (the parent's channel admin) isn't limited by it.
-            let uid = &self.sessions[&id].info.uid;
-            let group_perms = self.channel_group_perms(self.channel_group_of(uid, p));
-            let by_channel_group = group_perms.contains(Permissions::CREATE_CHANNEL)
-                || (lifetime == ChannelLifetime::Temporary
-                    && group_perms.contains(Permissions::CREATE_TEMPORARY_CHANNEL));
-            if !self.unrestricted(id)
-                && !by_channel_group
-                && !ChannelAccess::allows(&parent.access.subchannels, self.group_of(id))
-            {
-                return deny(ErrorCode::PermissionDenied, "Deine Gruppe darf hier keine Unterkanäle anlegen");
-            }
+            self.may_put_below(id, p, lifetime)?;
         }
         if !valid_needed_talk_power(needed_talk_power) {
             return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
@@ -1650,6 +1760,10 @@ impl State {
         if self.sibling_name_taken(parent, &name, None) {
             return deny(ErrorCode::NameInUse, "Kanalname existiert bereits");
         }
+        let password = match password.filter(|p| !p.is_empty()) {
+            Some(_) => Some(self.take_new_password()?),
+            None => None,
+        };
         let order = self
             .db
             .channels
@@ -1663,7 +1777,7 @@ impl State {
             parent,
             name,
             topic,
-            password: password.filter(|p| !p.is_empty()).map(|p| PasswordHash::new(&p)),
+            password,
             order,
             codec,
             icon,
@@ -1685,6 +1799,24 @@ impl State {
             self.move_client(id, new_id)?;
         }
         Ok(())
+    }
+
+    /// The parent's access list for subchannels. It limits server groups; a
+    /// channel group that grants creating here (the parent's channel admin)
+    /// isn't limited by it.
+    fn may_put_below(&self, id: ClientId, parent: ChannelId, lifetime: ChannelLifetime) -> Reply {
+        let Some(ch) = self.db.channels.get(&parent) else {
+            return deny(ErrorCode::NotFound, "Oberkanal existiert nicht");
+        };
+        let uid = &self.sessions[&id].info.uid;
+        let group_perms = self.channel_group_perms(self.channel_group_of(uid, parent));
+        let by_channel_group = group_perms.contains(Permissions::CREATE_CHANNEL)
+            || (lifetime == ChannelLifetime::Temporary && group_perms.contains(Permissions::CREATE_TEMPORARY_CHANNEL));
+        if self.unrestricted(id) || by_channel_group || ChannelAccess::allows(&ch.access.subchannels, self.group_of(id)) {
+            Ok(())
+        } else {
+            deny(ErrorCode::PermissionDenied, "Deine Gruppe darf hier keine Unterkanäle anlegen")
+        }
     }
 
     /// Creating a channel of this kind under `parent`: CREATE_CHANNEL allows
@@ -1797,6 +1929,11 @@ impl State {
         if channel == self.db.default_channel && access.as_ref().is_some_and(|a| a.join.is_some()) {
             return deny(ErrorCode::InvalidRequest, "Den Standardkanal müssen alle betreten dürfen");
         }
+        let password = match password {
+            Some(Some(p)) if !p.is_empty() => Some(Some(self.take_new_password()?)),
+            Some(_) => Some(None),
+            None => None,
+        };
         let ch = self.db.channels.get_mut(&channel).expect("checked above");
         if let Some(p) = needed_talk_power {
             ch.needed_talk_power = p;
@@ -1811,7 +1948,7 @@ impl State {
             ch.topic = t;
         }
         if let Some(p) = password {
-            ch.password = p.filter(|p| !p.is_empty()).map(|p| PasswordHash::new(&p));
+            ch.password = p;
         }
         if let Some(c) = codec {
             ch.codec = c;
@@ -1888,8 +2025,12 @@ impl State {
             if self.is_within(Some(p), channel) {
                 return deny(ErrorCode::InvalidRequest, "Ein Kanal kann nicht in sich selbst verschoben werden");
             }
-            if !self.db.channels[&channel].lifetime.fits_below(self.db.channels[&p].lifetime) {
+            let lifetime = self.db.channels[&channel].lifetime;
+            if !lifetime.fits_below(self.db.channels[&p].lifetime) {
                 return deny(ErrorCode::InvalidRequest, LIFETIME_BELOW);
+            }
+            if parent != old_parent {
+                self.may_put_below(id, p, lifetime)?;
             }
         }
         if self.depth(parent) + self.subtree_height(channel) > MAX_CHANNEL_DEPTH {
@@ -2161,7 +2302,7 @@ impl State {
                 if p.is_empty() || p.chars().count() > MAX_PASSWORD_LEN {
                     return deny(ErrorCode::InvalidRequest, "Passwort leer oder zu lang");
                 }
-                Some(ServerPassword::new(&p))
+                Some(ServerPassword::Argon2(self.take_new_password()?))
             }
         };
         // Everything validated; only now change state.
@@ -2660,5 +2801,30 @@ mod tests {
         assert!(valid_topic("Zeile 1\nZeile 2"));
         assert!(!valid_topic("tab\there"));
         assert!(!valid_topic("rtl\u{202E}"));
+    }
+
+    #[test]
+    fn large_lists_count_their_size_but_leave_room() {
+        let entry = ChannelFileInfo {
+            id: 1,
+            parent: None,
+            name: "x".repeat(MAX_FILE_NAME_LEN),
+            folder: false,
+            size: 1,
+            sha256: "a".repeat(64),
+            uploader_uid: "a".repeat(64),
+            uploader_name: "anna".into(),
+            uploaded_at: 0,
+        };
+        let msg = ServerMsg::ChannelFiles {
+            channel: 1,
+            entries: vec![entry; MAX_FILES_PER_CHANNEL],
+            used: 0,
+            capacity: 0,
+            max_file: 0,
+        };
+        assert!(approx_size(&msg) > MAX_QUEUED_BYTES, "a full list is larger than the budget");
+        assert_eq!(charge(&msg), MAX_LIST_CHARGE);
+        assert!(2 * MAX_LIST_CHARGE < MAX_QUEUED_BYTES && 3 * MAX_LIST_CHARGE > MAX_QUEUED_BYTES);
     }
 }

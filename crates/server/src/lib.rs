@@ -37,7 +37,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections still in the handshake at once. Counted apart from
 /// established clients, so a full server still lets admins (who may exceed
 /// the client limit) through the handshake.
-const MAX_HANDSHAKES: usize = 32;
+const MAX_HANDSHAKES: usize = 128;
 /// Voice packets per client: 50/s is normal for 20 ms frames.
 const VOICE_RATE: (f64, f64) = (60.0, 100.0);
 /// Concurrent Argon2 verifications server-wide (each uses 4 MiB and a few ms).
@@ -45,7 +45,13 @@ const PASSWORD_CHECKS_IN_FLIGHT: usize = 2;
 /// Keys for adding another instance admin are valid this long.
 const INSTANCE_KEY_LIFETIME_SECS: u64 = 3600;
 /// Uploads in progress server-wide; each holds a stream and a temp file.
-const UPLOADS_IN_FLIGHT: usize = 8;
+const UPLOADS_IN_FLIGHT: usize = 24;
+/// Of those, from one network, so nobody can take up all of them.
+const UPLOADS_PER_NETWORK: usize = 4;
+/// An upload that sends nothing for this long is cut off.
+const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Uploads never fill the disk beyond this (the database needs room too).
+const MIN_FREE_DISK: u64 = 256 * 1024 * 1024;
 /// Downloads in progress per client.
 const DOWNLOADS_PER_CLIENT: usize = 2;
 /// Slowest transfer we wait for; slower uploads and downloads are cut off.
@@ -115,6 +121,8 @@ struct Shared {
     /// Bounds concurrent Argon2 verifications (server and channel passwords).
     password_checks: tokio::sync::Semaphore,
     uploads: tokio::sync::Semaphore,
+    /// Uploads in progress per network (`limits::limit_key`).
+    uploads_per_network: Mutex<HashMap<IpAddr, usize>>,
     /// Initial settings for newly created virtual servers.
     defaults: Config,
 }
@@ -336,7 +344,7 @@ struct Slot {
 impl Slot {
     fn mark_established(&self) {
         if self.handshaking.swap(false, Ordering::SeqCst) {
-            self.shared.connections.lock().end_handshake();
+            self.shared.connections.lock().end_handshake(self.ip);
         }
     }
 }
@@ -424,6 +432,7 @@ impl Server {
                 connections: Mutex::new(ConnectionCounter::default()),
                 password_checks: tokio::sync::Semaphore::new(PASSWORD_CHECKS_IN_FLIGHT),
                 uploads: tokio::sync::Semaphore::new(UPLOADS_IN_FLIGHT),
+                uploads_per_network: Default::default(),
                 defaults: config,
             }),
             fingerprint: identity.fingerprint(),
@@ -583,16 +592,29 @@ async fn handle_connection(
     slot.mark_established();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(OUTBOX_CAPACITY);
     let queued = Arc::new(AtomicUsize::new(0));
-    let instance_admin = shared.instance.lock().admins.contains(&who.uid);
-    let registered = vs.state.lock().register(
-        who.uid.clone(),
-        &who.nickname,
-        ip,
-        conn.clone(),
-        tx,
-        queued.clone(),
-        instance_admin,
-    );
+    // The handshake takes a while; what it checked may have changed since
+    // (server deleted or disabled, instance rights taken, banned). Holding
+    // the instance lock keeps it from changing while we register.
+    let registered = {
+        let data = shared.instance.lock();
+        let instance_admin = data.admins.contains(&who.uid);
+        let mut state = vs.state.lock();
+        if !data.entry(vs.id).is_some_and(|e| e.enabled) {
+            Err((ErrorCode::NotFound, "Diesen Server gibt es nicht mehr".to_string()))
+        } else if let Some(message) = state.ban_check(&who.uid, ip).filter(|_| !instance_admin) {
+            Err((ErrorCode::Banned, message))
+        } else {
+            state.register(
+                who.uid.clone(),
+                &who.nickname,
+                ip,
+                conn.clone(),
+                tx,
+                queued.clone(),
+                instance_admin,
+            )
+        }
+    };
     let (id, welcome) = match registered {
         Ok(r) => r,
         Err((code, message)) => return reject(&mut send, code, message).await,
@@ -621,7 +643,7 @@ async fn handle_connection(
         }
     });
     let voice = tokio::spawn(forward_voice(conn.clone(), id, vs.clone()));
-    let uploads = tokio::spawn(receive_uploads(conn.clone(), id, vs.clone(), shared.clone()));
+    let uploads = tokio::spawn(receive_uploads(conn.clone(), id, ip, vs.clone(), shared.clone()));
     let downloads = Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_PER_CLIENT));
 
     let result = loop {
@@ -643,7 +665,11 @@ async fn handle_connection(
             }
             continue;
         }
-        let deferred = vs.state.lock().handle(id, msg);
+        let new_password = match state::new_password(&msg) {
+            Some(p) if vs.state.lock().may_hash(id) => hash_password(&shared, p.to_string()).await,
+            _ => None,
+        };
+        let deferred = vs.state.lock().handle(id, msg, new_password);
         match deferred {
             Some(Deferred::CheckChannelPassword {
                 channel,
@@ -929,6 +955,12 @@ async fn verify_password(shared: &Shared, hash: PasswordHash, password: String) 
         .unwrap_or(false)
 }
 
+/// Argon2 hashing of a new password, with the same bounds.
+async fn hash_password(shared: &Shared, password: String) -> Option<PasswordHash> {
+    let _permit = shared.password_checks.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || PasswordHash::new(&password)).await.ok()
+}
+
 struct Verified {
     uid: String,
     nickname: String,
@@ -1064,16 +1096,65 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
 
 /// Receives the client's uploads, one at a time (the transport allows one
 /// unidirectional stream per client).
-async fn receive_uploads(conn: quinn::Connection, id: ClientId, vs: Arc<VServer>, shared: Arc<Shared>) {
+async fn receive_uploads(conn: quinn::Connection, id: ClientId, ip: IpAddr, vs: Arc<VServer>, shared: Arc<Shared>) {
     while let Ok(mut recv) = conn.accept_uni().await {
-        if let Err(e) = receive_upload(&mut recv, id, &vs, &shared).await {
+        if let Err(e) = receive_upload(&mut recv, id, ip, &vs, &shared).await {
             tracing::debug!(id, "upload failed: {e:#}");
             let _ = recv.stop(1u32.into());
         }
     }
 }
 
-async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer, shared: &Shared) -> anyhow::Result<()> {
+/// Counts an upload against its network while it runs.
+struct UploadSlot<'a> {
+    shared: &'a Shared,
+    key: IpAddr,
+}
+
+impl<'a> UploadSlot<'a> {
+    fn acquire(shared: &'a Shared, ip: IpAddr) -> Option<Self> {
+        let key = limits::limit_key(ip);
+        let mut running = shared.uploads_per_network.lock();
+        let n = running.entry(key).or_insert(0);
+        if *n >= UPLOADS_PER_NETWORK {
+            return None;
+        }
+        *n += 1;
+        Some(Self { shared, key })
+    }
+}
+
+impl Drop for UploadSlot<'_> {
+    fn drop(&mut self) {
+        let mut running = self.shared.uploads_per_network.lock();
+        if let Some(n) = running.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                running.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Free space on the disk holding `dir`; `None` if it can't be determined.
+#[cfg(unix)]
+fn free_disk(dir: &std::path::Path) -> Option<u64> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    Some(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_disk(_dir: &std::path::Path) -> Option<u64> {
+    None
+}
+
+async fn receive_upload(
+    recv: &mut quinn::RecvStream,
+    id: ClientId,
+    ip: IpAddr,
+    vs: &VServer,
+    shared: &Shared,
+) -> anyhow::Result<()> {
     let mut token = [0u8; 8];
     timeout(Duration::from_secs(10), recv.read_exact(&mut token)).await??;
     let claimed = vs.state.lock().claim_upload(id, u64::from_le_bytes(token));
@@ -1091,6 +1172,16 @@ async fn receive_upload(recv: &mut quinn::RecvStream, id: ClientId, vs: &VServer
         fail("Der Server nimmt gerade zu viele Dateien an, bitte gleich noch einmal versuchen");
         bail!("too many uploads");
     };
+    let Some(_slot) = UploadSlot::acquire(shared, ip) else {
+        fail("Aus deinem Netz laufen schon zu viele Uploads, bitte gleich noch einmal versuchen");
+        bail!("too many uploads from one network");
+    };
+    let free = temp.parent().and_then(free_disk);
+    if free.is_some_and(|f| f < upload.size.saturating_add(MIN_FREE_DISK)) {
+        tracing::warn!("upload refused: the disk is almost full");
+        fail("Auf dem Server ist kein Speicherplatz mehr frei");
+        bail!("disk almost full");
+    }
     let limit = Duration::from_secs(30 + upload.size / MIN_TRANSFER_RATE);
     let (head, sha256) = match timeout(limit, write_upload(recv, &temp, upload.size)).await {
         Ok(Ok(result)) => result,
@@ -1151,7 +1242,11 @@ async fn write_upload(recv: &mut quinn::RecvStream, path: &std::path::Path, size
     let mut head = Vec::new();
     let mut hash = Sha256::new();
     let mut received = 0u64;
-    while let Some(chunk) = recv.read_chunk(64 * 1024, true).await? {
+    loop {
+        let Ok(chunk) = timeout(UPLOAD_STALL_TIMEOUT, recv.read_chunk(64 * 1024, true)).await else {
+            bail!("upload stalled");
+        };
+        let Some(chunk) = chunk? else { break };
         received += chunk.bytes.len() as u64;
         if received > size {
             bail!("upload larger than announced");
