@@ -56,6 +56,7 @@ async fn start_server_keeping_ips(limits: Limits, password: Option<&str>, keep_i
         limits,
         reset_settings: false,
         keep_ip_days,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     })
     .unwrap();
@@ -1063,6 +1064,7 @@ async fn server_settings_survive_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     };
     let server = Server::bind(config("Erststart")).unwrap();
@@ -1249,6 +1251,7 @@ async fn uploaded_icons_survive_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
@@ -1508,6 +1511,7 @@ async fn old_exact_ipv6_bans_are_migrated_to_the_network() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
@@ -1872,6 +1876,7 @@ async fn existing_single_server_data_is_migrated() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     })
     .unwrap();
@@ -2130,6 +2135,7 @@ async fn chat_history_survives_restart() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
@@ -3015,6 +3021,7 @@ async fn only_permanent_channels_are_stored() {
         limits: test_limits(),
         reset_settings: false,
         keep_ip_days: None,
+        keep_deleted_days: 30,
         channel_files: Default::default(),
     };
     let server = Server::bind(config()).unwrap();
@@ -3268,4 +3275,137 @@ async fn access_lists_also_cover_editing_and_moving() {
     expect_msg(&mut late.events, |m| matches!(m, ServerMsg::ClientUpdated(c) if c.id == late_id && c.channel == room)).await;
     admin.session.send(edit(room, None, Some(None))).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == room && !c.has_password)).await;
+}
+
+#[tokio::test]
+async fn nobody_fills_the_channel_file_storage_alone() {
+    let server = start_server().await;
+    let (mut boss, _) = join_instance_admin(&server).await;
+    let quota = VServerQuota { channel_files_bytes: 4000, ..VServerQuota::default() };
+    boss.session.send(ClientMsg::UpdateVServer { id: 1, name: None, enabled: None, quota: Some(quota) }).unwrap();
+    expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::VServerList { .. })).await;
+    let lobby = boss.welcome.default_channel;
+
+    // Whoever creates a temporary channel is its admin and may upload there,
+    // but only a quarter of the server's space.
+    let temp_channel = |name: &str| ClientMsg::CreateChannel {
+        parent: None,
+        name: name.into(),
+        topic: String::new(),
+        password: None,
+        codec: Codec::DEFAULT,
+        icon: Icon::Default,
+        needed_talk_power: 0,
+        access: Default::default(),
+        lifetime: ChannelLifetime::Temporary,
+    };
+    let mut anna = join(&server, "anna").await;
+    anna.session.send(temp_channel("Annas")).unwrap();
+    let ServerMsg::ChannelCreated(annas) =
+        expect_msg(&mut anna.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await
+    else {
+        unreachable!()
+    };
+    let start = |channel, name: &str, size| ClientMsg::StartChannelUpload {
+        channel,
+        folder: None,
+        name: name.into(),
+        size,
+        sha256: "0".repeat(64),
+    };
+    let data = [1u8; 600];
+    put_file(&mut anna, annas.id, None, "a.bin", &data, sha256_hex(&data)).await;
+    expect_msg(&mut anna.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { .. })).await;
+    anna.session.send(start(annas.id, "b.bin", 500)).unwrap();
+    expect_msg(&mut anna.events, |m| matches!(m, ServerMsg::Error { message, .. } if message.contains("Deine Dateien"))).await;
+
+    // A second identity doesn't help: temporary channels share a quarter.
+    let mut bert = join(&server, "bert").await;
+    bert.session.send(temp_channel("Berts")).unwrap();
+    let ServerMsg::ChannelCreated(berts) =
+        expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == "Berts")).await
+    else {
+        unreachable!()
+    };
+    bert.session.send(start(berts.id, "c.bin", 500)).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::Error { message, .. } if message.contains("temporären"))).await;
+    bert.session.send(start(berts.id, "c.bin", 400)).unwrap();
+    expect_msg(&mut bert.events, |m| matches!(m, ServerMsg::ChannelUploadReady { .. })).await;
+
+    // Admins aren't limited to a share.
+    let big = [2u8; 3000];
+    put_file(&mut boss, lobby, None, "big.bin", &big, sha256_hex(&big)).await;
+    expect_msg(&mut boss.events, |m| matches!(m, ServerMsg::ChannelFilesChanged { channel } if *channel == lobby)).await;
+}
+
+#[tokio::test]
+async fn deleted_servers_are_erased_after_a_while() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    // As left by servers deleted long ago, just now, and by something else.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let old = dir.join("vservers/deleted-7-1000");
+    let recent = dir.join(format!("vservers/deleted-8-{now}"));
+    let other = dir.join("vservers/deleted-irgendwas");
+    // Number 1 is in use (again): its files must stay.
+    let restored = dir.join("vservers/deleted-1-1000");
+    let config = || Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "x".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+        reset_settings: false,
+        keep_ip_days: None,
+        keep_deleted_days: 30,
+        channel_files: Default::default(),
+    };
+    drop(Server::bind(config()).unwrap());
+    for d in [&old, &recent, &other, &restored] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for id in ["1", "7", "8"] {
+        std::fs::create_dir_all(dir.join("channel-files").join(id)).unwrap();
+    }
+    let server = Server::bind(config()).unwrap();
+    tokio::spawn(server.run());
+    for _ in 0..50 {
+        if !old.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!old.exists() && !dir.join("channel-files/7").exists());
+    assert!(recent.exists() && dir.join("channel-files/8").exists());
+    assert!(other.exists());
+    assert!(restored.exists() && dir.join("channel-files/1").exists());
+}
+
+#[tokio::test]
+async fn the_default_address_accepts_ipv4_and_ipv6() {
+    let dir = std::env::temp_dir().join(format!("voicechat-test-{}", hex_id()));
+    let _cleanup = TempDir(dir.clone());
+    let server = Server::bind(Config {
+        bind: "[::]:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        server_name: "x".into(),
+        description: String::new(),
+        server_password: None,
+        limits: test_limits(),
+        reset_settings: false,
+        keep_ip_days: None,
+        keep_deleted_days: 30,
+        channel_files: Default::default(),
+    })
+    .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let fingerprint = server.fingerprint.clone();
+    tokio::spawn(server.run());
+    for (host, nick) in [("127.0.0.1", "vier"), ("[::1]", "sechs")] {
+        connect(&format!("{host}:{port}"), nick, &test_identity(), Some(&fingerprint), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{host}: {e:?}"));
+    }
 }

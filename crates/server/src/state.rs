@@ -47,7 +47,7 @@ const MAX_ADMITTED: usize = 10_000;
 /// Largest `max_uses` of an invite.
 const MAX_INVITE_USES: u32 = 10_000;
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -448,8 +448,8 @@ impl State {
         if upload.created.elapsed() >= UPLOAD_START_TIMEOUT {
             return None;
         }
-        if let UploadDest::Channel { .. } = upload.dest {
-            match self.reserve_channel_space(upload.size) {
+        if let UploadDest::Channel { channel, .. } = upload.dest {
+            match self.reserve_channel_space(id, channel, upload.size) {
                 Ok(r) => upload.reservation = Some(r),
                 Err((code, message)) => {
                     self.send_to(id, ServerMsg::Error { code, message });

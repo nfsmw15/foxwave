@@ -46,6 +46,36 @@ struct PendingUpload {
     path: PathBuf,
     name: String,
     size: u64,
+    /// The file is our own copy: deleted when the upload is over.
+    _temp: Option<TempFile>,
+}
+
+/// A file deleted again when this is dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    /// Puts `data` in a new file with a name nobody can guess.
+    fn create(data: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("voicechat-{}", hex::encode(rand::random::<[u8; 16]>())));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let temp = Self(path);
+        file.write_all(data)?;
+        Ok(temp)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Default)]
@@ -180,8 +210,52 @@ pub async fn share_file(app: AppState<'_>, target: TextTarget, path: Option<Stri
         path,
         name: name.clone(),
         size: meta.len(),
+        _temp: None,
     });
     app.send_to(tab, ClientMsg::StartUpload { target, name, size: meta.len() })
+}
+
+/// Shares a file dropped onto the page. Used on Windows, where the page gets
+/// the content but not the path: the body is the file, the headers say where
+/// it goes and its name (URL-encoded).
+#[tauri::command]
+pub async fn share_dropped(app: AppState<'_>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    const INVALID: &str = "Ungültige Anfrage";
+    let tab = app.focused();
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).ok_or(INVALID);
+    let target: TextTarget = serde_json::from_str(header("x-target")?).map_err(|_| INVALID)?;
+    let name = file_name_of(std::path::Path::new(&percent_decode(header("x-name")?).ok_or(INVALID)?));
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(INVALID.into());
+    };
+    if data.is_empty() {
+        return Err("Die Datei ist leer".into());
+    }
+    let temp = TempFile::create(data).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
+    let size = data.len() as u64;
+    *app.transfers.upload.lock().unwrap() = Some(PendingUpload {
+        tab,
+        path: temp.0.clone(),
+        name: name.clone(),
+        size,
+        _temp: Some(temp),
+    });
+    app.send_to(tab, ClientMsg::StartUpload { target, name, size })
+}
+
+/// Reverses JavaScript's `encodeURIComponent`.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The server accepted the announced upload: send it.
@@ -353,6 +427,18 @@ pub fn receive(app: Arc<App>, tab: TabId, server: String, id: String, size: u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_names_are_decoded_and_copies_deleted() {
+        assert_eq!(percent_decode("Gr%C3%BC%C3%9Fe%20100%25.txt").as_deref(), Some("Grüße 100%.txt"));
+        assert_eq!(percent_decode("%C3"), None);
+        assert_eq!(percent_decode("a%2"), None);
+        let temp = TempFile::create(b"abc").unwrap();
+        let path = temp.0.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        drop(temp);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn part_files_never_reuse_an_existing_name() {

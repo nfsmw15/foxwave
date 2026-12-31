@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use voicechat_protocol::{is_file_id, ChannelFileInfo, ChannelId, FileEntryId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,23 +49,35 @@ pub struct ChannelFileStore {
     next_id: FileEntryId,
     /// Bytes this server uses.
     pub used: u64,
-    /// Bytes this server's unfinished uploads will need.
-    reserved: Arc<AtomicU64>,
+    /// Space this server's unfinished uploads will need.
+    reserved: Arc<Mutex<Vec<Claim>>>,
     /// Bytes all virtual servers use or have reserved together (shared counter).
     total: Arc<AtomicU64>,
 }
 
 /// Space set aside for an upload; given back when dropped.
 pub struct Reservation {
-    size: u64,
-    server: Arc<AtomicU64>,
+    claim: Claim,
+    server: Arc<Mutex<Vec<Claim>>>,
     total: Arc<AtomicU64>,
+}
+
+/// What an unfinished upload will need, and for whom and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Claim {
+    uid: String,
+    channel: ChannelId,
+    size: u64,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.server.fetch_sub(self.size, Ordering::Relaxed);
-        self.total.fetch_sub(self.size, Ordering::Relaxed);
+        let mut claims = self.server.lock();
+        // Equal claims are interchangeable, so any one of them will do.
+        if let Some(i) = claims.iter().position(|c| *c == self.claim) {
+            claims.swap_remove(i);
+        }
+        self.total.fetch_sub(self.claim.size, Ordering::Relaxed);
     }
 }
 
@@ -132,7 +145,19 @@ impl ChannelFileStore {
 
     /// Bytes used or reserved on this virtual server.
     pub fn claimed(&self) -> u64 {
-        self.used + self.reserved.load(Ordering::Relaxed)
+        self.used + self.reserved.lock().iter().map(|c| c.size).sum::<u64>()
+    }
+
+    /// Bytes used or reserved by one user, in all channels.
+    pub fn claimed_by(&self, uid: &str) -> u64 {
+        let stored: u64 = self.entries.values().filter(|e| e.uploader_uid == uid).map(|e| e.size).sum();
+        stored + self.reserved.lock().iter().filter(|c| c.uid == uid).map(|c| c.size).sum::<u64>()
+    }
+
+    /// Bytes used or reserved in the channels `which` accepts.
+    pub fn claimed_in(&self, which: impl Fn(ChannelId) -> bool) -> u64 {
+        let stored: u64 = self.entries.values().filter(|e| which(e.channel)).map(|e| e.size).sum();
+        stored + self.reserved.lock().iter().filter(|c| which(c.channel)).map(|c| c.size).sum::<u64>()
     }
 
     /// Bytes used or reserved on all virtual servers together.
@@ -140,11 +165,16 @@ impl ChannelFileStore {
         self.total.load(Ordering::Relaxed)
     }
 
-    pub fn reserve(&self, size: u64) -> Reservation {
-        self.reserved.fetch_add(size, Ordering::Relaxed);
+    pub fn reserve(&self, uid: &str, channel: ChannelId, size: u64) -> Reservation {
+        let claim = Claim {
+            uid: uid.to_string(),
+            channel,
+            size,
+        };
+        self.reserved.lock().push(claim.clone());
         self.total.fetch_add(size, Ordering::Relaxed);
         Reservation {
-            size,
+            claim,
             server: self.reserved.clone(),
             total: self.total.clone(),
         }
@@ -289,9 +319,14 @@ mod tests {
         assert_eq!(store.depth(Some(folder)), 1);
         assert_eq!(store.subtree(folder), vec![folder, file]);
         assert_eq!((store.used, total.load(Ordering::Relaxed)), (20, 20));
-        let reserved = store.reserve(5);
-        assert_eq!((store.claimed(), store.total_claimed()), (25, 25));
+        let reserved = store.reserve("u", 2, 5);
+        let other = store.reserve("v", 3, 7);
+        assert_eq!((store.claimed(), store.total_claimed()), (32, 32));
+        assert_eq!((store.claimed_by("u"), store.claimed_by("v")), (25, 7));
+        assert_eq!((store.claimed_in(|c| c == 2), store.claimed_in(|c| c == 3)), (15, 7));
         drop(reserved);
+        assert_eq!((store.claimed_by("u"), store.claimed_by("v")), (20, 7));
+        drop(other);
         assert_eq!((store.claimed(), store.total_claimed()), (20, 20));
         assert_eq!(store.remove(&store.subtree(folder)).len(), 1);
         assert_eq!((store.used, store.count(1), store.count(2)), (10, 0, 1));

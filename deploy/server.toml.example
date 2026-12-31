@@ -15,6 +15,10 @@ port = 7744
 # Zertifikat, Server-Daten, Icons und Dateien.
 # Beim systemd-Dienst ist das /var/lib/voicechat (vom Dienst vorgegeben).
 #data_dir = "data"
+# Wie viele Tage die Daten eines gelöschten virtuellen Servers (Kanäle,
+# Nutzer, Chat, Dateien) aufgehoben werden, bevor sie endgültig verschwinden.
+# 0 = sofort löschen.
+#keep_deleted_days = 30
 
 [log]
 # error, warn, info, debug. Die Umgebungsvariable RUST_LOG hat Vorrang.

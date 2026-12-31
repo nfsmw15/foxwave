@@ -43,7 +43,7 @@ Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Serv
 
 - Adresse: `host` erreicht den Standard-VServer, `host/gaming` einen bestimmten.
 - Beim ersten Start gibt der Server einen **Instanz-Schlüssel** aus. Einlösen per Rechtsklick auf den Server → „Instanz-Schlüssel einlösen“. Instanz-Admins haben auf jedem VServer volle Rechte und stehen im Rang über allen VServer-Admins.
-- „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben, nicht gelöscht), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
+- „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben und nach 30 Tagen endgültig gelöscht, einstellbar mit `keep_deleted_days` in `server.toml`), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
 - Ein bestehender Einzelserver wird beim ersten Start automatisch zum Standard-VServer.
 - Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und ihn aus der Datenbank löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM instance_admins WHERE uid = '<Kennung>'"`. Gibt es keinen mehr, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
 
@@ -68,6 +68,7 @@ Jeder Kanal kann eine Dateiablage mit Ordnern haben (Rechtsklick auf den Kanal �
 - **Betreiber** (`server.toml`, Abschnitt `[channel_files]`): an/aus für die ganze Instanz, Speicherort, Gesamtgrenze und größte Datei. Liegt der Ordner außerhalb von `/var/lib/voicechat`, muss er beim systemd-Dienst zusätzlich in `ReadWritePaths=` stehen.
 - **Instanz-Admin** („Instanz verwalten“): Speicher und größte Datei pro virtuellem Server; 0 MB schaltet die Ablage dort ab.
 - **Server-Admin** („Server bearbeiten“): Dateiablage an oder aus.
+- **Feste Grenzen:** Ein Nutzer darf höchstens ein Viertel des Speichers belegen, ebenso alle nicht dauerhaften Kanäle zusammen. Ausgenommen ist, wer über seine Servergruppe das Recht „Fremde Dateien verwalten“ hat.
 - **Rechte** (Server- und Kanalgruppen): „Dateien sehen und herunterladen“ (Standard für alle), „Dateien hochladen“, „Fremde Dateien verwalten“. Eigene Uploads darf jeder umbenennen und löschen. Die Dateien eines Kanals sieht nur, wer den Kanal betreten darf; bei Kanälen mit Passwort nur, wer darin ist.
 
 ### Datenbank

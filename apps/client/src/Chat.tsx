@@ -6,6 +6,8 @@ import {
   errorText,
   permsIn,
   MAX_INLINE_IMAGE,
+  MAX_SHARED_FILE,
+  PAGE_HANDLES_DROPS,
   type Attachment,
   type ChatEvent,
   type ClientInfo,
@@ -260,9 +262,38 @@ export function Chat(p: Props) {
     api.shareFile(targetOf(p.tab), path).catch((e) => p.onError(errorText(e)));
 
   // Files dropped onto the window go to the open chat tab.
-  const shareRef = useRef({ canShare, share });
-  shareRef.current = { canShare, share };
+  const shareDropped = (file: File) => {
+    if (file.size > MAX_SHARED_FILE) return p.onError("Die Datei ist zu groß für den Chat");
+    // Dropped folders can't be read either.
+    api.shareDropped(targetOf(p.tab), file).catch((e) => p.onError(errorText(e)));
+  };
+  const shareRef = useRef({ canShare, share, shareDropped });
+  shareRef.current = { canShare, share, shareDropped };
   useEffect(() => {
+    if (!PAGE_HANDLES_DROPS) return;
+    const isFile = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+    const over = (e: DragEvent) => isFile(e) && setDragging(shareRef.current.canShare);
+    // Leaving the window, not just moving on to another element.
+    const leave = (e: DragEvent) => e.relatedTarget === null && setDragging(false);
+    const drop = (e: DragEvent) => {
+      setDragging(false);
+      const files = e.dataTransfer?.files;
+      if (!isFile(e) || !files?.length || !shareRef.current.canShare) return;
+      if (files.length > 1) p.onError("Bitte nur eine Datei auf einmal");
+      shareRef.current.shareDropped(files[0]);
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (PAGE_HANDLES_DROPS) return;
     let off: (() => void) | undefined;
     let cancelled = false;
     getCurrentWebview()

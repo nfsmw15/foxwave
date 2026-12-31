@@ -236,7 +236,7 @@ function VServerEditor(p: {
         </div>
       )}
       {confirmDelete && v && (
-        <p className="hint">Wirklich löschen? Alle Nutzer werden getrennt; die Daten werden aufbewahrt.</p>
+        <p className="hint">Wirklich löschen? Alle Nutzer werden getrennt; die Daten werden noch eine Zeit lang aufbewahrt (normalerweise 30 Tage) und dann endgültig gelöscht.</p>
       )}
       <div className="actions">
         {v && !isDefault && !confirmDelete && (
@@ -248,7 +248,7 @@ function VServerEditor(p: {
           <>
             <button onClick={() => setConfirmDelete(false)}>Abbrechen</button>
             <button className="danger" onClick={() => p.onSend({ DeleteVServer: { id: v.id } })}>
-              Endgültig löschen
+              Server löschen
             </button>
           </>
         )}

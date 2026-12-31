@@ -75,6 +75,8 @@ pub struct Config {
     /// Days the last address stays in the client database (0: none stored,
     /// `None`: until the next visit replaces it).
     pub keep_ip_days: Option<u32>,
+    /// Days a deleted virtual server's data is kept before it is erased.
+    pub keep_deleted_days: u32,
     pub channel_files: ChannelFilesConfig,
 }
 
@@ -228,12 +230,7 @@ fn open_vserver(
     state.set_files(files::FileStore::open(dir.join("files"), store.load_chat_files(id)?)?);
     state.set_known_clients(state::KnownClients::new(store.load_known(id)?, defaults.keep_ip_days));
     let channels = state.db.channels.keys().copied().collect();
-    let files_dir = defaults
-        .channel_files
-        .dir
-        .clone()
-        .unwrap_or_else(|| defaults.data_dir.join("channel-files"))
-        .join(id.to_string());
+    let files_dir = channel_files_dir(defaults, id);
     let channel_files = channel_files::ChannelFileStore::open(files_dir, store.load_channel_files(id)?, &channels, files_total.clone())
         .context("opening channel file storage")?;
     persister.save_channel_files(channel_files.all());
@@ -246,6 +243,72 @@ fn open_vserver(
         }),
         admin_key,
     ))
+}
+
+/// The server's socket. "::" also accepts IPv4: Linux does so by default,
+/// Windows only when asked to.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// Where a virtual server's channel files are.
+fn channel_files_dir(config: &Config, id: u32) -> PathBuf {
+    config
+        .channel_files
+        .dir
+        .clone()
+        .unwrap_or_else(|| config.data_dir.join("channel-files"))
+        .join(id.to_string())
+}
+
+/// Id and deletion time from the name of a deleted virtual server's folder.
+fn parse_deleted(name: &str) -> Option<(u32, u64)> {
+    let (id, stamp) = name.strip_prefix("deleted-")?.split_once('-')?;
+    Some((id.parse().ok()?, stamp.parse().ok()?))
+}
+
+/// Erases virtual servers deleted longer than `keep_deleted_days` ago: their
+/// folder, channel files and database rows. Until then they can be restored
+/// by hand. Runs on a blocking thread.
+fn erase_deleted(shared: &Shared) {
+    let config = &shared.defaults;
+    let keep = u64::from(config.keep_deleted_days) * 24 * 3600;
+    let now = state::unix_now();
+    let Ok(dir) = std::fs::read_dir(shared.data_dir.join("vservers")) else {
+        return;
+    };
+    for item in dir.flatten() {
+        let Some((id, deleted)) = item.file_name().to_str().and_then(parse_deleted) else {
+            continue;
+        };
+        if now < deleted.saturating_add(keep) {
+            continue;
+        }
+        // Restored by hand: its files and rows are in use again.
+        if shared.instance.lock().entry(id).is_some() {
+            continue;
+        }
+        let erase = || -> anyhow::Result<()> {
+            let files = channel_files_dir(config, id);
+            if files.exists() {
+                std::fs::remove_dir_all(&files)?;
+            }
+            shared.store.erase_vserver(id)?;
+            // Last: while the folder is there, a failed attempt is repeated.
+            std::fs::remove_dir_all(item.path())?;
+            Ok(())
+        };
+        match erase() {
+            Ok(()) => tracing::info!("erased the data of deleted virtual server {id}"),
+            Err(e) => tracing::warn!("erasing deleted virtual server {id} failed: {e:#}"),
+        }
+    }
 }
 
 /// Moves a pre-VServer data directory (server.json and icons/ at the top)
@@ -418,8 +481,13 @@ impl Server {
             vservers.insert(entry.id, vs);
         }
 
-        let endpoint = quinn::Endpoint::server(identity.quinn_config()?, config.bind)
-            .with_context(|| format!("binding {}", config.bind))?;
+        let socket = bind_udp(config.bind).with_context(|| format!("binding {}", config.bind))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(identity.quinn_config()?),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         Ok(Self {
             endpoint,
             shared: Arc::new(Shared {
@@ -478,6 +546,15 @@ impl Server {
                 tick.tick().await;
                 let shared = saver.clone();
                 let _ = tokio::task::spawn_blocking(move || save_histories(&shared)).await;
+            }
+        });
+        let cleaner = self.shared.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+            loop {
+                tick.tick().await;
+                let shared = cleaner.clone();
+                let _ = tokio::task::spawn_blocking(move || erase_deleted(&shared)).await;
             }
         });
         while let Some(incoming) = self.endpoint.accept().await {
@@ -878,18 +955,21 @@ async fn handle_instance(shared: &Arc<Shared>, vs: &Arc<VServer>, id: ClientId, 
                 v.state.lock().close_all("Dieser Server wurde gelöscht");
                 let used = v.state.lock().channel_files_used();
                 shared.files_total.fetch_sub(used, Ordering::Relaxed);
-                let data_dir = shared.data_dir.clone();
+                let shared = shared.clone();
                 tokio::task::spawn_blocking(move || {
                     v.persister.flush();
-                    // Kept, not erased: a deleted server can be restored by hand.
-                    let dir = vserver_dir(&data_dir, target);
+                    // Kept for a while: a deleted server can be restored by hand.
+                    let dir = vserver_dir(&shared.data_dir, target);
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let parked = data_dir.join("vservers").join(format!("deleted-{target}-{stamp}"));
+                    let parked = shared.data_dir.join("vservers").join(format!("deleted-{target}-{stamp}"));
                     if let Err(e) = std::fs::rename(&dir, &parked) {
                         tracing::warn!("moving deleted server data failed: {e}");
+                    }
+                    if shared.defaults.keep_deleted_days == 0 {
+                        erase_deleted(&shared);
                     }
                 });
             }

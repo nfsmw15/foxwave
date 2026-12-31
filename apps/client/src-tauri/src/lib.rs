@@ -1780,8 +1780,13 @@ impl App {
         if let Some(icon) = self.handle.tray_by_id("main") {
             let size = 32;
             let image = tauri::image::Image::new_owned(tray::draw_rgba(size, new), size, size);
-            let _ = icon.set_icon(Some(image));
-            let _ = icon.set_tooltip(Some(tray::tooltip(new)));
+            // Handed to the main thread without waiting for it: `set_icon`
+            // waits, and the caller may hold a lock (`tabs`) that a command
+            // on the main thread is waiting for. Both would hang forever.
+            let _ = self.handle.run_on_main_thread(move || {
+                let _ = icon.set_icon(Some(image));
+                let _ = icon.set_tooltip(Some(tray::tooltip(new)));
+            });
         }
     }
 
@@ -2311,8 +2316,11 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
 
 /// Opens a dialog in its own window (or brings an open one to the front).
 /// `params` is already URL-encoded by the UI.
+///
+/// Async on purpose: on Windows, creating a window in a synchronous command
+/// (which runs on the main thread) freezes the whole app.
 #[tauri::command]
-fn open_window(app: AppState, kind: String, params: Option<String>) -> Result<(), String> {
+async fn open_window(app: AppState<'_>, kind: String, params: Option<String>) -> Result<(), String> {
     let &(kind, title, width, height, _) =
         WINDOWS.iter().find(|w| w.0 == kind).ok_or("Unbekanntes Fenster")?;
     let label = format!("dlg-{kind}");
@@ -2337,6 +2345,11 @@ fn open_window(app: AppState, kind: String, params: Option<String>) -> Result<()
         // never appears empty; dark meanwhile instead of white.
         .visible(false)
         .background_color(tauri::window::Color(30, 33, 40, 255));
+    // Otherwise nothing can be dragged within the page there (favorites).
+    #[cfg(windows)]
+    {
+        builder = builder.disable_drag_drop_handler();
+    }
     #[cfg(desktop)]
     if let Some(main) = app.handle.get_webview_window("main") {
         builder = builder.parent(&main).map_err(|e| e.to_string())?;
@@ -2581,6 +2594,7 @@ pub fn run() {
             take_invite_link,
             make_invite_link,
             files::share_file,
+            files::share_dropped,
             files::fetch_image,
             files::save_attachment,
             channel_files::channel_files_upload,

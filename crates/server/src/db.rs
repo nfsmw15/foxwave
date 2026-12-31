@@ -955,6 +955,32 @@ impl Store {
         Ok(())
     }
 
+    /// Erases everything stored about a deleted virtual server.
+    pub fn erase_vserver(&self, vs: u32) -> anyhow::Result<()> {
+        let mut inner = self.lock();
+        let tx = inner.conn.transaction()?;
+        for t in [
+            &CHANNELS,
+            &SERVER_GROUPS,
+            &CHANNEL_GROUPS,
+            &USERS,
+            &CHANNEL_MEMBERS,
+            &PRIVILEGE_KEYS,
+            &BANS,
+            &INVITES,
+            &ADMITTED,
+            &SERVER_SETTINGS,
+            &CHANNEL_FILES,
+            &KNOWN_CLIENTS,
+            &CHAT_MESSAGES,
+            &CHAT_FILES,
+        ] {
+            replace_all(&tx, t, vs, &[])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Writes everything of one virtual server at once (for importing old data).
     pub fn import_vserver(
         &self,
@@ -1193,6 +1219,10 @@ mod tests {
         (Store::open(&dir.join(DB_FILE)).unwrap(), dir)
     }
 
+    fn back_again(store: &Store) -> Persisted {
+        store.load_vserver(7).unwrap().unwrap()
+    }
+
     #[test]
     fn server_data_round_trips() {
         let (store, dir) = temp_db();
@@ -1232,6 +1262,30 @@ mod tests {
         assert_eq!(back.groups[&crate::persist::GROUP_ADMIN].permissions, Permissions::ALL);
         assert!(matches!(back.settings.unwrap().password, Some(crate::persist::ServerPassword::Argon2(_))));
         assert!(fresh.load_vserver(8).unwrap().is_none());
+
+        // Erasing one server leaves nothing of it and doesn't touch others.
+        fresh.save_vserver(8, &back_again(&fresh)).unwrap();
+        fresh.erase_vserver(7).unwrap();
+        assert!(fresh.load_vserver(7).unwrap().is_none());
+        assert!(fresh.load_vserver(8).unwrap().is_some());
+        let inner = fresh.conn_for_test();
+        let tables: Vec<String> = inner
+            .conn
+            .prepare("SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table' AND c.name = 'vserver'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables.len(), 14, "erase_vserver covers every table with server data");
+        for t in tables {
+            let left: i64 = inner
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {t} WHERE vserver = 7"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{t}");
+        }
+        drop(inner);
         let _ = std::fs::remove_dir_all(dir);
     }
 

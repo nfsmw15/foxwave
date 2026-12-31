@@ -105,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         limits,
         reset_settings: args.reset_settings,
         keep_ip_days: file.privacy.keep_ip_days,
+        keep_deleted_days: file.storage.keep_deleted_days.unwrap_or(30),
         channel_files: ChannelFilesConfig {
             enabled: file.channel_files.enabled.unwrap_or(true),
             dir: file.channel_files.dir,

@@ -2,6 +2,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/** On Windows the page handles dragging itself, or nothing could be dragged inside it. */
+export const PAGE_HANDLES_DROPS = navigator.userAgent.includes("Windows");
+/** No server accepts larger files in the chat. */
+export const MAX_SHARED_FILE = 100 * 1024 * 1024;
+
 export type TextTarget = "Channel" | "Server" | { Client: number };
 
 export type Icon = "Default" | { Builtin: string } | { Custom: string };
@@ -698,6 +703,11 @@ export const api = {
   takeInviteLink: () => invoke<string | null>("take_invite_link"),
   makeInviteLink: (token: string | null) => invoke<string>("make_invite_link", { token }),
   shareFile: (target: TextTarget, path: string | null) => invoke<void>("share_file", { target, path }),
+  /** Windows: a file dropped onto the page, sent as content (there is no path). */
+  shareDropped: async (target: TextTarget, file: File) =>
+    invoke<void>("share_dropped", new Uint8Array(await file.arrayBuffer()), {
+      headers: { "x-target": JSON.stringify(target), "x-name": encodeURIComponent(file.name) },
+    }),
   fetchImage: (id: string) => invoke<string | null>("fetch_image", { id }),
   saveAttachment: (id: string, name: string) => invoke<void>("save_attachment", { id, name }),
   channelFilesUpload: (channel: number, folder: number | null) =>

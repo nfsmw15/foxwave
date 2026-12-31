@@ -4,6 +4,10 @@
 use super::*;
 use crate::channel_files::{ChannelFileEntry, Reservation};
 
+/// One user's files, and all files in channels that aren't permanent, may
+/// each take up one part in this many of a server's space.
+const FILE_SHARE: u64 = 4;
+
 impl State {
     /// Allowed by the operator, the instance (a quota) and the server admin.
     pub(super) fn channel_files_enabled(&self) -> bool {
@@ -182,7 +186,7 @@ impl State {
 
     /// Room for `size` more bytes, besides what is stored and what others are
     /// uploading right now.
-    fn check_space(&self, size: u64) -> Reply {
+    fn check_space(&self, id: ClientId, channel: ChannelId, size: u64) -> Reply {
         if self.channel_files.claimed().saturating_add(size) > self.file_capacity() {
             return deny(ErrorCode::LimitReached, "Der Speicherplatz dieses Servers für Dateien ist voll");
         }
@@ -190,14 +194,39 @@ impl State {
         if self.files_config.max_total_bytes.is_some_and(|t| total > t) {
             return deny(ErrorCode::LimitReached, "Der Speicherplatz für Dateien ist auf diesem Rechner voll");
         }
+        // Nobody fills the server alone. Whoever may tidy up all files on the
+        // server is exempt; channel admins aren't, since anyone becomes one by
+        // creating a channel.
+        if self.permissions(id).contains(Permissions::MANAGE_FILES) {
+            return Ok(());
+        }
+        let share = self.file_capacity() / FILE_SHARE;
+        let uid = self.sessions.get(&id).map_or("", |s| s.info.uid.as_str());
+        if self.channel_files.claimed_by(uid).saturating_add(size) > share {
+            return Err((
+                ErrorCode::LimitReached,
+                format!("Deine Dateien dürfen auf diesem Server zusammen höchstens {} belegen", format_size(share)),
+            ));
+        }
+        // New identities are cheap, so channels anyone can open are also
+        // limited together: the lasting channels always keep their room.
+        let short_lived =
+            |c: ChannelId| self.db.channels.get(&c).is_some_and(|c| c.lifetime != ChannelLifetime::Permanent);
+        if short_lived(channel) && self.channel_files.claimed_in(short_lived).saturating_add(size) > share {
+            return Err((
+                ErrorCode::LimitReached,
+                format!("Dateien in temporären Kanälen dürfen zusammen höchstens {} belegen", format_size(share)),
+            ));
+        }
         Ok(())
     }
 
     /// Sets space aside while an upload is coming in, so several at once
     /// can't exceed the limits together.
-    pub(super) fn reserve_channel_space(&self, size: u64) -> Result<Reservation, (ErrorCode, String)> {
-        self.check_space(size)?;
-        Ok(self.channel_files.reserve(size))
+    pub(super) fn reserve_channel_space(&self, id: ClientId, channel: ChannelId, size: u64) -> Result<Reservation, (ErrorCode, String)> {
+        self.check_space(id, channel, size)?;
+        let uid = self.sessions.get(&id).map_or("", |s| s.info.uid.as_str());
+        Ok(self.channel_files.reserve(uid, channel, size))
     }
 
     /// Checks done when announcing an upload, and again when it arrived.
@@ -208,7 +237,7 @@ impl State {
         if size == 0 || size > max {
             return Err((ErrorCode::LimitReached, format!("Dateien dürfen hier höchstens {} groß sein", format_size(max))));
         }
-        self.check_space(size)?;
+        self.check_space(id, channel, size)?;
         if self.channel_files.count(channel) >= MAX_FILES_PER_CHANNEL {
             return Err((ErrorCode::LimitReached, "In diesem Kanal liegen schon zu viele Dateien".into()));
         }

@@ -48,6 +48,8 @@ pub struct Network {
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub data_dir: Option<PathBuf>,
+    /// Days a deleted virtual server's data is kept (default 30).
+    pub keep_deleted_days: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
