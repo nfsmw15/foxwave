@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import {
   api,
   errorText,
@@ -167,6 +167,8 @@ export default function App() {
   const [profileInfo, setProfileInfo] = useState<{ client: number; about: string; connected_secs: number } | null>(
     null,
   );
+  /** Address of the user shown in the info panel, for those who may ban. */
+  const [address, setAddress] = useState<{ uid: string; ip: string } | null>(null);
   const [ping, setPing] = useState<number | null>(null);
   const prevSnap = useRef<Snapshot>(EMPTY);
   /** Favorite we connected through, and its channel to join once connected. */
@@ -319,6 +321,12 @@ export default function App() {
       settings: setSettings,
       avatar: avatarArrived,
       profile: setProfileInfo,
+      // Also carries the pages of the user list's window; only our own lookup
+      // (the whole uid) finds exactly one.
+      knownClients: (k) => {
+        const [c] = k.entries;
+        if (k.total === 1 && c) setAddress({ uid: c.uid, ip: c.last_ip ?? "" });
+      },
       channelDescription: (tabId, { channel, mark, text }) =>
         updateTab(tabId, (t) => ({ ...t, descriptions: { ...t.descriptions, [channel]: { mark, text } } })),
       inviteLink: () =>
@@ -409,6 +417,15 @@ export default function App() {
   useEffect(() => {
     if (shownClient !== null) api.send({ GetProfile: { client: shownClient } }).catch(() => {});
   }, [shownClient, focusedTab]);
+  const mayBan = snap.perms.ban_clients;
+  const shownUid = (mayBan && snap.clients.find((c) => c.id === shownClient)?.uid) || null;
+  useEffect(() => {
+    if (!shownUid) return;
+    // The user list's window must not take the answer for one of its pages.
+    emit("client-lookup", shownUid)
+      .then(() => api.send({ ListKnownClients: { query: shownUid, offset: 0 } }))
+      .catch(() => {});
+  }, [shownUid, focusedTab]);
 
   const run = (p: Promise<unknown>) => p.catch((e) => toast({ level: "error", text: errorText(e) }));
 
@@ -994,6 +1011,7 @@ export default function App() {
                 selection={selection}
                 description={description}
                 profile={profileInfo}
+                address={shownUid && address?.uid === shownUid ? address.ip : null}
                 onJoin={joinChannel}
                 onFiles={(ch) => openWindow("files", { channel: ch.id })}
                 onEdit={(ch) => openWindow("channel", { parent: ch.parent, edit: ch.id })}

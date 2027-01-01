@@ -1,7 +1,7 @@
 // A dialog in its own window. It loads what it needs from the client core,
 // listens to the same events as the main window and sends its own requests.
 import { useEffect, useState } from "react";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import {
   api,
   channelLabel,
@@ -115,6 +115,9 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
     let off: (() => void) | undefined;
     let cancelled = false;
     let tab: number | null = null;
+    /** Users the main window just asked about, and when. */
+    const lookups = new Map<string, number>();
+    const offLookup = listen<string>("client-lookup", (e) => lookups.set(e.payload, Date.now()));
     subscribe({
       settings: setSettings,
       tabs: (ev) => {
@@ -129,11 +132,18 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
       keys: setKeys,
       groupMembers: (m) => setMembers({ group: m.group, list: m.members }),
       // Page 0 starts a new list, later pages are appended.
-      knownClients: (k) =>
+      knownClients: (k) => {
+        // The main window looks up single users; that is not our list.
+        const asked = k.total === 1 && k.entries[0] && lookups.get(k.entries[0].uid);
+        if (asked) {
+          lookups.delete(k.entries[0].uid);
+          if (Date.now() - asked < 5000) return;
+        }
         setKnown((old) => ({
           total: k.total,
           entries: k.offset === 0 || !old ? k.entries : [...old.entries, ...k.entries],
-        })),
+        }));
+      },
       channelGroupMembers: (m) => setChannelMembers({ channel: m.channel, list: m.members }),
       channelFiles: (t, f) => t === tab && f.channel === params.channel && setFiles(f),
       channelDescription: (t, d) => t === tab && d.channel === params.channel && setDescription(d.text),
@@ -182,6 +192,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
     return () => {
       cancelled = true;
       off?.();
+      offLookup.then((u) => u());
     };
   }, [kind]);
 

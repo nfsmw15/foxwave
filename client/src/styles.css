@@ -1907,6 +1907,7 @@ fieldset {
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: 13px;
+  user-select: text;
 }
 
 /* Channel descriptions */

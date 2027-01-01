@@ -22,6 +22,8 @@ interface Props {
   /** Text of the shown channel's description, null while it is fetched. */
   description: string | null;
   profile: { client: number; about: string } | null;
+  /** Address of the shown user, only for those who may ban. */
+  address: string | null;
   onJoin: (ch: ChannelInfo) => void;
   onFiles: (ch: ChannelInfo) => void;
   onEdit: (ch: ChannelInfo) => void;
@@ -107,6 +109,7 @@ export function InfoPanel(p: Props) {
           channelGroup && c.channel_group !== snap.default_channel_group ? `${channelGroup.name} in diesem Kanal` : null,
           channel ? `in „${channelLabel(channel.name)}“` : null,
           c.away === null ? null : c.away ? `abwesend: ${c.away}` : "abwesend",
+          p.address ? `${p.address.includes(":") ? "IPv6" : "IPv4"}: ${p.address}` : null,
           c.deafened ? "Ton aus" : c.muted ? "Mikrofon aus" : null,
         ]}
         buttons={
