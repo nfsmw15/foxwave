@@ -1,4 +1,4 @@
-# VoiceChat
+# Foxwave
 
 Sprachchat nach dem Vorbild von TeamSpeak: eigener Server, Kanäle, Gruppen mit Rechten, Textchat und Sprache mit niedriger Latenz.
 
@@ -6,11 +6,11 @@ Sprachchat nach dem Vorbild von TeamSpeak: eigener Server, Kanäle, Gruppen mit 
 
 | Pfad | Inhalt |
 | --- | --- |
-| `crates/protocol` | Gemeinsames Protokoll (Nachrichten, Rechte, Sprachpaket-Format) |
-| `crates/server` | Server (`voicechat-server`) |
-| `crates/client-core` | Netzwerkkern des Clients: Identität, Verbindung, Anmeldung |
-| `crates/audio` | Audio: Aufnahme, Rauschunterdrückung, Sprachaktivierung, Opus, Jitter-Puffer, Mischer |
-| `apps/client` | Desktop-/Android-Client (Tauri 2 + React) |
+| `shared/protocol` | Gemeinsames Protokoll (Nachrichten, Rechte, Sprachpaket-Format) |
+| `server` | Server (`foxwave-server`) |
+| `shared/client-core` | Netzwerkkern des Clients: Identität, Verbindung, Anmeldung |
+| `shared/audio` | Audio: Aufnahme, Rauschunterdrückung, Sprachaktivierung, Opus, Jitter-Puffer, Mischer |
+| `client` | Desktop-/Android-Client (Tauri 2 + React) |
 
 **Transport:** QUIC (UDP, verschlüsselt). Steuernachrichten laufen über einen zuverlässigen Stream, Sprache als Opus-Frames (20 ms) in QUIC-Datagrammen. Der Server dekodiert kein Audio, er leitet die Pakete nur an die Leute im selben Kanal weiter.
 
@@ -29,7 +29,7 @@ Dazu Rust (rustup) und Node.js ≥ 20.
 Zum Ausprobieren:
 
 ```sh
-cargo run -p voicechat-server -- --name "Mein Server"
+cargo run -p foxwave-server -- --name "Mein Server"
 ```
 
 - Lauscht auf UDP-Port **7744** (IPv4 und IPv6). Bewusst nicht 9987, den nutzt TeamSpeak.
@@ -45,27 +45,27 @@ Eine Instanz (ein Prozess, ein Port, ein Zertifikat) kann mehrere virtuelle Serv
 - Beim ersten Start gibt der Server einen **Instanz-Schlüssel** aus. Einlösen per Rechtsklick auf den Server → „Instanz-Schlüssel einlösen“. Instanz-Admins haben auf jedem VServer volle Rechte und stehen im Rang über allen VServer-Admins.
 - „Instanz verwalten“: VServer anlegen, umbenennen, deaktivieren, löschen (Daten werden nach `vservers/deleted-…` verschoben und nach 30 Tagen endgültig gelöscht, einstellbar mit `keep_deleted_days` in `server.toml`), Admin-Schlüssel erzeugen, Kontingente setzen (max. Nutzer, Kanäle, Audioqualität) und festlegen, ob VServer-Admins umbenennen, ein Server-Passwort setzen und eigene Icons hochladen dürfen.
 - Ein bestehender Einzelserver wird beim ersten Start automatisch zum Standard-VServer.
-- Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und ihn aus der Datenbank löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM instance_admins WHERE uid = '<Kennung>'"`. Gibt es keinen mehr, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
+- Einen Instanz-Admin entfernt man, indem man den Dienst stoppt und ihn aus der Datenbank löscht: `sudo sqlite3 /var/lib/private/foxwave/foxwave.db "DELETE FROM instance_admins WHERE uid = '<Kennung>'"`. Gibt es keinen mehr, gibt der Server beim nächsten Start einen neuen Instanz-Schlüssel aus.
 
 ### Als Dienst (für den Dauerbetrieb)
 
 ```sh
-cargo build --release -p voicechat-server
-sudo deploy/install-server.sh target/release/voicechat-server [--import-data data]
-sudo nano /etc/voicechat/server.toml  # IP, Port, Log, Datenschutz, Startwerte
-sudo systemctl restart voicechat-server
-journalctl -u voicechat-server -f     # Log
+cargo build --release -p foxwave-server
+sudo deploy/install-server.sh target/release/foxwave-server [--import-data data]
+sudo nano /etc/foxwave/server.toml  # IP, Port, Log, Datenschutz, Startwerte
+sudo systemctl restart foxwave-server
+journalctl -u foxwave-server -f     # Log
 ```
 
-Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer systemd-Sandbox: Schreibzugriff nur auf `/var/lib/voicechat`, kein Zugriff auf `/home`, nur IPv4/IPv6-Sockets, Speicher- und Prozesslimits.
+Der Dienst läuft unter einem eigenen Wegwerf-Benutzer ohne Rechte in einer systemd-Sandbox: Schreibzugriff nur auf `/var/lib/foxwave`, kein Zugriff auf `/home`, nur IPv4/IPv6-Sockets, Speicher- und Prozesslimits.
 
-Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag löscht: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db "DELETE FROM users WHERE vserver = 1 AND uid = '<Kennung>'"`.
+Gruppen: **Admin** (alles), **Moderator** (Kanäle verwalten, verschieben, kicken, bannen), **Normal** (sprechen, schreiben). Man kann nur auf Nutzer mit **niedrigerem** Rang einwirken: Moderatoren nicht auf andere Moderatoren, Admins nicht auf andere Admins. Einen Admin entfernt man, indem man den Dienst stoppt und seinen Eintrag löscht: `sudo sqlite3 /var/lib/private/foxwave/foxwave.db "DELETE FROM users WHERE vserver = 1 AND uid = '<Kennung>'"`.
 
 ### Dateiablage in Kanälen
 
 Jeder Kanal kann eine Dateiablage mit Ordnern haben (Rechtsklick auf den Kanal → „Dateien …“). Große Dateien werden direkt auf die Platte gestreamt und per SHA-256 geprüft; abgebrochene Downloads lassen sich fortsetzen.
 
-- **Betreiber** (`server.toml`, Abschnitt `[channel_files]`): an/aus für die ganze Instanz, Speicherort, Gesamtgrenze und größte Datei. Liegt der Ordner außerhalb von `/var/lib/voicechat`, muss er beim systemd-Dienst zusätzlich in `ReadWritePaths=` stehen.
+- **Betreiber** (`server.toml`, Abschnitt `[channel_files]`): an/aus für die ganze Instanz, Speicherort, Gesamtgrenze und größte Datei. Liegt der Ordner außerhalb von `/var/lib/foxwave`, muss er beim systemd-Dienst zusätzlich in `ReadWritePaths=` stehen.
 - **Instanz-Admin** („Instanz verwalten“): Speicher und größte Datei pro virtuellem Server; 0 MB schaltet die Ablage dort ab.
 - **Server-Admin** („Server bearbeiten“): Dateiablage an oder aus.
 - **Feste Grenzen:** Ein Nutzer darf höchstens ein Viertel des Speichers belegen, ebenso alle nicht dauerhaften Kanäle zusammen. Ausgenommen ist, wer über seine Servergruppe das Recht „Fremde Dateien verwalten“ hat.
@@ -73,7 +73,7 @@ Jeder Kanal kann eine Dateiablage mit Ordnern haben (Rechtsklick auf den Kanal �
 
 ### Datenbank
 
-Alle Server-Daten liegen in einer SQLite-Datei, `voicechat.db` im Datenverzeichnis (beim Dienst `/var/lib/private/voicechat/`). Icons, Zertifikat und geteilte Dateien bleiben als Dateien daneben. Daten älterer Versionen (`instance.json`, `server.json`, …) übernimmt der Server beim ersten Start automatisch; die alten Dateien bleiben als `*.json.migrated` liegen. Sichern im laufenden Betrieb: `sudo sqlite3 /var/lib/private/voicechat/voicechat.db ".backup /root/voicechat-sicherung.db"`.
+Alle Server-Daten liegen in einer SQLite-Datei, `foxwave.db` im Datenverzeichnis (beim Dienst `/var/lib/private/foxwave/`). Icons, Zertifikat und geteilte Dateien bleiben als Dateien daneben. Daten älterer Versionen (`instance.json`, `server.json`, …) übernimmt der Server beim ersten Start automatisch; die alten Dateien bleiben als `*.json.migrated` liegen. Sichern im laufenden Betrieb: `sudo sqlite3 /var/lib/private/foxwave/foxwave.db ".backup /root/foxwave-sicherung.db"`.
 
 ### Schutzmaßnahmen
 
@@ -90,13 +90,13 @@ Alle Server-Daten liegen in einer SQLite-Datei, `voicechat.db` im Datenverzeichn
 ## Client
 
 ```sh
-cd apps/client
+cd client
 npm install
 npm run tauri dev      # Entwicklung
 npm run tauri build    # Installationspaket
 ```
 
-Einstellungen, Identität und vertraute Server liegen im App-Konfigurationsordner (Linux: `~/.config/de.nfsmw15.voicechat/`).
+Einstellungen, Identität und vertraute Server liegen im App-Konfigurationsordner (Linux: `~/.config/de.nfsmw15.foxwave/`).
 
 ## Tests
 
@@ -104,4 +104,4 @@ Einstellungen, Identität und vertraute Server liegen im App-Konfigurationsordne
 cargo test --workspace
 ```
 
-Die End-to-End-Tests in `crates/server/tests` starten einen echten Server und verbinden echte Clients.
+Die End-to-End-Tests in `server/tests` starten einen echten Server und verbinden echte Clients.

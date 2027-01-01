@@ -1,5 +1,5 @@
 # cargo-about: third-party licenses of the Rust dependencies
-# (run `npm run licenses` in apps/client to regenerate).
+# (run `npm run licenses` in client to regenerate).
 accepted = [
     "MIT",
     "MIT-0",

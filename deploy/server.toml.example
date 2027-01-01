@@ -1,8 +1,8 @@
-# VoiceChat Server-Konfiguration, installiert als /etc/voicechat/server.toml.
+# Foxwave Server-Konfiguration, installiert als /etc/foxwave/server.toml.
 #
 # Alle Einträge sind optional: Was fehlt oder mit # auskommentiert ist, nimmt
-# den Standardwert. Kommandozeile und Umgebungsvariablen (VOICECHAT_…) haben
-# Vorrang vor dieser Datei. Nach Änderungen: sudo systemctl restart voicechat-server
+# den Standardwert. Kommandozeile und Umgebungsvariablen (FOXWAVE_…) haben
+# Vorrang vor dieser Datei. Nach Änderungen: sudo systemctl restart foxwave-server
 
 [network]
 # Adresse, auf der der Server lauscht. "::" nimmt IPv4 und IPv6 an,
@@ -13,7 +13,7 @@ port = 7744
 
 [storage]
 # Zertifikat, Server-Daten, Icons und Dateien.
-# Beim systemd-Dienst ist das /var/lib/voicechat (vom Dienst vorgegeben).
+# Beim systemd-Dienst ist das /var/lib/foxwave (vom Dienst vorgegeben).
 #data_dir = "data"
 # Wie viele Tage die Daten eines gelöschten virtuellen Servers (Kanäle,
 # Nutzer, Chat, Dateien) aufgehoben werden, bevor sie endgültig verschwinden.
@@ -36,7 +36,7 @@ enabled = true
 # Wo die Dateien liegen (Standard: channel-files im Datenverzeichnis).
 # Beim systemd-Dienst muss ein anderer Ordner zusätzlich in
 # ReadWritePaths= der Dienst-Datei stehen.
-#dir = "/srv/voicechat-dateien"
+#dir = "/srv/foxwave-dateien"
 # Platz für alle virtuellen Server zusammen, in GB (Standard: kein
 # Gesamtlimit, nur das Kontingent jedes Servers).
 #max_total_gb = 100

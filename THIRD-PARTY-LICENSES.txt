@@ -1,4 +1,4 @@
-Lizenzen der verwendeten Bibliotheken (VoiceChat-Client)
+Lizenzen der verwendeten Bibliotheken (Foxwave-Client)
 
 ==============================================================================
 Apache License 2.0

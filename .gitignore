@@ -2,4 +2,4 @@
 /data
 node_modules/
 dist/
-apps/client/.preview/
+client/.preview/
