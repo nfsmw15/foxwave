@@ -1103,7 +1103,6 @@ textarea {
 }
 .profile-about {
   margin: 0;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .profile-facts {
@@ -1909,10 +1908,6 @@ fieldset {
   color: var(--muted);
   font-size: 13px;
 }
-.info-about {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
 
 /* Channel descriptions */
 .markup {
@@ -1981,6 +1976,10 @@ fieldset {
   gap: 12px;
   flex: 1;
   min-height: 300px;
+}
+.field-label {
+  color: var(--muted);
+  font-size: 13px;
 }
 .md-editor textarea {
   resize: none;

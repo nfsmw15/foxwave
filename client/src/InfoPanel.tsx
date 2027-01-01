@@ -117,7 +117,7 @@ export function InfoPanel(p: Props) {
           )
         }
       >
-        {about && <div className="info-about">{about}</div>}
+        {about && <Markup text={about} />}
       </Panel>
     );
   }

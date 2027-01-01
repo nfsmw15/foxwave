@@ -2320,7 +2320,7 @@ fn audio_preview(app: AppState, on: bool) {
 /// they belong to the server tab they were opened for.
 const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("settings", "Einstellungen", 800.0, 760.0, false),
-    ("profile", "Mein Profil", 480.0, 600.0, false),
+    ("profile", "Mein Profil", 760.0, 700.0, false),
     ("favorites", "Favoriten", 780.0, 560.0, false),
     ("license", "Lizenz", 720.0, 720.0, false),
     ("thirdparty", "Drittanbieter-Lizenzen", 760.0, 720.0, false),

@@ -4,6 +4,11 @@ import { channelLabel, errorText, type ClientInfo, type Profile, type Settings, 
 import { Modal } from "./Dialogs";
 import { CopyButton } from "./CopyButton";
 import { AvatarView } from "./icons";
+import { Markup } from "./markup";
+import { MarkupEditor, textLength } from "./MarkupEditor";
+
+/** Same limit as `MAX_ABOUT_LEN` in the protocol; the server cuts off the rest. */
+const MAX_ABOUT = 500;
 
 /** Same limits as `validate_avatar` on the server. */
 const AVATAR_PX = 128;
@@ -41,6 +46,7 @@ export function ProfileEditDialog(p: {
   const [profile, setProfile] = useState<Profile>(p.settings.profile);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const aboutLength = textLength(profile.about);
   const preview = profile.avatar ? `data:image/jpeg;base64,${profile.avatar}` : null;
 
   const pick = async (file: File | undefined) => {
@@ -93,19 +99,21 @@ export function ProfileEditDialog(p: {
           onChange={(e) => setProfile({ ...profile, status: e.target.value })}
         />
       </label>
-      <label>
-        Über mich
-        <textarea
-          rows={4}
-          maxLength={500}
-          value={profile.about}
-          onChange={(e) => setProfile({ ...profile, about: e.target.value })}
-        />
-      </label>
+      <div className="field-label">Über mich</div>
+      <MarkupEditor
+        label="Über mich"
+        value={profile.about}
+        placeholder="Was spielst du, wann bist du da …"
+        onChange={(about) => setProfile({ ...profile, about })}
+      />
       {error && <p className="error">{error}</p>}
       <div className="actions">
+        <span className={aboutLength > MAX_ABOUT ? "error" : "hint"}>
+          {aboutLength} von {MAX_ABOUT} Zeichen
+        </span>
+        <span className="grow" />
         <button onClick={p.onClose}>Abbrechen</button>
-        <button className="primary" onClick={save}>
+        <button className="primary" disabled={aboutLength > MAX_ABOUT} onClick={save}>
           Speichern
         </button>
       </div>
@@ -145,7 +153,11 @@ export function ProfileViewDialog(p: {
           {c.away !== null && <p className="hint">Abwesend{c.away ? `: ${c.away}` : ""}</p>}
         </div>
       </div>
-      {p.info?.about && <p className="profile-about">{p.info.about}</p>}
+      {p.info?.about && (
+        <div className="profile-about">
+          <Markup text={p.info.about} />
+        </div>
+      )}
       <dl className="profile-facts">
         <dt>Gruppe</dt>
         <dd>{group}</dd>
