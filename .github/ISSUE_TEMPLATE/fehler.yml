@@ -1,0 +1,36 @@
+name: Fehler melden / Bug report
+description: Etwas funktioniert nicht / Something does not work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Was passiert, und was hast du erwartet? / What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Schritte zum Nachstellen / Steps to reproduce
+      placeholder: "1. …"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Im Client unter „Hilfe“ → „Über Foxwave …“, Client und Server
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Betriebssystem / Operating system
+      placeholder: Linux Mint 22, Windows 11 …
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log oder Bildschirmfoto / Log or screenshot
+      description: Bitte vorher Schlüssel, Passwörter und IP-Adressen entfernen! / Remove keys, passwords and IP addresses first!

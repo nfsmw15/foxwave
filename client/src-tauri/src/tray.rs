@@ -1,5 +1,6 @@
-//! Tray icon with live state: an orange dot for unread messages, a green dot
-//! while transmitting (red while muted), grey while disconnected.
+//! Tray icon with live state: the fox head of the logo, a blue dot for unread
+//! messages, a green dot while transmitting (red while muted), grey while
+//! disconnected.
 //!
 //! On Linux the icon is a StatusNotifierItem (via `ksni`), because the
 //! AppIndicator backend can't tell left from right clicks: left click opens
@@ -13,13 +14,37 @@ pub struct TrayState {
     pub unread: bool,
 }
 
-const BLUE: [u8; 3] = [79, 140, 255];
-const GREY: [u8; 3] = [110, 118, 135];
+/// The fox head (`client/logo/foxwave-head.svg`) as plain RGBA.
+const HEAD: &[u8; HEAD_SIZE * HEAD_SIZE * 4] = include_bytes!("../icons/tray-head-128.rgba");
+const HEAD_SIZE: usize = 128;
 const GREEN: [u8; 3] = [60, 207, 122];
 const RED: [u8; 3] = [239, 91, 91];
-/// Unread marker; orange so it isn't mistaken for the red "mic off" dot.
-const ORANGE: [u8; 3] = [255, 159, 28];
+/// Unread marker; blue stands out from the orange fox and isn't mistaken for
+/// the red "mic off" dot.
+const BLUE: [u8; 3] = [79, 140, 255];
 const OUTLINE: [u8; 3] = [22, 24, 29];
+
+/// Colour of the head at one pixel of a `size`×`size` icon: the average of the
+/// part of the picture it covers, with straight alpha.
+fn head_pixel(x: u32, y: u32, size: u32) -> ([f32; 3], f32) {
+    let scale = HEAD_SIZE as f32 / size as f32;
+    let range = |v: u32| (v as f32 * scale, (v + 1) as f32 * scale);
+    let ((x0, x1), (y0, y1)) = (range(x), range(y));
+    let (mut rgb, mut alpha, mut area) = ([0.0f32; 3], 0.0f32, 0.0f32);
+    for sy in y0 as usize..(y1.ceil() as usize).min(HEAD_SIZE) {
+        for sx in x0 as usize..(x1.ceil() as usize).min(HEAD_SIZE) {
+            let w = (x1.min(sx as f32 + 1.0) - x0.max(sx as f32)) * (y1.min(sy as f32 + 1.0) - y0.max(sy as f32));
+            let p = &HEAD[(sy * HEAD_SIZE + sx) * 4..][..4];
+            let a = w * p[3] as f32 / 255.0;
+            for c in 0..3 {
+                rgb[c] += p[c] as f32 * a;
+            }
+            alpha += a;
+            area += w;
+        }
+    }
+    (rgb.map(|c| c / alpha.max(1e-6)), alpha / area.max(1e-6))
+}
 
 /// Draws the icon as RGBA, `size`×`size` pixels.
 pub fn draw_rgba(size: u32, state: TrayState) -> Vec<u8> {
@@ -37,25 +62,16 @@ pub fn draw_rgba(size: u32, state: TrayState) -> Vec<u8> {
         }
         px[i + 3] = (out_a * 255.0).round() as u8;
     };
-    let base = if state.connected { BLUE } else { GREY };
-
-    // Rounded square with anti-aliased corners; bars as in the app icon
-    // (designed on a 1024 grid).
-    let radius = n * 0.2;
-    let bars = [(292.0, 420.0, 604.0), (412.0, 300.0, 724.0), (532.0, 220.0, 804.0), (652.0, 340.0, 684.0)];
     for y in 0..size {
         for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let cx = fx.clamp(radius, n - radius);
-            let cy = fy.clamp(radius, n - radius);
-            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let cover = (radius + 0.5 - d).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
+            let (mut rgb, alpha) = head_pixel(x, y, size);
+            if !state.connected {
+                let grey = (rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11) * 0.85;
+                rgb = [grey; 3];
             }
-            let (gx, gy) = (fx / n * 1024.0, fy / n * 1024.0);
-            let on_bar = bars.iter().any(|&(bx, y0, y1)| gx >= bx && gx < bx + 80.0 && gy >= y0 && gy <= y1);
-            put(x, y, if on_bar { [255, 255, 255] } else { base }, cover);
+            if alpha > 0.0 {
+                put(x, y, rgb.map(|c| c.round() as u8), alpha);
+            }
         }
     }
 
@@ -80,7 +96,7 @@ pub fn draw_rgba(size: u32, state: TrayState) -> Vec<u8> {
         dot(n * 0.24, n * 0.76, if state.muted { RED } else { GREEN });
     }
     if state.unread {
-        dot(n * 0.76, n * 0.24, ORANGE);
+        dot(n * 0.76, n * 0.24, BLUE);
     }
     px
 }

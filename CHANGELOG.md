@@ -1,0 +1,52 @@
+# Änderungen
+
+Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
+
+## 1.0.0-beta.2 (noch nicht veröffentlicht) · Protokoll 21
+
+- Neues Logo: ein Fuchs mit Funkwellen, als Programmsymbol, neben der Uhr und unter „Über Foxwave“
+- Symbol neben der Uhr: grau ohne Verbindung; der Punkt für neue Nachrichten ist jetzt blau statt orange
+- Pakete enthalten eine Beschreibung
+- Neue Anleitungen für Nutzer, Betreiber und Entwickler
+
+## 1.0.0-beta.1 (1. Januar 2027) · Protokoll 21
+
+Erste Beta. Aus „VoiceChat“ wird **Foxwave**.
+
+- Client und Server übernehmen die Daten von VoiceChat: Einstellungen, Identitäten, Favoriten, Chatverläufe, Rechte und Zertifikat
+- Einladungslinks beginnen mit `foxwave://`; alte mit `voicechat://` gelten weiter
+
+Umstieg unter Windows: Foxwave installieren, einmal starten und erst danach VoiceChat deinstallieren.
+
+---
+
+# Alpha (als „VoiceChat“)
+
+## 0.24 (22. Oktober bis 1. Januar) · Protokoll 21
+
+- Dateiablage in Kanälen mit Ordnern, Rechten und fortsetzbaren Downloads; ein Nutzer belegt höchstens ein Viertel des Speichers
+- Ausführliche Sicherheitsprüfung mit vielen Korrekturen in Client und Server
+- Windows: Der Client bleibt nicht mehr stehen, wenn sich ein Fenster öffnet; Ziehen mit der Maus geht; der Server nimmt auch IPv4 an
+- Linux: Das Fenster bleibt mit manchen Grafiktreibern nicht mehr leer
+- Daten gelöschter virtueller Server verschwinden nach 30 Tagen
+
+## 0.20 bis 0.23 (21. bis 22. Oktober 2026)
+
+- Mehrere Identitäten, mit Sicherung (0.20)
+- Konfigurationsdatei `server.toml` (0.20.5), Datenbank statt einzelner Dateien (0.21)
+- Chat-Nachrichten bearbeiten und löschen (0.22)
+- Temporäre Kanäle und Kanäle bis zum Neustart (0.23)
+
+## 0.12 bis 0.19 (19. bis 21. Oktober 2026)
+
+- Mehrere Server gleichzeitig in Tabs (0.12), große Dialoge als eigene Fenster (0.13)
+- Symbole und Mitgliederlisten für Gruppen, Kanalgruppen (0.14 bis 0.16)
+- Kanäle verschieben, Favoriten in Ordnern (0.17), Nutzerliste (0.18)
+- Tastenkürzel und helles Farbschema (0.19)
+
+## Bis 0.11 (16. bis 18. Oktober 2026)
+
+- Server, Client und Sprache mit Rauschunterdrückung, Echounterdrückung und automatischer Lautstärke
+- Gruppen und Rechte, Banns, Einladungslinks, virtuelle Server
+- Chatverlauf, @Erwähnungen, Bilder und Dateien im Chat
+- Sprechrechte pro Kanal, Profile, Symbol neben der Uhr

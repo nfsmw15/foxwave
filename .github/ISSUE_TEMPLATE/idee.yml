@@ -1,0 +1,10 @@
+name: Idee / Feature request
+description: Etwas fehlt oder könnte besser sein / Something is missing or could be better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Was möchtest du tun können, und wofür? / What would you like to be able to do, and why?
+    validations:
+      required: true

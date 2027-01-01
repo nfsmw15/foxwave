@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { CloseActions, Modal } from "./Dialogs";
+import logo from "./assets/foxwave.svg";
 
 const COPYRIGHT = "Copyright © 2026 nfsmw15";
 
@@ -21,6 +22,7 @@ export function AboutDialog({
   }, []);
   return (
     <Modal title="Über Foxwave" onClose={onClose}>
+      <img className="about-logo" src={logo} alt="" width={72} height={72} />
       <dl className="profile-facts">
         <dt>Client</dt>
         <dd>Foxwave {version ?? "?"}</dd>
