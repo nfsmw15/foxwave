@@ -118,6 +118,9 @@ export function ConnectDialog(p: {
             <div key={b.address} className="bookmark">
               <button
                 className="link"
+                title="Doppelklick zum Verbinden"
+                // The first click has already filled in the fields.
+                onDoubleClick={() => valid && !busy && connect()}
                 onClick={() => {
                   setAddress(b.address);
                   setUnknown(null);
