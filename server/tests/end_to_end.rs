@@ -3513,3 +3513,32 @@ async fn a_dead_address_does_not_hold_up_the_next() {
     let found = timeout(Duration::from_secs(5), foxwave_client_core::fetch_fingerprint_from(&addrs)).await;
     assert_eq!(found.expect("waits for the dead address").unwrap(), server.fingerprint);
 }
+
+/// The server's refusal must say which side is too old, in the form clients
+/// read the server's protocol number from.
+#[tokio::test]
+async fn other_protocol_versions_are_told_who_has_to_update() {
+    let s = start_server().await;
+    for (version, who) in [(PROTOCOL_VERSION - 1, "Client"), (PROTOCOL_VERSION + 1, "Server")] {
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(accept_pinned(&s.fingerprint));
+        let conn = ep.connect(s.addr.parse().unwrap(), SERVER_NAME).unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ClientMsg::Hello {
+            version,
+            nickname: "x".into(),
+            public_key: [7; 32],
+            pow_counter: 0,
+            server_password: None,
+            vserver: String::new(),
+            invite: None,
+        };
+        write_frame(&mut send, &hello).await.unwrap();
+        let answer = timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap();
+        let ServerMsg::Error { code: ErrorCode::VersionMismatch, message } = answer else {
+            panic!("unexpected answer: {answer:?}");
+        };
+        assert!(message.starts_with(&format!("Server spricht Protokoll {PROTOCOL_VERSION}, ")), "{message}");
+        assert!(message.ends_with(&format!("Bitte den {who} aktualisieren.")), "{message}");
+    }
+}

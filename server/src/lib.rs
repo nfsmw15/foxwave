@@ -1083,7 +1083,9 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
     match hello_version(&body) {
         Some(PROTOCOL_VERSION) => {}
         Some(v) => {
-            let message = format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den Client aktualisieren.");
+            // Clients read the server's number from this text, keep its start.
+            let old = if v < PROTOCOL_VERSION { "Client" } else { "Server" };
+            let message = format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den {old} aktualisieren.");
             reject(&mut send, ErrorCode::VersionMismatch, message).await.ok();
             return Ok(None);
         }

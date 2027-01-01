@@ -12,6 +12,7 @@ Client und Server müssen zusammen aktualisiert werden. Vorher den Datenordner d
 - Kanal-Icons können eine eigene Farbe haben, und neben dem Kanal steht, wie viele Leute darin sind
 - Das Thema steht im Infobereich statt neben dem Kanalnamen
 - Verbinden klappt auch, wenn IPv6 eingerichtet ist, aber nicht funktioniert: Der Client probiert dann gleich IPv4
+- Passen Client und Server nicht zusammen, sagt Foxwave jetzt richtig, welche Seite aktualisiert werden muss
 - Das Installationsskript für den Server zeigt die Admin-Schlüssel nicht mehr an und warnt davor, sie weiterzugeben
 
 ## 1.0.0-beta.4 (1. Januar 2027) · Protokoll 21

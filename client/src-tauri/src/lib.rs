@@ -1068,7 +1068,10 @@ impl App {
                         | ErrorCode::InvalidRequest
                         | ErrorCode::InvalidInvite
                 ),
-                message: format!("Server lehnt ab: {message}"),
+                message: match code {
+                    ErrorCode::VersionMismatch => message,
+                    _ => format!("Server lehnt ab: {message}"),
+                },
             },
             other => ConnectFailure {
                 message: format!("{other:#}"),

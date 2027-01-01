@@ -427,9 +427,32 @@ async fn read_handshake(recv: &mut quinn::RecvStream) -> Result<ServerMsg, Conne
         .map_err(|_| anyhow!("Zeitüberschreitung bei der Anmeldung"))?
         .context("reading handshake")?;
     match msg {
-        ServerMsg::Error { code, message } => Err(ConnectError::Rejected { code, message }),
+        ServerMsg::Error { code, message } => {
+            let message = match code {
+                ErrorCode::VersionMismatch => version_message(&message).unwrap_or(message),
+                _ => message,
+            };
+            Err(ConnectError::Rejected { code, message })
+        }
         other => Ok(other),
     }
+}
+
+/// Says which side has to be updated. Servers up to 1.0.0-beta.4 always blame
+/// the client, but their text names their protocol ("Server spricht Protokoll
+/// 21, Client 22. …"). None if the text has another form.
+fn version_message(from_server: &str) -> Option<String> {
+    let rest = from_server.strip_prefix("Server spricht Protokoll ")?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    let server: u32 = digits.parse().ok()?;
+    let text = if server < PROTOCOL_VERSION {
+        "Auf diesem Server läuft eine ältere Foxwave-Version, die nicht zu deiner passt. Der Betreiber muss den Server aktualisieren."
+    } else if server > PROTOCOL_VERSION {
+        "Auf diesem Server läuft eine neuere Foxwave-Version. Bitte aktualisiere Foxwave: „Hilfe“ → „Nach Updates suchen …“."
+    } else {
+        return None;
+    };
+    Some(format!("{text} (Protokoll: Server {server}, du {PROTOCOL_VERSION})"))
 }
 
 /// Splits "host[:port][/vserver]" into the network address and the virtual
@@ -743,7 +766,17 @@ mod link_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::split_vserver;
+    use super::{split_vserver, version_message, PROTOCOL_VERSION};
+
+    #[test]
+    fn version_mismatch_names_the_side_to_update() {
+        let from = |v: u32| version_message(&format!("Server spricht Protokoll {v}, Client 1. Bitte den Client aktualisieren."));
+        assert!(from(PROTOCOL_VERSION - 1).unwrap().contains("Der Betreiber muss den Server aktualisieren"));
+        assert!(from(PROTOCOL_VERSION + 1).unwrap().contains("Bitte aktualisiere Foxwave"));
+        assert_eq!(from(PROTOCOL_VERSION), None);
+        assert_eq!(version_message("etwas anderes"), None);
+        assert_eq!(version_message("Server spricht Protokoll x"), None);
+    }
 
     #[test]
     fn addresses_split_into_host_and_vserver() {

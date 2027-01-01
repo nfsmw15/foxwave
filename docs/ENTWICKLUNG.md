@@ -59,6 +59,8 @@ Der Updater liest `latest.json` aus dem neuesten Release. Signiert wird mit dem 
 
 Ändert sich das Protokoll, `PROTOCOL_VERSION` in `shared/protocol` erhöhen: Client und Server müssen dieselbe Protokollversion haben.
 
+**Vor 1.0 geplant:** Client und Server handeln beim Verbinden aus, was beide können, damit ältere Clients auf neuere Server kommen und umgekehrt. Bis dahin ist jede Protokolländerung ein harter Schnitt.
+
 ## Logo
 
 Die Vorlagen liegen in [client/logo](../client/logo). `npm run tauri icon app-icon.png` erzeugt daraus die meisten Symbole. Zwei Dateien in `client/src-tauri/icons` sind von Hand gebaut und danach zu erneuern: `icon.ico` zeigt bei 16 und 24 Pixeln nur den Kopf, und `tray-head-128.rgba` ist der Kopf als rohe Bilddaten für das Symbol neben der Uhr.
