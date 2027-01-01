@@ -4,6 +4,14 @@ import { channelLabel, type ChannelInfo } from "./api";
 import { Modal } from "./Dialogs";
 import { COLORS, Markup, MAX_DESCRIPTION } from "./markup";
 
+const LINE_MARK = /^(#{1,3}|-|>) /;
+
+export function markLines(block: string, mark: string): string {
+  const lines = block.split("\n");
+  const remove = lines.every((l) => LINE_MARK.exec(l)?.[0] === mark);
+  return lines.map((l) => (remove ? "" : mark) + l.replace(LINE_MARK, "")).join("\n");
+}
+
 export function DescriptionDialog(p: {
   channel: ChannelInfo;
   /** null while it is still being fetched */
@@ -38,13 +46,14 @@ export function DescriptionDialog(p: {
     const inner = text.slice(a, b) || sample;
     change(text.slice(0, a) + before + inner + after + text.slice(b), a + before.length, a + before.length + inner.length);
   };
-  /** Starts every selected line with a mark. */
+  /** Starts every selected line with a mark instead of the one it has; the
+   * same mark again takes it away. */
   const prefix = (mark: string) => {
     const el = area.current;
     if (!el) return;
-    const start = text.lastIndexOf("\n", el.selectionStart - 1) + 1;
+    const start = text.slice(0, el.selectionStart).lastIndexOf("\n") + 1;
     const block = text.slice(start, el.selectionEnd);
-    const marked = block.split("\n").map((l) => mark + l).join("\n");
+    const marked = markLines(block, mark);
     const end = start + marked.length;
     change(text.slice(0, start) + marked + text.slice(el.selectionEnd), end);
   };
