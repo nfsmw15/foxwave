@@ -40,7 +40,7 @@ export function SettingsDialog(p: {
 }) {
   const [s, setS] = useState<Settings>(p.settings);
   const [devices, setDevices] = useState<{ inputs: Device[]; outputs: Device[] }>({ inputs: [], outputs: [] });
-  const [section, setSection] = useState<Section>("audio");
+  const [section, setSection] = useState<Section>("general");
   const [test, setTest] = useState<"off" | "local" | "server">("off");
   const [error, setError] = useState<string | null>(null);
 
@@ -102,12 +102,12 @@ export function SettingsDialog(p: {
   ];
 
   const sections: [Section, string][] = [
+    ["general", "Allgemein"],
     ["audio", "Audio"],
     ["keys", "Tastenkürzel"],
     ["look", "Darstellung"],
     ["notify", "Benachrichtigungen"],
     ["activity", "Spielstatus"],
-    ["general", "Allgemein"],
     ["identities", "Identitäten"],
   ];
 
