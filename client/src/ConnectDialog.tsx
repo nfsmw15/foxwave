@@ -96,10 +96,13 @@ export function ConnectDialog(p: {
   const saveBookmark = () =>
     p.onSettings({
       ...p.settings,
-      bookmarks: [
-        ...p.settings.bookmarks.filter((b) => b.address !== address),
-        { name: address, address, nickname, password: null, default_channel: null, identity: identity || null },
-      ],
+      // A known server keeps its name, folder, password and default channel.
+      bookmarks: p.settings.bookmarks.some((b) => b.address === address)
+        ? p.settings.bookmarks.map((b) => (b.address === address ? { ...b, nickname, identity: identity || null } : b))
+        : [
+            ...p.settings.bookmarks,
+            { name: address, address, nickname, password: null, default_channel: null, identity: identity || null },
+          ],
     });
 
   const removeBookmark = (addr: string) =>

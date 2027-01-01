@@ -26,6 +26,12 @@ type Selection = { kind: "bookmark"; index: number } | { kind: "folder"; name: s
 /** What is being dragged. */
 type Dragged = { kind: "bookmark"; index: number } | { kind: "folder"; name: string };
 
+/** WebKitGTK (Linux) only starts a drag that carries data. */
+const startDrag = (e: DragEvent<HTMLElement>) => {
+  e.dataTransfer.setData("text/favorite", "1");
+  e.dataTransfer.effectAllowed = "move";
+};
+
 /** Upper half of a row: before it; lower half: after it. */
 const half = (e: DragEvent<HTMLElement>): "before" | "after" => {
   const r = e.currentTarget.getBoundingClientRect();
@@ -133,7 +139,10 @@ export function FavoritesDialog(p: {
           hint?.key === `b${i}` ? ` drop-${hint.where}` : ""
         }`}
         onClick={() => setSelection({ kind: "bookmark", index: i })}
-        onDragStart={() => setDragged({ kind: "bookmark", index: i })}
+        onDragStart={(e) => {
+          startDrag(e);
+          setDragged({ kind: "bookmark", index: i });
+        }}
         onDragEnd={endDrag}
         onDragOver={(e) => {
           if (dragged?.kind !== "bookmark" || dragged.index === i) return;
@@ -173,7 +182,10 @@ export function FavoritesDialog(p: {
                     else next.add(f);
                     setCollapsed(next);
                   }}
-                  onDragStart={() => setDragged({ kind: "folder", name: f })}
+                  onDragStart={(e) => {
+                    startDrag(e);
+                    setDragged({ kind: "folder", name: f });
+                  }}
                   onDragEnd={endDrag}
                   onDragOver={(e) => {
                     if (!dragged) return;
@@ -224,7 +236,7 @@ export function FavoritesDialog(p: {
               −
             </button>
           </div>
-          <p className="hint">Zum Sortieren ziehen. Doppelklick auf einen Ordner klappt ihn zu.</p>
+          <p className="hint">Zum Sortieren oder in einen Ordner ziehen. Doppelklick auf einen Ordner klappt ihn zu.</p>
         </div>
         {selection?.kind === "folder" ? (
           <div className="group-editor">
@@ -238,6 +250,9 @@ export function FavoritesDialog(p: {
                 onKeyDown={(e) => e.key === "Enter" && renameFolder(selection.name, e.currentTarget.value.trim())}
               />
             </label>
+            <p className="hint">
+              Favoriten kommen in den Ordner, indem du sie links darauf ziehst oder beim Favoriten unter „Ordner“ auswählst.
+            </p>
             <p className="hint">Beim Entfernen eines Ordners bleiben seine Favoriten erhalten.</p>
           </div>
         ) : current ? (
@@ -254,6 +269,19 @@ export function FavoritesDialog(p: {
                 onChange={(e) => update({ address: e.target.value })}
               />
             </label>
+            {folders.length > 0 && (
+              <label>
+                Ordner
+                <select value={folderOf(current) ?? ""} onChange={(e) => update({ folder: e.target.value || null })}>
+                  <option value="">(ohne Ordner)</option>
+                  {folders.map((f) => (
+                    <option key={f} value={f}>
+                      {f}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <div className="grid">
               <label>
                 Nickname

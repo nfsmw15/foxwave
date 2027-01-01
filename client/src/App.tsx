@@ -779,12 +779,18 @@ export default function App() {
 
   const bookmarkCurrent = () => {
     if (!settings || !snap.connected) return;
+    const existing = settings.bookmarks.find((b) => b.address === snap.address);
+    if (existing) {
+      // Adding it again would lose its folder, password and default channel.
+      toast({ level: "info", text: `Der Server ist schon als „${existing.name || existing.address}“ in den Favoriten` });
+      return;
+    }
     const name = snap.server_name || snap.address;
     run(
       saveSettings({
         ...settings,
         bookmarks: [
-          ...settings.bookmarks.filter((b) => b.address !== snap.address),
+          ...settings.bookmarks,
           { name, address: snap.address, nickname: me?.nickname ?? settings.nickname, password: null, default_channel: null },
         ],
       }),

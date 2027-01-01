@@ -13,6 +13,7 @@ Client und Server müssen zusammen aktualisiert werden. Vorher den Datenordner d
 - Das Thema steht im Infobereich statt neben dem Kanalnamen
 - Verbinden klappt auch, wenn IPv6 eingerichtet ist, aber nicht funktioniert: Der Client probiert dann gleich IPv4
 - Passen Client und Server nicht zusammen, sagt Foxwave jetzt richtig, welche Seite aktualisiert werden muss
+- Favoriten lassen sich unter Linux in Ordner ziehen, und der Ordner ist auch im Formular wählbar. Einen Server erneut hinzuzufügen wirft ihn nicht mehr aus seinem Ordner
 - Das Installationsskript für den Server zeigt die Admin-Schlüssel nicht mehr an und warnt davor, sie weiterzugeben
 
 ## 1.0.0-beta.4 (1. Januar 2027) · Protokoll 21
