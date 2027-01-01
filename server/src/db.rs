@@ -51,7 +51,7 @@ pub fn adopt_old_file(data_dir: &Path) -> anyhow::Result<()> {
     tracing::info!("database renamed to {DB_FILE}");
     Ok(())
 }
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -248,6 +248,12 @@ fn migrate(conn: &Connection, from: i64) -> anyhow::Result<()> {
         // How channels look, and their descriptions.
         add_column(conn, "channels", "style", "TEXT NOT NULL DEFAULT 'null'")?;
         add_column(conn, "channels", "description", "TEXT NOT NULL DEFAULT ''")?;
+    }
+    if from < 5 {
+        // Temporary channels below other channels became a right of their own
+        // (bit 21). Who may create every kind of channel (bit 2) gets it, so
+        // they still outrank a group an admin gives it to.
+        conn.execute("UPDATE server_groups SET permissions = permissions | 2097152 WHERE permissions & 4", [])?;
     }
     if from < SCHEMA_VERSION {
         conn.execute(
@@ -1393,13 +1399,33 @@ mod tests {
              INSERT INTO channels VALUES (1, 1, NULL, 'Lobby', 't', NULL, 0, '{}', '{}', 0, '{}');",
         )
         .unwrap();
-        conn.execute_batch("CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE server_groups (id INTEGER NOT NULL, permissions INTEGER NOT NULL);",
+        )
+        .unwrap();
         migrate(&conn, 3).unwrap();
         let (style, description): (String, String) =
             conn.query_row("SELECT style, description FROM channels", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(serde_json::from_str::<Option<ChannelStyle>>(&style).unwrap(), None);
         assert_eq!(description, "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_4_groups_keep_their_rank() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE server_groups (id INTEGER NOT NULL, permissions INTEGER NOT NULL);
+             INSERT INTO server_groups VALUES (1, -1), (2, 131079), (3, 131075);",
+        )
+        .unwrap();
+        migrate(&conn, 4).unwrap();
+        let mut rows = conn.prepare("SELECT permissions FROM server_groups ORDER BY id").unwrap();
+        let after: Vec<u64> = rows.query_map([], |r| r.get::<_, i64>(0)).unwrap().map(|p| p.unwrap() as u64).collect();
+        let sub = Permissions::CREATE_TEMPORARY_SUBCHANNEL.0;
+        assert_eq!(after, [u64::MAX, 131079 | sub, 131075]);
     }
 
     #[test]

@@ -2,9 +2,12 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
-## 1.0.0-beta.6 (noch nicht veröffentlicht)
+## 1.0.0-beta.6 (noch nicht veröffentlicht) · Protokoll 22
+
+Passt zu Clients und Servern ab beta.5, es muss nicht alles gleichzeitig aktualisiert werden. Vor dem Server-Update den Datenordner sichern: Ältere Server öffnen die Datenbank danach nicht mehr.
 
 - Rechtsklick auf die freie Fläche unter den Kanälen öffnet das Server-Menü, „Kanal erstellen …“ steht dort ganz oben
+- **Neues Recht „Temporäre Unterkanäle erstellen“.** Wer nur temporäre Kanäle erstellen darf, kann das jetzt ganz oben und im eigenen Kanal, aber nicht mehr in jedem fremden. Freigeben lässt es sich je Gruppe oder in einzelnen Kanälen. Dafür muss der Server aktualisiert werden, Clients ab beta.5 passen weiter dazu
 - Infobereich: schlichte Symbole statt großer Knöpfe. Die Kanalbeschreibung lässt sich auch per Rechtsklick auf den Kanal öffnen
 - „Über mich“ im Profil hat denselben Editor wie die Kanalbeschreibung, mit Farben, Listen und Links
 - Wer bannen darf, sieht im Infobereich eines Nutzers, ob er über IPv4 oder IPv6 verbunden ist, samt Adresse

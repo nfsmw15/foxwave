@@ -3542,3 +3542,49 @@ async fn other_protocol_versions_are_told_who_has_to_update() {
         assert!(message.ends_with(&format!("Bitte den {who} aktualisieren.")), "{message}");
     }
 }
+
+/// Temporary channels below other people's channels are a right of their own.
+#[tokio::test]
+async fn temporary_subchannels_need_their_own_right() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+    let lobby = user.welcome.default_channel;
+    let below = |name: &str| create_msg(name, Some(lobby), ChannelLifetime::Temporary);
+
+    user.session.send(below("Nein")).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+
+    // Allowed in this one channel by naming the group there.
+    let access = |groups: Option<Vec<u32>>| ClientMsg::EditChannel {
+        channel: lobby,
+        name: None,
+        topic: None,
+        password: None,
+        codec: None,
+        icon: None,
+        needed_talk_power: None,
+        access: Some(ChannelAccess { join: None, text: None, subchannels: groups }),
+        lifetime: None,
+        style: None,
+    };
+    admin.session.send(access(Some(vec![3]))).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == lobby && c.access.subchannels.is_some())).await;
+    user.session.send(below("Hier schon")).unwrap();
+    created(&mut user, "Hier schon").await;
+
+    // Or everywhere, by the group's right.
+    admin.session.send(access(None)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == lobby && c.access.subchannels.is_none())).await;
+    let permissions = Permissions::TALK.union(Permissions::SEND_TEXT).union(Permissions::CREATE_TEMPORARY_SUBCHANNEL);
+    admin
+        .session
+        .send(ClientMsg::EditGroup { group: 3, name: None, permissions: Some(permissions), talk_power: None, icon: None })
+        .unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::GroupUpdated(g) if g.id == 3 && g.permissions == permissions)).await;
+    user.session.send(below("Überall")).unwrap();
+    created(&mut user, "Überall").await;
+    // That right alone doesn't reach the top level.
+    user.session.send(create_msg("Oben", None, ChannelLifetime::Temporary)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+}

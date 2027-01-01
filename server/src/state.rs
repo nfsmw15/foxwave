@@ -1852,16 +1852,28 @@ impl State {
         }
     }
 
-    /// Creating a channel of this kind under `parent`: CREATE_CHANNEL allows
+    /// Creating a channel of this kind under `parent`, see
+    /// `Permissions::may_create_below`; at the top level CREATE_CHANNEL allows
     /// every kind, CREATE_TEMPORARY_CHANNEL only temporary ones.
     fn create_permission(&self, id: ClientId, parent: Option<ChannelId>, lifetime: ChannelLifetime) -> Reply {
-        let perms = match parent {
-            Some(p) => self.perms_in(id, p),
-            None => self.permissions(id),
+        let server = self.permissions(id);
+        let (temporary, every) = match parent {
+            Some(p) => {
+                let in_channel = self.channel_group_perms(self.channel_group_of(&self.sessions[&id].info.uid, p));
+                let listed = self
+                    .db
+                    .channels
+                    .get(&p)
+                    .and_then(|c| c.access.subchannels.as_ref())
+                    .is_some_and(|groups| groups.contains(&self.group_of(id)));
+                Permissions::may_create_below(server, in_channel, listed)
+            }
+            None => (
+                server.contains(Permissions::CREATE_TEMPORARY_CHANNEL),
+                server.contains(Permissions::CREATE_CHANNEL),
+            ),
         };
-        let temporary_ok =
-            lifetime == ChannelLifetime::Temporary && perms.contains(Permissions::CREATE_TEMPORARY_CHANNEL);
-        if perms.contains(Permissions::CREATE_CHANNEL) || temporary_ok {
+        if every || (temporary && lifetime == ChannelLifetime::Temporary) {
             Ok(())
         } else {
             deny(ErrorCode::PermissionDenied, "Dafür fehlen dir die Rechte")

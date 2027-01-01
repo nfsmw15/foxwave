@@ -376,6 +376,7 @@ impl Persisted {
             .union(Permissions::GRANT_TALK)
             .union(Permissions::DELETE_MESSAGES)
             .union(Permissions::CREATE_TEMPORARY_CHANNEL)
+            .union(Permissions::CREATE_TEMPORARY_SUBCHANNEL)
             .union(Permissions::BROWSE_FILES)
             .union(Permissions::UPLOAD_CHANNEL_FILES)
             .union(Permissions::MANAGE_FILES);

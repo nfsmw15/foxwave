@@ -127,8 +127,9 @@ impl Permissions {
     pub const ASSIGN_CHANNEL_GROUPS: Self = Self(1 << 15);
     /// Remove other people's chat messages (own ones anyone may delete).
     pub const DELETE_MESSAGES: Self = Self(1 << 16);
-    /// Create temporary channels (gone once empty); CREATE_CHANNEL allows
-    /// every kind.
+    /// Create temporary channels (gone once empty) at the top level;
+    /// CREATE_CHANNEL allows every kind everywhere. In a channel group: below
+    /// that channel. Below other channels see [`Self::may_create_below`].
     pub const CREATE_TEMPORARY_CHANNEL: Self = Self(1 << 17);
     /// See a channel's files and download them.
     pub const BROWSE_FILES: Self = Self(1 << 18);
@@ -137,8 +138,10 @@ impl Permissions {
     /// Rename and delete other people's files and folders (one's own
     /// uploads anyone may manage).
     pub const MANAGE_FILES: Self = Self(1 << 20);
+    /// Create temporary channels below any channel.
+    pub const CREATE_TEMPORARY_SUBCHANNEL: Self = Self(1 << 21);
     /// Every permission that exists today; groups only store these bits.
-    pub const KNOWN: Self = Self((1 << 21) - 1);
+    pub const KNOWN: Self = Self((1 << 22) - 1);
     /// What a channel group can grant: rights that make sense in one
     /// channel (and its subchannels).
     pub const CHANNEL_SCOPED: Self = Self(
@@ -157,6 +160,18 @@ impl Permissions {
             | Self::MANAGE_FILES.0,
     );
     pub const ALL: Self = Self(u64::MAX);
+
+    /// Which kinds someone may create below a channel: (temporary, every
+    /// kind). `server` are their rights, `channel` those of their channel
+    /// group there, `listed` whether `access.subchannels` names their group.
+    /// The access list can forbid it on top of this.
+    pub const fn may_create_below(server: Self, channel: Self, listed: bool) -> (bool, bool) {
+        let every = server.contains(Self::CREATE_CHANNEL) || channel.contains(Self::CREATE_CHANNEL);
+        let temporary = server.contains(Self::CREATE_TEMPORARY_SUBCHANNEL)
+            || channel.contains(Self::CREATE_TEMPORARY_CHANNEL)
+            || (listed && server.contains(Self::CREATE_TEMPORARY_CHANNEL));
+        (every || temporary, every)
+    }
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

@@ -44,7 +44,7 @@ struct GroupView {
 }
 
 /// Permission bits by the names the UI uses.
-const PERMISSION_NAMES: [(Permissions, &str); 21] = [
+const PERMISSION_NAMES: [(Permissions, &str); 22] = [
     (Permissions::TALK, "talk"),
     (Permissions::SEND_TEXT, "send_text"),
     (Permissions::CREATE_CHANNEL, "create_channel"),
@@ -62,6 +62,7 @@ const PERMISSION_NAMES: [(Permissions, &str); 21] = [
     (Permissions::ASSIGN_CHANNEL_GROUPS, "assign_channel_groups"),
     (Permissions::DELETE_MESSAGES, "delete_messages"),
     (Permissions::CREATE_TEMPORARY_CHANNEL, "create_temporary_channel"),
+    (Permissions::CREATE_TEMPORARY_SUBCHANNEL, "create_temporary_subchannel"),
     (Permissions::BROWSE_FILES, "browse_files"),
     (Permissions::UPLOAD_CHANNEL_FILES, "upload_channel_files"),
     (Permissions::MANAGE_FILES, "manage_files"),
@@ -352,6 +353,31 @@ impl Active {
         server.union(granted)
     }
 
+    /// Our rights in a channel for the UI. The two rights to create channels
+    /// mean creating below it there, with the channel's access list applied
+    /// (same rule as the server).
+    fn channel_view(&self, server: Permissions, my_group: Option<GroupId>, channel: ChannelId) -> PermView {
+        let mut view = PermView::from(self.perms_in(server, channel));
+        if server == Permissions::ALL {
+            return view;
+        }
+        let in_channel = self.perms_in(Permissions::NONE, channel);
+        let list = self.channels.get(&channel).and_then(|c| c.access.subchannels.as_ref());
+        let listed = list.is_some_and(|groups| my_group.is_some_and(|g| groups.contains(&g)));
+        let (mut temporary, every) = Permissions::may_create_below(server, in_channel, listed);
+        // 1.0.0-beta.5 doesn't know the separate right yet.
+        if self.server_version == "1.0.0-beta.5" {
+            temporary |= server.contains(Permissions::CREATE_TEMPORARY_CHANNEL);
+        }
+        // The list doesn't limit what the channel group grants.
+        let open = list.is_none() || listed;
+        view.create_channel = (every && open) || in_channel.contains(Permissions::CREATE_CHANNEL);
+        view.create_temporary_channel = (temporary && open)
+            || view.create_channel
+            || in_channel.contains(Permissions::CREATE_TEMPORARY_CHANNEL);
+        view
+    }
+
     fn group_view(g: &GroupInfo, perms: Permissions) -> GroupView {
         GroupView {
             id: g.id,
@@ -432,7 +458,7 @@ impl Active {
             channel_perms: self
                 .channels
                 .keys()
-                .map(|c| (*c, self.perms_in(perms, *c).into()))
+                .map(|c| (*c, self.channel_view(perms, my_group, *c)))
                 .collect(),
         }
     }

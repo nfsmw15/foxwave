@@ -59,7 +59,8 @@ export function windowRoute(): { kind: WindowKind; params: Record<string, unknow
 }
 
 /** Kinds a new or edited channel may be: CREATE_CHANNEL allows all,
- * CREATE_TEMPORARY_CHANNEL only temporary ones; none may outlive the
+ * CREATE_TEMPORARY_CHANNEL only temporary ones (within a channel the app
+ * already worked out what may be created below it); none may outlive the
  * parent, and the default channel stays permanent. */
 function channelLifetimes(snap: Snapshot, parent: number | null, edit: ChannelInfo | undefined): ChannelLifetime[] {
   const order: ChannelLifetime[] = ["Temporary", "SemiPermanent", "Permanent"];
