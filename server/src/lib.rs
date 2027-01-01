@@ -169,6 +169,19 @@ impl Shared {
     }
 }
 
+/// Ends all connections when the server stops, see [`Server::farewell`].
+pub struct Farewell(quinn::Endpoint);
+
+impl Farewell {
+    /// Tells everyone the server is going down. Without it they'd only notice
+    /// after the idle timeout, 30 seconds later.
+    pub async fn say(self) {
+        self.0.close(0u32.into(), foxwave_protocol::SERVER_STOPPING.as_bytes());
+        // Until the message is out, but don't wait for clients that are gone.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.0.wait_idle()).await;
+    }
+}
+
 pub struct Server {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
@@ -532,6 +545,11 @@ impl Server {
     /// Handle to write the default server's pending data to disk.
     pub fn persister(&self) -> Persister {
         self.default_vserver().persister.clone()
+    }
+
+    /// For saying goodbye after `run`, which takes the server itself.
+    pub fn farewell(&self) -> Farewell {
+        Farewell(self.endpoint.clone())
     }
 
     /// Writes all virtual servers' pending data, e.g. before shutting down.

@@ -13,6 +13,8 @@ pub const PROTOCOL_VERSION: u32 = 21;
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
 /// Deliberately not 9987, which TeamSpeak uses.
+/// Why a stopping server closes the connection.
+pub const SERVER_STOPPING: &str = "Server wird beendet";
 pub const DEFAULT_PORT: u16 = 7744;
 /// TLS server name the client always uses; certificates are pinned by fingerprint instead.
 pub const SERVER_NAME: &str = "voicechat";

@@ -4,9 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Foxwave</title>
+    <!-- Dark from the first frame. The stylesheet's :root rule overrides it
+         with the theme's color, so never set this on <body>. -->
+    <style>
+      html {
+        background: #16181d;
+      }
+    </style>
   </head>
-  <!-- Dark from the first frame, before the UI has loaded. -->
-  <body style="background: #1e2128; margin: 0">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

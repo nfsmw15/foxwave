@@ -148,6 +148,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::warn!("no admin on the default server yet, privilege key: {key}");
     }
     let flush = server.flush_all();
+    let farewell = server.farewell();
     let result = tokio::select! {
         r = server.run() => r,
         _ = shutdown_signal() => {
@@ -155,7 +156,9 @@ async fn run() -> anyhow::Result<()> {
             Ok(())
         }
     };
+    // Data first: saving must not depend on how long the goodbye takes.
     flush();
+    farewell.say().await;
     result
 }
 

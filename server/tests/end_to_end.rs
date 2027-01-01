@@ -13,6 +13,7 @@ use foxwave_server::{Config, Limits, Server};
 const TEST_LEVEL: u8 = 8;
 
 struct TestServer {
+    farewell: Option<foxwave_server::Farewell>,
     addr: String,
     fingerprint: String,
     admin_key: String,
@@ -64,8 +65,10 @@ async fn start_server_keeping_ips(limits: Limits, password: Option<&str>, keep_i
     let fingerprint = server.fingerprint.clone();
     let admin_key = server.admin_key.clone().expect("fresh server has admin key");
     let instance_key = server.instance_key.clone().expect("fresh instance has an instance key");
+    let farewell = Some(server.farewell());
     tokio::spawn(server.run());
     TestServer {
+        farewell,
         addr,
         fingerprint,
         admin_key,
@@ -415,6 +418,16 @@ async fn echo_test_returns_voice_only_to_sender() {
 }
 
 // ---- abuse protection ----
+
+#[tokio::test]
+async fn stopping_server_says_goodbye() {
+    let mut server = start_server().await;
+    let mut alice = join(&server, "Alice").await;
+    // Well before the idle timeout of 30 seconds.
+    server.farewell.take().unwrap().say().await;
+    let reason = next_disconnect(&mut alice.events).await;
+    assert_eq!(reason, SERVER_STOPPING);
+}
 
 #[tokio::test]
 async fn server_password_is_required() {
@@ -1076,6 +1089,7 @@ async fn server_settings_survive_restart() {
     let persister = server.persister();
     let task = tokio::spawn(server.run());
     let ts = TestServer {
+        farewell: None,
         addr,
         fingerprint: fp,
         admin_key: key,
@@ -1256,6 +1270,7 @@ async fn uploaded_icons_survive_restart() {
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
+        farewell: None,
         addr: server.local_addr().unwrap().to_string(),
         fingerprint: server.fingerprint.clone(),
         admin_key: server.admin_key.clone().unwrap(),
@@ -3026,6 +3041,7 @@ async fn only_permanent_channels_are_stored() {
     };
     let server = Server::bind(config()).unwrap();
     let ts = TestServer {
+        farewell: None,
         addr: server.local_addr().unwrap().to_string(),
         fingerprint: server.fingerprint.clone(),
         admin_key: server.admin_key.clone().unwrap(),

@@ -841,7 +841,10 @@ impl App {
     }
 
     fn stop_audio(&self) {
-        *self.audio.lock().unwrap() = None;
+        // Stopping waits for the devices: not while holding the lock, or the
+        // window freezes with a slow one.
+        let old = self.audio.lock().unwrap().take();
+        drop(old);
         self.speaking.lock().unwrap().clear();
     }
 
@@ -1219,14 +1222,12 @@ impl App {
                 _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
                 _ = wake.notified() => {}
             }
+            // `current` locks `tabs` itself: never call it while holding them.
             let current = || self.tab_epoch(tab) == Some(epoch);
-            let resume = self
-                .tabs
-                .lock()
-                .unwrap()
-                .get(&tab)
-                .and_then(|t| t.resume.clone())
-                .filter(|_| current());
+            let resume = {
+                let tabs = self.tabs.lock().unwrap();
+                tabs.get(&tab).filter(|t| t.epoch == epoch).and_then(|t| t.resume.clone())
+            };
             let Some(resume) = resume else {
                 return;
             };
@@ -2362,7 +2363,39 @@ async fn open_window(app: AppState<'_>, kind: String, params: Option<String>) ->
     if let Some(main) = app.handle.get_webview_window("main") {
         builder = builder.parent(&main).map_err(|e| e.to_string())?;
     }
-    builder.build().map(|_| ()).map_err(|e| e.to_string())
+    let dialog = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(desktop)]
+    place_over_main(&app.handle, &dialog, (width, height));
+    #[cfg(not(desktop))]
+    let _ = dialog;
+    Ok(())
+}
+
+/// Puts a new dialog in the middle of the main window. Without a position
+/// Windows opens it on the primary monitor, wherever the main window is.
+#[cfg(desktop)]
+fn place_over_main(handle: &AppHandle, dialog: &tauri::WebviewWindow, (width, height): (f64, f64)) {
+    let Some(main) = handle.get_webview_window("main") else { return };
+    let (Ok(pos), Ok(size), Ok(Some(monitor))) = (main.outer_position(), main.outer_size(), main.current_monitor())
+    else {
+        return;
+    };
+    // The dialog takes on the scale of the monitor it moves to.
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let centered = |pos: i32, size: u32, want: f64, area_pos: i32, area_size: u32| {
+        centered_within(pos, size as i32, (want * scale) as i32, area_pos, area_size as i32)
+    };
+    let x = centered(pos.x, size.width, width, area.position.x, area.size.width);
+    let y = centered(pos.y, size.height, height, area.position.y, area.size.height);
+    let _ = dialog.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+/// Start of something `want` long, centered on `pos..pos + size` but kept
+/// within the area; if it doesn't fit, its start stays visible.
+#[cfg(desktop)]
+fn centered_within(pos: i32, size: i32, want: i32, area_pos: i32, area_size: i32) -> i32 {
+    (pos + (size - want) / 2).min(area_pos + area_size - want).max(area_pos)
 }
 
 /// The dialog window that calls it has rendered its content: show it.
@@ -2653,7 +2686,20 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions, utc_timestamp};
+    use super::{centered_within, mentions, utc_timestamp};
+
+    #[test]
+    fn dialogs_open_over_the_main_window() {
+        // Second monitor to the right, main window in its middle.
+        assert_eq!(centered_within(2300, 1100, 900, 1920, 1920), 2400);
+        // A monitor to the left has negative coordinates.
+        assert_eq!(centered_within(-1500, 1000, 600, -1920, 1920), -1300);
+        // Main window partly outside: the dialog stays on the monitor.
+        assert_eq!(centered_within(1700, 1000, 900, 0, 1920), 1020);
+        assert_eq!(centered_within(-400, 800, 700, 0, 1920), 0);
+        // Larger than the monitor: its title bar stays reachable.
+        assert_eq!(centered_within(100, 720, 1200, 0, 1000), 0);
+    }
 
     #[test]
     fn timestamps_look_like_dates() {

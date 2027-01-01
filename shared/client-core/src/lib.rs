@@ -388,6 +388,10 @@ async fn connect_once(
                 }
                 Err(e) => {
                     break match reader_conn.close_reason() {
+                        // Shown to the user without quinn's wording around it.
+                        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.reason == SERVER_STOPPING.as_bytes() => {
+                            SERVER_STOPPING.to_string()
+                        }
                         Some(r) => r.to_string(),
                         None => e.to_string(),
                     }

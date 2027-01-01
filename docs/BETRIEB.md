@@ -104,7 +104,7 @@ Für eine vollständige Sicherung mit Icons, geteilten Dateien und Zertifikat de
 - Gruppen, Banns und Einladungen
 - den Chatverlauf von Server- und Kanalchat, wenn er eingeschaltet ist, und hochgeladene Dateien
 
-Private Nachrichten leitet der Server nur weiter, gespeichert werden sie bei den Clients. Sprache speichert er nicht.
+Den Text privater Nachrichten leitet der Server nur weiter, gespeichert wird er bei den Clients. **Bilder und Dateien aus privaten Chats liegen dagegen auf dem Server**, unverschlüsselt wie die aus den Kanälen. Sprache speichert er nicht. Eine Ende-zu-Ende-Verschlüsselung gibt es noch nicht: Wer den Server betreibt, könnte beim Weiterleiten technisch mitlesen und mithören.
 
 ## Schutzmaßnahmen
 
