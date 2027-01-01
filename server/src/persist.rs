@@ -16,7 +16,7 @@ use crate::db::Store;
 use crate::files::StoredFile;
 use crate::instance::InstanceData;
 use crate::state::KnownClientRecord;
-use foxwave_protocol::{BanInfo, ChannelAccess, ChannelLifetime, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
+use foxwave_protocol::{BanInfo, ChannelAccess, ChannelLifetime, ChannelStyle, ChannelId, ChannelInfo, Codec, Icon, VServerQuota, GroupId, GroupInfo, Permissions, ServerInfo, ServerSettings};
 
 pub const GROUP_ADMIN: GroupId = 1;
 pub const GROUP_MODERATOR: GroupId = 2;
@@ -128,6 +128,21 @@ pub struct StoredChannel {
     /// Only permanent channels are ever stored, so this is never written.
     #[serde(default, skip_serializing)]
     pub lifetime: ChannelLifetime,
+    #[serde(default)]
+    pub style: ChannelStyle,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Tells clients when a description they fetched is out of date; 0: none.
+fn description_mark(text: &str) -> u32 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if text.is_empty() {
+        return 0;
+    }
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    (h.finish() as u32).max(1)
 }
 
 impl StoredChannel {
@@ -144,6 +159,8 @@ impl StoredChannel {
             needed_talk_power: self.needed_talk_power,
             access: self.access.clone(),
             lifetime: self.lifetime,
+            style: self.style.clone(),
+            description: description_mark(&self.description),
         }
     }
 }
@@ -403,6 +420,8 @@ impl Persisted {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: ChannelStyle::default(),
+            description: String::new(),
         };
         Self {
             channels: BTreeMap::from([(1, lobby)]),

@@ -19,6 +19,9 @@ use foxwave_protocol::*;
 pub use foxwave_protocol as protocol;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Head start of one address over the next.
+const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(300);
+const MAX_ADDRESSES: usize = 4;
 /// An upload the server takes nothing of for this long has failed.
 const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -277,21 +280,12 @@ pub async fn connect(
 /// (password, identity) is sent to it.
 pub async fn fetch_fingerprint(address: &str) -> Result<String, ConnectError> {
     let (host, _) = split_vserver(address);
-    let addr = resolve(host).await?;
-    let verifier = Arc::new(PinningVerifier::new(None));
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let mut endpoint = quinn::Endpoint::client(bind).context("opening UDP socket")?;
-    endpoint.set_default_client_config(client_config(verifier.clone())?);
-    let connecting = endpoint.connect(addr, SERVER_NAME).context("starting connection")?;
-    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Err(_) => return Err(anyhow!("Zeitüberschreitung beim Verbinden").into()),
-        Ok(Err(e)) => return Err(anyhow::Error::from(e).context("Verbindung fehlgeschlagen").into()),
-        Ok(Ok(c)) => c,
-    };
+    fetch_fingerprint_from(&resolve(host).await?).await
+}
+
+/// The same for addresses already looked up.
+pub async fn fetch_fingerprint_from(addrs: &[SocketAddr]) -> Result<String, ConnectError> {
+    let (endpoint, conn, verifier) = dial(addrs, None).await?;
     conn.close(0u32.into(), b"fingerprint only");
     endpoint.wait_idle().await;
     verifier
@@ -308,27 +302,7 @@ async fn connect_once(
     invite: Option<&str>,
 ) -> Result<Connected, ConnectError> {
     let (host, vserver) = split_vserver(address);
-    let addr = resolve(host).await?;
-    let verifier = Arc::new(PinningVerifier::new(pinned_fingerprint));
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let mut endpoint = quinn::Endpoint::client(bind).context("opening UDP socket")?;
-    endpoint.set_default_client_config(client_config(verifier.clone())?);
-
-    let connecting = endpoint.connect(addr, SERVER_NAME).context("starting connection")?;
-    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Err(_) => return Err(anyhow!("Zeitüberschreitung beim Verbinden").into()),
-        Ok(Err(e)) => {
-            if let Some(mismatch) = verifier.mismatch() {
-                return Err(mismatch);
-            }
-            return Err(anyhow::Error::from(e).context("Verbindung fehlgeschlagen").into());
-        }
-        Ok(Ok(c)) => c,
-    };
+    let (endpoint, conn, verifier) = dial(&resolve(host).await?, pinned_fingerprint).await?;
     let fingerprint = verifier.seen().unwrap_or_default();
 
     let (mut send, mut recv) = conn.open_bi().await.context("opening control stream")?;
@@ -538,7 +512,58 @@ pub fn parse_invite_link(text: &str) -> Option<InviteLink> {
     Some(link)
 }
 
-async fn resolve(address: &str) -> anyhow::Result<SocketAddr> {
+type Dialed = (quinn::Endpoint, quinn::Connection, Arc<PinningVerifier>);
+
+/// Connects to whichever address answers first. IPv6 that is set up but
+/// doesn't work just swallows the packets, so the next address is tried
+/// shortly after the one before instead of waiting for its timeout.
+async fn dial(addrs: &[SocketAddr], pinned: Option<&str>) -> Result<Dialed, ConnectError> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for (i, &addr) in addrs.iter().enumerate() {
+        let pinned = pinned.map(str::to_string);
+        attempts.spawn(async move {
+            tokio::time::sleep(NEXT_ADDRESS_AFTER * i as u32).await;
+            dial_one(addr, pinned.as_deref()).await
+        });
+    }
+    let mut error = None;
+    while let Some(result) = attempts.join_next().await {
+        match result {
+            Ok(Ok(dialed)) => return Ok(dialed),
+            // A changed certificate matters more than an address that is down.
+            Ok(Err(e)) => {
+                if error.is_none() || matches!(e, ConnectError::FingerprintMismatch { .. }) {
+                    error = Some(e);
+                }
+            }
+            Err(e) => error = error.or(Some(anyhow::Error::from(e).into())),
+        }
+    }
+    Err(error.unwrap_or_else(|| anyhow!("Adresse nicht gefunden").into()))
+}
+
+async fn dial_one(addr: SocketAddr, pinned: Option<&str>) -> Result<Dialed, ConnectError> {
+    let verifier = Arc::new(PinningVerifier::new(pinned));
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let mut endpoint = quinn::Endpoint::client(bind).context("opening UDP socket")?;
+    endpoint.set_default_client_config(client_config(verifier.clone())?);
+    let connecting = endpoint.connect(addr, SERVER_NAME).context("starting connection")?;
+    match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Err(_) => Err(anyhow!("Zeitüberschreitung beim Verbinden").into()),
+        Ok(Err(e)) => Err(verifier
+            .mismatch()
+            .unwrap_or_else(|| anyhow::Error::from(e).context("Verbindung fehlgeschlagen").into())),
+        Ok(Ok(conn)) => Ok((endpoint, conn, verifier)),
+    }
+}
+
+/// The addresses to try: the system's favourite first, then alternating
+/// between IPv6 and IPv4.
+async fn resolve(address: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let address = address.trim();
     let with_port = if address.parse::<SocketAddr>().is_ok() || has_port(address) {
         address.to_string()
@@ -547,13 +572,30 @@ async fn resolve(address: &str) -> anyhow::Result<SocketAddr> {
     } else {
         format!("{address}:{DEFAULT_PORT}")
     };
-    let mut addrs = tokio::net::lookup_host(&with_port)
+    let found = tokio::net::lookup_host(&with_port)
         .await
         .with_context(|| format!("Adresse {address} nicht gefunden"))?;
-    match addrs.next() {
-        Some(a) => Ok(a),
-        None => bail!("Adresse {address} nicht gefunden"),
+    let addrs = alternate(found.collect());
+    if addrs.is_empty() {
+        bail!("Adresse {address} nicht gefunden");
     }
+    Ok(addrs)
+}
+
+fn alternate(found: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = found.first().map(SocketAddr::is_ipv6) else { return found };
+    let (a, b): (Vec<_>, Vec<_>) = found.into_iter().partition(|x| x.is_ipv6() == first);
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    let mut out: Vec<SocketAddr> = Vec::new();
+    while out.len() < MAX_ADDRESSES {
+        let pair = [a.next(), b.next()];
+        if pair == [None, None] {
+            break;
+        }
+        out.extend(pair.into_iter().flatten());
+    }
+    out.truncate(MAX_ADDRESSES);
+    out
 }
 
 /// `host:port` or `[v6]:port`, but not a bare IPv6 address.
@@ -659,6 +701,16 @@ impl ServerCertVerifier for PinningVerifier {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn addresses_alternate_between_families() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6, v6b, v4) = (a("[2001:db8::1]:1"), a("[2001:db8::2]:1"), a("192.0.2.1:1"));
+        assert_eq!(alternate(vec![v6, v6b, v4]), [v6, v4, v6b]);
+        assert_eq!(alternate(vec![v4, v6]), [v4, v6]);
+        assert_eq!(alternate(vec![v6; 9]).len(), MAX_ADDRESSES);
+        assert!(alternate(vec![]).is_empty());
+    }
 
     #[test]
     fn invite_links_round_trip() {

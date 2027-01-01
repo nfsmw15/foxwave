@@ -204,6 +204,7 @@ async fn normal_user_cannot_create_channel_but_admin_can() {
         needed_talk_power: 0,
         access: ChannelAccess::default(),
         lifetime: ChannelLifetime::Permanent,
+        style: Default::default(),
     };
     c.session.send(create()).unwrap();
     let err = expect_msg(&mut c.events, |m| matches!(m, ServerMsg::Error { .. })).await;
@@ -247,6 +248,7 @@ async fn channel_password_is_enforced() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -586,6 +588,7 @@ async fn channel_count_is_capped() {
         needed_talk_power: 0,
         access: ChannelAccess::default(),
         lifetime: ChannelLifetime::Permanent,
+        style: Default::default(),
     };
     admin.session.send(create("eins")).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(_))).await;
@@ -903,6 +906,7 @@ async fn correct_password_spam_is_rate_limited() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1129,6 +1133,7 @@ async fn channel_codec_can_be_set_and_is_validated() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1149,6 +1154,7 @@ async fn channel_codec_can_be_set_and_is_validated() {
         needed_talk_power: None,
         access: None,
         lifetime: None,
+        style: None,
     };
     admin.session.send(edit(voice)).unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.codec == voice)).await;
@@ -1193,6 +1199,7 @@ fn edit_icon(channel: ChannelId, icon: Icon) -> ClientMsg {
         needed_talk_power: None,
         access: None,
         lifetime: None,
+        style: None,
     }
 }
 
@@ -1603,6 +1610,7 @@ async fn admin_sets_default_channel_for_new_clients() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(ch) =
@@ -1641,6 +1649,7 @@ async fn spacers_are_ordinary_channels() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(spacer) =
@@ -1792,6 +1801,7 @@ async fn codec_quality_is_capped_by_quota() {
         needed_talk_power: 0,
         access: ChannelAccess::default(),
         lifetime: ChannelLifetime::Permanent,
+        style: Default::default(),
     };
     a.session.send(create(5)).unwrap();
     expect_msg(&mut a.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
@@ -2098,6 +2108,7 @@ async fn joining_a_channel_sends_its_history() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(raum) =
@@ -2416,6 +2427,7 @@ async fn new_channel(admin: &mut Connected, name: &str, needed_talk_power: u32, 
             needed_talk_power,
             access,
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     let ServerMsg::ChannelCreated(info) =
@@ -2507,6 +2519,7 @@ async fn channel_access_by_group() {
             needed_talk_power: None,
             access: Some(ChannelAccess { join: Some(vec![1]), ..ChannelAccess::default() }),
             lifetime: None,
+            style: None,
         })
         .unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
@@ -2706,6 +2719,7 @@ async fn channel_admins_rule_their_channel_only() {
             needed_talk_power: None,
             access: None,
             lifetime: None,
+            style: None,
         })
         .unwrap();
     expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.id == clan && c.topic == "Nur für uns")).await;
@@ -2721,6 +2735,7 @@ async fn channel_admins_rule_their_channel_only() {
             needed_talk_power: 0,
             access: ChannelAccess::default(),
             lifetime: ChannelLifetime::Permanent,
+            style: Default::default(),
         })
         .unwrap();
     expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == "Taktik")).await;
@@ -2764,6 +2779,7 @@ async fn channel_admins_rule_their_channel_only() {
             needed_talk_power: None,
             access: None,
             lifetime: None,
+            style: None,
         })
         .unwrap();
     expect_msg(&mut leader.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
@@ -2987,6 +3003,7 @@ fn create_msg(name: &str, parent: Option<ChannelId>, lifetime: ChannelLifetime) 
         needed_talk_power: 0,
         access: ChannelAccess::default(),
         lifetime,
+        style: Default::default(),
     }
 }
 
@@ -3073,6 +3090,7 @@ async fn only_permanent_channels_are_stored() {
             needed_talk_power: None,
             access: None,
             lifetime: Some(ChannelLifetime::Temporary),
+            style: None,
         })
         .unwrap();
     expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
@@ -3266,6 +3284,7 @@ async fn access_lists_also_cover_editing_and_moving() {
         needed_talk_power: None,
         access,
         lifetime: None,
+        style: None,
     };
     let read_only = ChannelAccess { text: Some(vec![]), ..ChannelAccess::default() };
     admin.session.send(edit(room, Some(read_only), None)).unwrap();
@@ -3314,6 +3333,7 @@ async fn nobody_fills_the_channel_file_storage_alone() {
         needed_talk_power: 0,
         access: Default::default(),
         lifetime: ChannelLifetime::Temporary,
+        style: Default::default(),
     };
     let mut anna = join(&server, "anna").await;
     anna.session.send(temp_channel("Annas")).unwrap();
@@ -3424,4 +3444,72 @@ async fn the_default_address_accepts_ipv4_and_ipv6() {
             .await
             .unwrap_or_else(|e| panic!("{host}: {e:?}"));
     }
+}
+
+#[tokio::test]
+async fn channel_style_and_description() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut guest = join(&server, "gast").await;
+    let lobby = admin.welcome.default_channel;
+    let restyle = |style| match edit_icon(lobby, Icon::Default) {
+        ClientMsg::EditChannel { channel, .. } => ClientMsg::EditChannel {
+            channel,
+            name: None,
+            topic: None,
+            password: None,
+            codec: None,
+            icon: None,
+            needed_talk_power: None,
+            access: None,
+            lifetime: None,
+            style: Some(style),
+        },
+        _ => unreachable!(),
+    };
+    let style = ChannelStyle { color: Some(0xff8a45), fill: "~=".into(), bold: true, ..Default::default() };
+    admin.session.send(restyle(style.clone())).unwrap();
+    expect_msg(&mut guest.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.style == style)).await;
+    for bad in [
+        ChannelStyle { color: Some(0x1_000_000), ..Default::default() },
+        ChannelStyle { fill: "\u{202E}".into(), ..Default::default() },
+    ] {
+        admin.session.send(restyle(bad)).unwrap();
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+    }
+
+    let describe = |text: &str| ClientMsg::SetChannelDescription { channel: lobby, text: text.into() };
+    guest.session.send(describe("von mir")).unwrap();
+    expect_msg(&mut guest.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
+    admin.session.send(describe(&"x".repeat(MAX_CHANNEL_DESCRIPTION_LEN + 1))).unwrap();
+    expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, .. })).await;
+
+    // The longest one allowed, four bytes per character.
+    let text = format!("# Regeln\n{}", "🦊".repeat(MAX_CHANNEL_DESCRIPTION_LEN - 9));
+    admin.session.send(describe(&text)).unwrap();
+    let ServerMsg::ChannelUpdated(info) =
+        expect_msg(&mut guest.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.description != 0)).await
+    else {
+        unreachable!()
+    };
+    guest.session.send(ClientMsg::GetChannelDescription { channel: lobby }).unwrap();
+    expect_msg(&mut guest.events, |m| {
+        matches!(m, ServerMsg::ChannelDescription { channel, mark, text: t }
+            if *channel == lobby && *mark == info.description && *t == text)
+    })
+    .await;
+    // Only so many channel changes at once.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    admin.session.send(describe("")).unwrap();
+    expect_msg(&mut guest.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.description == 0)).await;
+}
+
+#[tokio::test]
+async fn a_dead_address_does_not_hold_up_the_next() {
+    let server = start_server().await;
+    // Swallows everything, like IPv6 that is set up but doesn't work.
+    let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addrs = [dead.local_addr().unwrap(), server.addr.parse().unwrap()];
+    let found = timeout(Duration::from_secs(5), foxwave_client_core::fetch_fingerprint_from(&addrs)).await;
+    assert_eq!(found.expect("waits for the dead address").unwrap(), server.fingerprint);
 }

@@ -39,6 +39,7 @@ import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
 import { FilesDialog } from "./Files";
+import { DescriptionDialog } from "./Description";
 import { UpdateDialog } from "./Updates";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
 import { applyAppearance } from "./appearance";
@@ -93,6 +94,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
   const [known, setKnown] = useState<{ total: number; entries: KnownClient[] } | null>(null);
   const [channelMembers, setChannelMembers] = useState<{ channel: number; list: ChannelGroupMember[] } | null>(null);
   const [files, setFiles] = useState<ChannelFilesEvent | null>(null);
+  const [description, setDescription] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<TransferView[]>([]);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [invites, setInvites] = useState<InviteInfo[] | null>(null);
@@ -134,6 +136,7 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
         })),
       channelGroupMembers: (m) => setChannelMembers({ channel: m.channel, list: m.members }),
       channelFiles: (t, f) => t === tab && f.channel === params.channel && setFiles(f),
+      channelDescription: (t, d) => t === tab && d.channel === params.channel && setDescription(d.text),
       // Someone changed something: fetch the list again.
       channelFilesChanged: (t, channel) =>
         t === tab && channel === params.channel && api.send({ ListChannelFiles: { channel } }).catch(() => {}),
@@ -166,6 +169,8 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
           if (here.assign_channel_groups || here.edit_channel)
             api.send({ ListChannelGroupMembers: { channel: params.edit } }).catch(() => {});
         }
+        if (kind === "description" && typeof params.channel === "number")
+          api.send({ GetChannelDescription: { channel: params.channel } }).catch((e) => setError(errorText(e)));
         if (kind === "invite" && b.snapshot.has_password && b.snapshot.perms.create_invites)
           api.send("ListInvites").catch(() => {});
         if (kind === "files" && typeof params.channel === "number") {
@@ -262,6 +267,18 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
             }
             lifetimes={channelLifetimes(snap, parent, edit)}
             onSubmit={send}
+            onClose={close}
+          />
+        );
+      }
+      case "description": {
+        const channel = snap.channels.find((c) => c.id === params.channel);
+        if (!channel) return <p className="hint">Der Kanal existiert nicht mehr.</p>;
+        return (
+          <DescriptionDialog
+            channel={channel}
+            text={description}
+            onSave={(text) => send({ SetChannelDescription: { channel: channel.id, text } })}
             onClose={close}
           />
         );

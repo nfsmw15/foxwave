@@ -49,7 +49,7 @@ sudo journalctl -u foxwave-server | grep key
 
 1. Open **UDP port 7744** in your firewall and router.
 2. Connect with the client.
-3. Redeem the **instance key** from the last output: "Nutzer" → "Instanz-Schlüssel einlösen …". The server is now yours.
+3. Redeem the **instance key** from the last output: "Nutzer" → "Instanz-Schlüssel einlösen …". The server is now yours. Don't show the keys to anyone: until they are redeemed, whoever has them can take over the server.
 
 The second key (`privilege key`) makes someone admin of the server without handing over the whole instance. Windows, updates and backups are covered in the [operator guide](docs/BETRIEB.md) (German).
 

@@ -91,8 +91,25 @@ if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   echo "Firewall: Port $port/udp freigegeben"
 fi
 
-sleep 1
-systemctl --no-pager --lines=8 status foxwave-server || true
+sleep 2
+# No log lines here: on a new server they contain the admin keys, and this
+# output is what people paste when they ask for help.
+systemctl --no-pager --lines=0 status foxwave-server || true
+run=$(systemctl show -p InvocationID --value foxwave-server)
+log=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$run" 2>/dev/null || true)
+if ! systemctl is-active --quiet foxwave-server; then
+  echo
+  echo "Der Server läuft nicht. Letzte Meldungen (Schlüssel ausgeblendet):"
+  tail -n 15 <<<"$log" | sed -E 's/(instance key|privilege key): .*/\1: …/'
+fi
+if grep -qE '(instance|privilege) key: ' <<<"$log"; then
+  echo
+  echo "ACHTUNG: Dieser Server hat noch keinen Admin. Wer einen der Schlüssel aus dem Log"
+  echo "hat, kann ihn übernehmen. Zeig sie niemandem, auch nicht in Foren, Chats oder"
+  echo "Screenshots, und löse den Instanz-Schlüssel (instance key) gleich im Client ein."
+  echo "Anzeigen mit:"
+  echo "  sudo journalctl -u foxwave-server | grep key"
+fi
 echo
 echo "Sandbox-Bewertung (niedriger ist besser):"
 systemd-analyze security foxwave-server 2>/dev/null | tail -1 || true

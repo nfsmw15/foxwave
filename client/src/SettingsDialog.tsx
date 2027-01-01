@@ -303,8 +303,8 @@ export function SettingsDialog(p: {
                   value={s.chat_layout}
                   onChange={(e) => set("chat_layout", e.target.value as Settings["chat_layout"])}
                 >
-                  <option value="side">Rechts neben dem Kanalbaum</option>
-                  <option value="bottom">Unter dem Kanalbaum</option>
+                  <option value="side">Rechts unter den Infos</option>
+                  <option value="bottom">Unten über die ganze Breite</option>
                 </select>
               </label>
               <label>

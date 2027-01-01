@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
@@ -85,6 +85,10 @@ pub const MAX_CONFIGURABLE_SECURITY_LEVEL: u8 = 26;
 pub const MAX_NICKNAME_LEN: usize = 32;
 pub const MAX_CHANNEL_NAME_LEN: usize = 64;
 pub const MAX_TOPIC_LEN: usize = 256;
+/// Characters of a channel description (light markup, never HTML).
+pub const MAX_CHANNEL_DESCRIPTION_LEN: usize = 4000;
+/// Characters of the pattern a spacer is filled up with.
+pub const MAX_SPACER_FILL_LEN: usize = 8;
 pub const MAX_TEXT_LEN: usize = 4096;
 
 pub type ClientId = u32;
@@ -324,6 +328,30 @@ pub struct ChannelInfo {
     pub needed_talk_power: u32,
     pub access: ChannelAccess,
     pub lifetime: ChannelLifetime,
+    pub style: ChannelStyle,
+    /// Changes with the description, 0: there is none. The text itself is
+    /// only sent on request (`GetChannelDescription`).
+    pub description: u32,
+}
+
+/// How a channel looks in the tree. Everything is optional: the default is
+/// the plain look.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelStyle {
+    /// 0xRRGGBB, for the icon or a spacer's text.
+    pub color: Option<u32>,
+    /// Spacers: repeated left and right of the text (or all along without
+    /// one); empty: nothing.
+    pub fill: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub caps: bool,
+}
+
+impl ChannelStyle {
+    pub fn is_valid(&self) -> bool {
+        self.color.is_none_or(|c| c <= 0xff_ffff) && self.fill.chars().count() <= MAX_SPACER_FILL_LEN
+    }
 }
 
 /// How long a channel exists (as in TeamSpeak).
@@ -458,6 +486,7 @@ pub enum ClientMsg {
         needed_talk_power: u32,
         access: ChannelAccess,
         lifetime: ChannelLifetime,
+        style: ChannelStyle,
     },
     EditChannel {
         channel: ChannelId,
@@ -470,6 +499,7 @@ pub enum ClientMsg {
         needed_talk_power: Option<u32>,
         access: Option<ChannelAccess>,
         lifetime: Option<ChannelLifetime>,
+        style: Option<ChannelStyle>,
     },
     DeleteChannel {
         channel: ChannelId,
@@ -749,6 +779,15 @@ pub enum ClientMsg {
     /// Revokes another admin's instance rights (not your own).
     RemoveInstanceAdmin {
         uid: String,
+    },
+    /// Answered with `ChannelDescription`.
+    GetChannelDescription {
+        channel: ChannelId,
+    },
+    /// Requires EDIT_CHANNEL; empty removes it.
+    SetChannelDescription {
+        channel: ChannelId,
+        text: String,
     },
 }
 
@@ -1348,6 +1387,12 @@ pub enum ServerMsg {
         id: u32,
         key: String,
     },
+    ChannelDescription {
+        channel: ChannelId,
+        /// `ChannelInfo::description` this text belongs to.
+        mark: u32,
+        text: String,
+    },
 }
 
 /// Security level of an identity: leading zero bits of
@@ -1622,6 +1667,14 @@ mod tests {
             icon: Icon::Custom("a".repeat(64)),
             needed_talk_power: u32::MAX,
             lifetime: ChannelLifetime::Temporary,
+            style: ChannelStyle {
+                color: Some(u32::MAX),
+                fill: wide(MAX_SPACER_FILL_LEN),
+                bold: true,
+                italic: true,
+                caps: true,
+            },
+            description: u32::MAX,
             access: ChannelAccess {
                 join: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),
                 text: Some(vec![u32::MAX; MAX_ACCESS_GROUPS]),

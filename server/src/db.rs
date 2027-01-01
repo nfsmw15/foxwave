@@ -19,7 +19,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use foxwave_protocol::{ChannelId, ChannelLifetime, GroupInfo, HistoryEntry, InstanceSettings, Permissions};
+use foxwave_protocol::{ChannelId, ChannelLifetime, ChannelStyle, GroupInfo, HistoryEntry, InstanceSettings, Permissions};
 
 use crate::channel_files::ChannelFileEntry;
 use crate::files::StoredFile;
@@ -51,7 +51,7 @@ pub fn adopt_old_file(data_dir: &Path) -> anyhow::Result<()> {
     tracing::info!("database renamed to {DB_FILE}");
     Ok(())
 }
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS channels (
     icon TEXT NOT NULL,
     needed_talk_power INTEGER NOT NULL,
     access TEXT NOT NULL,
+    style TEXT NOT NULL DEFAULT 'null',
+    description TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (vserver, id)
 );
 CREATE TABLE IF NOT EXISTS server_groups (
@@ -242,6 +244,11 @@ fn migrate(conn: &Connection, from: i64) -> anyhow::Result<()> {
         add_column(conn, "server_settings", "channel_files", "INTEGER NOT NULL DEFAULT 1")?;
         conn.execute("UPDATE server_groups SET permissions = permissions | 262144", [])?;
     }
+    if from < 4 {
+        // How channels look, and their descriptions.
+        add_column(conn, "channels", "style", "TEXT NOT NULL DEFAULT 'null'")?;
+        add_column(conn, "channels", "description", "TEXT NOT NULL DEFAULT ''")?;
+    }
     if from < SCHEMA_VERSION {
         conn.execute(
             "UPDATE meta SET value = ?1 WHERE name = 'schema_version'",
@@ -271,7 +278,7 @@ struct Table {
 
 const CHANNELS: Table = Table {
     name: "channels",
-    cols: &["vserver", "id", "parent", "name", "topic", "password", "sort_order", "codec", "icon", "needed_talk_power", "access"],
+    cols: &["vserver", "id", "parent", "name", "topic", "password", "sort_order", "codec", "icon", "needed_talk_power", "access", "style", "description"],
     keys: 2,
 };
 const SERVER_GROUPS: Table = Table {
@@ -534,6 +541,8 @@ fn server_rows(vs: u32, db: &Persisted) -> Vec<(&'static Table, Vec<Row>)> {
                         json(&c.icon),
                         int(c.needed_talk_power),
                         json(&c.access),
+                        json(&c.style),
+                        text(&c.description),
                     ]
                 })
                 .collect(),
@@ -1119,7 +1128,7 @@ fn load_vserver(conn: &Connection, vs: u32) -> anyhow::Result<Option<Persisted>>
     };
     db.channels = conn
         .prepare(
-            "SELECT id, parent, name, topic, password, sort_order, codec, icon, needed_talk_power, access
+            "SELECT id, parent, name, topic, password, sort_order, codec, icon, needed_talk_power, access, style, description
              FROM channels WHERE vserver = ?1",
         )?
         .query_map([vs], |r| {
@@ -1138,6 +1147,8 @@ fn load_vserver(conn: &Connection, vs: u32) -> anyhow::Result<Option<Persisted>>
                     needed_talk_power: r.get(8)?,
                     access: parse(&r.get::<_, String>(9)?)?,
                     lifetime: ChannelLifetime::Permanent,
+                    style: parse::<Option<ChannelStyle>>(&r.get::<_, String>(10)?)?.unwrap_or_default(),
+                    description: r.get(11)?,
                 },
             ))
         })?
@@ -1366,6 +1377,28 @@ mod tests {
             .query_row("SELECT value FROM meta WHERE name = 'schema_version'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_3_channels_get_the_plain_look() {
+        let dir = std::env::temp_dir().join(format!("foxwave-db-{}", hex::encode(rand::random::<[u8; 6]>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+        // The channel table as 1.0.0-beta.4 created it.
+        conn.execute_batch(
+            "CREATE TABLE channels (vserver INTEGER NOT NULL, id INTEGER NOT NULL, parent INTEGER, name TEXT NOT NULL,
+                 topic TEXT NOT NULL, password TEXT, sort_order INTEGER NOT NULL, codec TEXT NOT NULL, icon TEXT NOT NULL,
+                 needed_talk_power INTEGER NOT NULL, access TEXT NOT NULL, PRIMARY KEY (vserver, id));
+             INSERT INTO channels VALUES (1, 1, NULL, 'Lobby', 't', NULL, 0, '{}', '{}', 0, '{}');",
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        migrate(&conn, 3).unwrap();
+        let (style, description): (String, String) =
+            conn.query_row("SELECT style, description FROM channels", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(serde_json::from_str::<Option<ChannelStyle>>(&style).unwrap(), None);
+        assert_eq!(description, "");
         let _ = std::fs::remove_dir_all(dir);
     }
 

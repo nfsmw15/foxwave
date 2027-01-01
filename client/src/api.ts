@@ -92,7 +92,27 @@ export interface ChannelInfo {
   needed_talk_power: number;
   access: ChannelAccess;
   lifetime: ChannelLifetime;
+  style: ChannelStyle;
+  /** Changes with the description (fetched on request); 0: there is none. */
+  description: number;
 }
+
+/** How a channel looks; the default is the plain look. */
+export interface ChannelStyle {
+  /** 0xRRGGBB, for the icon or a spacer's text. */
+  color: number | null;
+  /** Spacers: repeated beside the text; empty: nothing. */
+  fill: string;
+  bold: boolean;
+  italic: boolean;
+  caps: boolean;
+}
+
+export const PLAIN_STYLE: ChannelStyle = { color: null, fill: "", bold: false, italic: false, caps: false };
+export const MAX_SPACER_FILL = 8;
+
+export const cssColor = (color: number | null): string | undefined =>
+  color === null ? undefined : `#${color.toString(16).padStart(6, "0")}`;
 
 /** Stored for good, gone at the next server restart, or gone once empty. */
 export type ChannelLifetime = "Permanent" | "SemiPermanent" | "Temporary";
@@ -494,6 +514,7 @@ export type WindowKind =
   | "about"
   | "update"
   | "channel"
+  | "description"
   | "server"
   | "groups"
   | "keys"
@@ -502,6 +523,13 @@ export type WindowKind =
   | "instance"
   | "invite"
   | "files";
+
+/** `mark` is the `ChannelInfo.description` this text belongs to. */
+export interface ChannelDescription {
+  channel: number;
+  mark: number;
+  text: string;
+}
 
 /** An event that belongs to one server tab. */
 interface TabPayload<T> {
@@ -567,6 +595,7 @@ export type ClientMsg =
         needed_talk_power: number;
         access: ChannelAccess;
         lifetime: ChannelLifetime;
+        style: ChannelStyle;
       };
     }
   | {
@@ -581,8 +610,11 @@ export type ClientMsg =
         needed_talk_power: number | null;
         access: ChannelAccess | null;
         lifetime: ChannelLifetime | null;
+        style: ChannelStyle | null;
       };
     }
+  | { GetChannelDescription: { channel: number } }
+  | { SetChannelDescription: { channel: number; text: string } }
   | { DeleteChannel: { channel: number } }
   | { MoveChannel: { channel: number; parent: number | null; after: number | null } }
   | { MoveClient: { client: number; channel: number } }
@@ -782,6 +814,7 @@ export interface Handlers {
   channelGroupMembers: (m: { channel: number; members: ChannelGroupMember[] }) => void;
   channelFiles: (tab: number, f: ChannelFilesEvent) => void;
   channelFilesChanged: (tab: number, channel: number) => void;
+  channelDescription: (tab: number, d: ChannelDescription) => void;
   transfers: (list: TransferView[]) => void;
   keyCreated: (key: string) => void;
   connection: (tab: number, state: ConnectionState) => void;
@@ -813,6 +846,9 @@ export async function subscribe(h: Partial<Handlers>): Promise<UnlistenFn> {
       h.messageEdited?.(e.payload.tab, e.payload.data),
     ),
     listen<TabPayload<ChannelFilesEvent>>("channel-files", (e) => h.channelFiles?.(e.payload.tab, e.payload.data)),
+    listen<TabPayload<ChannelDescription>>("channel-description", (e) =>
+      h.channelDescription?.(e.payload.tab, e.payload.data),
+    ),
     listen<TabPayload<number>>("channel-files-changed", (e) =>
       h.channelFilesChanged?.(e.payload.tab, e.payload.data),
     ),

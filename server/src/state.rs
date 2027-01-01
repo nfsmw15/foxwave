@@ -111,6 +111,7 @@ fn approx_size(msg: &ServerMsg) -> usize {
     match msg {
         ServerMsg::IconData { data, .. } | ServerMsg::AvatarData { data, .. } => data.len() + 96,
         ServerMsg::Profile { about, .. } => about.len() + 64,
+        ServerMsg::ChannelDescription { text, .. } => text.len() + 64,
         ServerMsg::Text { text, from_name, attachment, .. } => {
             text.len() + from_name.len() + attachment.as_ref().map_or(0, |a| a.name.len() + 64) + 32
         }
@@ -279,6 +280,16 @@ pub fn clean_name(name: &str, max: usize) -> Option<String> {
 fn valid_topic(topic: &str) -> bool {
     topic.chars().count() <= MAX_TOPIC_LEN
         && !topic.chars().any(|c| (c.is_control() && c != '\n') || is_deceptive(c))
+}
+
+fn valid_description(text: &str) -> bool {
+    text.chars().count() <= MAX_CHANNEL_DESCRIPTION_LEN
+        // U+200D joins emoji such as families and flags.
+        && !text.chars().any(|c| (c.is_control() && c != '\n') || (is_deceptive(c) && c != '\u{200D}'))
+}
+
+fn valid_style(style: &ChannelStyle) -> bool {
+    style.is_valid() && !style.fill.chars().any(|c| c.is_control() || is_deceptive(c))
 }
 
 /// A file name safe to show and to suggest when saving: no paths, no
@@ -1261,7 +1272,10 @@ impl State {
                 needed_talk_power,
                 access,
                 lifetime,
-            } => self.create_channel(id, parent, name, topic, password, codec, icon, needed_talk_power, access, lifetime),
+                style,
+            } => self.create_channel(
+                id, parent, name, topic, password, codec, icon, needed_talk_power, access, lifetime, style,
+            ),
             ClientMsg::EditChannel {
                 channel,
                 name,
@@ -1272,7 +1286,20 @@ impl State {
                 needed_talk_power,
                 access,
                 lifetime,
-            } => self.edit_channel(id, channel, name, topic, password, codec, icon, needed_talk_power, access, lifetime),
+                style,
+            } => self.edit_channel(
+                id, channel, name, topic, password, codec, icon, needed_talk_power, access, lifetime, style,
+            ),
+            ClientMsg::GetChannelDescription { channel } => {
+                self.rate(id, |s| &mut s.icon_fetches)?;
+                let Some(ch) = self.db.channels.get(&channel) else {
+                    return deny(ErrorCode::NotFound, "Kanal existiert nicht");
+                };
+                let (mark, text) = (ch.info().description, ch.description.clone());
+                self.send_to(id, ServerMsg::ChannelDescription { channel, mark, text });
+                Ok(())
+            }
+            ClientMsg::SetChannelDescription { channel, text } => self.set_channel_description(id, channel, text),
             ClientMsg::DeleteChannel { channel } => self.delete_channel(id, channel),
             ClientMsg::MoveChannel { channel, parent, after } => self.move_channel(id, channel, parent, after),
             ClientMsg::MoveClient { client, channel } => {
@@ -1713,6 +1740,7 @@ impl State {
         needed_talk_power: u32,
         access: ChannelAccess,
         lifetime: ChannelLifetime,
+        style: ChannelStyle,
     ) -> Reply {
         // Below a channel, its channel admins may create too.
         self.create_permission(id, parent, lifetime)?;
@@ -1728,6 +1756,9 @@ impl State {
         }
         if !valid_needed_talk_power(needed_talk_power) {
             return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
+        }
+        if !valid_style(&style) {
+            return deny(ErrorCode::InvalidRequest, "Ungültiges Aussehen");
         }
         let access = self.clean_access(access)?;
         if self.db.channels.len() >= self.settings().max_channels.min(self.quota.max_channels) {
@@ -1784,6 +1815,8 @@ impl State {
             needed_talk_power,
             access,
             lifetime,
+            style,
+            description: String::new(),
         };
         self.db.next_channel_id += 1;
         let info = channel.info();
@@ -1860,6 +1893,22 @@ impl State {
         }
     }
 
+    fn set_channel_description(&mut self, id: ClientId, channel: ChannelId, text: String) -> Reply {
+        self.require_in(id, channel, Permissions::EDIT_CHANNEL)?;
+        self.rate(id, |s| &mut s.channel_ops)?;
+        if !valid_description(&text) {
+            return deny(ErrorCode::InvalidRequest, "Ungültige oder zu lange Beschreibung");
+        }
+        let Some(ch) = self.db.channels.get_mut(&channel) else {
+            return deny(ErrorCode::NotFound, "Kanal existiert nicht");
+        };
+        ch.description = text.trim_end().to_string();
+        let info = ch.info();
+        self.save();
+        self.broadcast(&ServerMsg::ChannelUpdated(info));
+        Ok(())
+    }
+
     fn edit_channel(
         &mut self,
         id: ClientId,
@@ -1872,6 +1921,7 @@ impl State {
         needed_talk_power: Option<u32>,
         access: Option<ChannelAccess>,
         lifetime: Option<ChannelLifetime>,
+        style: Option<ChannelStyle>,
     ) -> Reply {
         self.require_in(id, channel, Permissions::EDIT_CHANNEL)?;
         self.rate(id, |s| &mut s.channel_ops)?;
@@ -1925,6 +1975,9 @@ impl State {
         if needed_talk_power.is_some_and(|p| !valid_needed_talk_power(p)) {
             return deny(ErrorCode::InvalidRequest, "Sprechkraft zu hoch");
         }
+        if style.as_ref().is_some_and(|s| !valid_style(s)) {
+            return deny(ErrorCode::InvalidRequest, "Ungültiges Aussehen");
+        }
         let access = access.map(|a| self.clean_access(a)).transpose()?;
         if channel == self.db.default_channel && access.as_ref().is_some_and(|a| a.join.is_some()) {
             return deny(ErrorCode::InvalidRequest, "Den Standardkanal müssen alle betreten dürfen");
@@ -1958,6 +2011,9 @@ impl State {
         }
         if let Some(l) = lifetime {
             ch.lifetime = l;
+        }
+        if let Some(s) = style {
+            ch.style = s;
         }
         let info = ch.info();
         self.save();

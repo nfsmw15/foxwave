@@ -1,14 +1,15 @@
-import { codecLabel, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
+import { codecLabel, cssColor, parseSpacer, permsIn, SILENT_CHANNEL } from "./api";
 import { useState, type DragEvent } from "react";
 import { SpacerLine } from "./Dialogs";
 import { AvatarView, IconView, StatusIcon } from "./icons";
+import type { Selection } from "./InfoPanel";
 import type { ChannelInfo, ClientInfo, GroupView, Snapshot } from "./api";
 
 interface Props {
   snap: Snapshot;
   speaking: Set<number>;
-  selected: number | null;
-  onSelect: (id: number) => void;
+  selected: Selection | null;
+  onSelect: (s: Selection) => void;
   onJoin: (ch: ChannelInfo) => void;
   onChannelMenu: (ch: ChannelInfo, x: number, y: number) => void;
   onClientMenu: (c: ClientInfo, x: number, y: number) => void;
@@ -42,6 +43,7 @@ const byOrder = (a: ChannelInfo, b: ChannelInfo) => a.order - b.order || a.name.
 export function ChannelTree(p: Props) {
   const [drop, setDrop] = useState<{ id: number | "server"; zone: DropZone } | null>(null);
   const draggingChannel = (e: DragEvent) => e.dataTransfer.types.includes("text/channel");
+  const isSelected = (kind: "channel" | "client", id: number) => p.selected?.kind === kind && p.selected.id === id;
   const children = new Map<number | null, ChannelInfo[]>();
   for (const ch of p.snap.channels) {
     const list = children.get(ch.parent) ?? [];
@@ -62,7 +64,7 @@ export function ChannelTree(p: Props) {
     return (
       <li key={ch.id}>
         <div
-          className={`row channel${spacer ? " spacer" : ""}${p.selected === ch.id ? " selected" : ""}${
+          className={`row channel${spacer ? " spacer" : ""}${isSelected("channel", ch.id) ? " selected" : ""}${
             drop?.id === ch.id ? ` drop-${drop.zone}` : ""
           }`}
           draggable={permsIn(p.snap, ch.id).edit_channel}
@@ -74,12 +76,12 @@ export function ChannelTree(p: Props) {
           onDragEnd={() => setDrop(null)}
           style={{ paddingLeft: 8 + depth * 16 }}
           title={[ch.topic, codecLabel(ch.codec)].filter(Boolean).join("\n")}
-          onClick={() => p.onSelect(ch.id)}
+          onClick={() => p.onSelect({ kind: "channel", id: ch.id })}
           onDoubleClick={() => p.onJoin(ch)}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            p.onSelect(ch.id);
+            p.onSelect({ kind: "channel", id: ch.id });
             p.onChannelMenu(ch, e.clientX, e.clientY);
           }}
           onDragOver={(e) => {
@@ -101,22 +103,22 @@ export function ChannelTree(p: Props) {
         >
           {spacer ? (
             <>
-              <SpacerLine align={spacer.align} text={spacer.text} />
+              <SpacerLine align={spacer.align} text={spacer.text} style={ch.style} />
               {ch.has_password && <StatusIcon name="lock" title="Passwortgeschützt" tone="muted" />}
             </>
           ) : (
             <>
-              <span className="icon">
+              <span className="icon" style={{ color: cssColor(ch.style.color) }}>
                 <IconView
                   icon={ch.icon}
                   fallback={ch.has_password ? "lock" : ch.codec.kind === "Music" ? "music" : "channel"}
                 />
               </span>
+              <span className="name">{ch.name}</span>
+              <span className="grow" />
               {ch.has_password && ch.icon !== "Default" && (
                 <StatusIcon name="lock" title="Passwortgeschützt" tone="muted" />
               )}
-              <span className="name">{ch.name}</span>
-              {ch.topic && <span className="topic">{ch.topic}</span>}
             </>
           )}
           {ch.needed_talk_power === SILENT_CHANNEL ? (
@@ -134,13 +136,14 @@ export function ChannelTree(p: Props) {
           )}
           {ch.access.join !== null && <StatusIcon name="shieldSmall" title="Nur für bestimmte Gruppen" tone="muted" />}
           {ch.id === p.snap.default_channel && <StatusIcon name="star" title="Standardkanal für neue Nutzer" tone="warn" />}
+          {!spacer && clients.length > 0 && <span className="count">{clients.length}</span>}
         </div>
         {clients.length > 0 && (
           <ul>
             {clients.map((c) => (
               <li key={c.id}>
                 <div
-                  className={`row client${c.id === p.snap.my_id ? " me" : ""}`}
+                  className={`row client${c.id === p.snap.my_id ? " me" : ""}${isSelected("client", c.id) ? " selected" : ""}`}
                   style={{ paddingLeft: 24 + depth * 16 }}
                   draggable={c.id === p.snap.my_id || p.snap.perms.move_clients}
                   onDragStart={(e) => e.dataTransfer.setData("text/client", String(c.id))}
@@ -149,6 +152,7 @@ export function ChannelTree(p: Props) {
                     e.stopPropagation();
                     p.onClientMenu(c, e.clientX, e.clientY);
                   }}
+                  onClick={() => p.onSelect({ kind: "client", id: c.id })}
                   onDoubleClick={() => p.onClientOpen(c)}
                 >
                   <span className={`voice${p.speaking.has(c.id) ? " talking" : ""}`} />
@@ -196,7 +200,8 @@ export function ChannelTree(p: Props) {
   return (
     <div className="tree">
       <div
-        className={drop?.id === "server" ? "row server drop-into" : "row server"}
+        className={`row server${drop?.id === "server" ? " drop-into" : ""}${p.selected?.kind === "server" ? " selected" : ""}`}
+        onClick={() => p.onSelect({ kind: "server" })}
         onDragOver={(e) => {
           if (!draggingChannel(e)) return;
           e.preventDefault();

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -29,6 +29,8 @@ import { AvatarView, avatarArrived, iconArrived, iconUploaded, ToolIcon, type To
 import { MenuBar, type Menu } from "./MenuBar";
 import { ServerTabs } from "./ServerTabs";
 import { ProfileViewDialog } from "./Profile";
+import { InfoPanel, resolveSelection, type Selection } from "./InfoPanel";
+import { Splitter, useInfoShare } from "./Splitter";
 import { configureSounds, sounds } from "./sounds";
 import { applyAppearance } from "./appearance";
 import { channelPath, findChannelByPath } from "./Favorites";
@@ -107,6 +109,10 @@ interface TabData {
   /** The open chat tab ("server", "channel", "pm:<id>"). */
   chatTab: string;
   connection: ConnectionState;
+  /** Picked in the tree; null: the own channel is shown. */
+  selection: Selection | null;
+  /** Fetched channel descriptions. */
+  descriptions: Record<number, { mark: number; text: string }>;
 }
 
 const EMPTY_TAB: TabData = {
@@ -116,6 +122,8 @@ const EMPTY_TAB: TabData = {
   mentioned: new Set(),
   chatTab: "server",
   connection: { state: "disconnected" },
+  selection: null,
+  descriptions: {},
 };
 
 const NO_IMAGES: Record<string, string | null> = {};
@@ -132,7 +140,7 @@ export default function App() {
   const focusedRef = useRef(focusedTab);
   focusedRef.current = focusedTab;
   // The rest of the UI works on the tab in front.
-  const { snap, chats, unread, mentioned, chatTab: tab, connection } = tabData[focusedTab] ?? EMPTY_TAB;
+  const { snap, chats, unread, mentioned, chatTab: tab, connection, selection: picked, descriptions } = tabData[focusedTab] ?? EMPTY_TAB;
 
   const updateTab = useCallback(
     (id: number, f: (t: TabData) => TabData) => setTabData((all) => ({ ...all, [id]: f(all[id] ?? EMPTY_TAB) })),
@@ -152,7 +160,7 @@ export default function App() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const updateStatus = useUpdateStatus();
-  const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
+  const [infoShare, setInfoShare] = useInfoShare();
   /** Loaded images by server address, then file id: one server can't supply another's pictures. */
   const [images, setImages] = useState<Record<string, Record<string, string | null>>>({});
   const [upload, setUpload] = useState<UploadProgress | null>(null);
@@ -234,7 +242,6 @@ export default function App() {
         if (ev.focused !== focusedRef.current) {
           focusedRef.current = ev.focused;
           setFocusedTab(ev.focused);
-          setSelectedChannel(null);
           setSpeaking(new Set());
           setPing(null);
           // The open chat of the tab we switch to counts as read now.
@@ -312,6 +319,8 @@ export default function App() {
       settings: setSettings,
       avatar: avatarArrived,
       profile: setProfileInfo,
+      channelDescription: (tabId, { channel, mark, text }) =>
+        updateTab(tabId, (t) => ({ ...t, descriptions: { ...t.descriptions, [channel]: { mark, text } } })),
       inviteLink: () =>
         takeLink().then((link) => link && setDialog({ kind: "connect", link })),
       poke: (p) => {
@@ -386,6 +395,20 @@ export default function App() {
   const me = snap.clients.find((c) => c.id === snap.my_id);
   const inSilentChannel = snap.channels.find((c) => c.id === me?.channel)?.needed_talk_power === SILENT_CHANNEL;
   const clientsById = useMemo(() => new Map(snap.clients.map((c) => [c.id, c])), [snap.clients]);
+
+  const selection = resolveSelection(snap, picked);
+  const shownChannel = selection?.kind === "channel" ? snap.channels.find((c) => c.id === selection.id) : undefined;
+  const fetched = shownChannel && descriptions[shownChannel.id];
+  const description = shownChannel && fetched?.mark === shownChannel.description ? fetched.text : null;
+  // Descriptions and profile texts are only fetched for what is looked at.
+  const wanted = shownChannel?.description && description === null ? `${shownChannel.id}:${shownChannel.description}` : null;
+  useEffect(() => {
+    if (wanted) api.send({ GetChannelDescription: { channel: Number(wanted.split(":")[0]) } }).catch(() => {});
+  }, [wanted, focusedTab]);
+  const shownClient = selection?.kind === "client" ? selection.id : null;
+  useEffect(() => {
+    if (shownClient !== null) api.send({ GetProfile: { client: shownClient } }).catch(() => {});
+  }, [shownClient, focusedTab]);
 
   const run = (p: Promise<unknown>) => p.catch((e) => toast({ level: "error", text: errorText(e) }));
 
@@ -925,14 +948,17 @@ export default function App() {
           onNew={newServerTab}
         />
       )}
-      <main className={settings?.chat_layout === "bottom" ? "main chat-bottom" : "main"}>
+      <main
+        className={`main${settings?.chat_layout === "bottom" ? " chat-bottom" : ""}${snap.connected ? "" : " no-info"}`}
+        style={{ "--info-share": `${infoShare * 100}%` } as CSSProperties}
+      >
         <section className="tree-pane">
           {snap.connected ? (
             <ChannelTree
               snap={snap}
               speaking={speaking}
-              selected={selectedChannel}
-              onSelect={setSelectedChannel}
+              selected={selection}
+              onSelect={(s) => updateFocused((t) => ({ ...t, selection: s }))}
               onJoin={joinChannel}
               onChannelMenu={channelMenu}
               onClientMenu={clientMenu}
@@ -949,6 +975,25 @@ export default function App() {
             <div className="empty">Nicht verbunden</div>
           )}
         </section>
+        {snap.connected && (
+          <>
+            <section className="info-pane">
+              <InfoPanel
+                snap={snap}
+                selection={selection}
+                description={description}
+                profile={profileInfo}
+                onJoin={joinChannel}
+                onFiles={(ch) => openWindow("files", { channel: ch.id })}
+                onEdit={(ch) => openWindow("channel", { parent: ch.parent, edit: ch.id })}
+                onDescribe={(ch) => openWindow("description", { channel: ch.id })}
+                onMessage={openPrivate}
+                onEditProfile={() => openWindow("profile")}
+              />
+            </section>
+            <Splitter onChange={setInfoShare} />
+          </>
+        )}
         <section className="chat-pane">
           <Chat
             snap={snap}

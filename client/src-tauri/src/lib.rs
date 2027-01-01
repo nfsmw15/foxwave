@@ -205,6 +205,13 @@ struct GroupMembersEvent {
 }
 
 #[derive(Clone, Serialize)]
+struct ChannelDescriptionEvent {
+    channel: ChannelId,
+    mark: u32,
+    text: String,
+}
+
+#[derive(Clone, Serialize)]
 struct ProfileEvent {
     client: ClientId,
     about: String,
@@ -1488,6 +1495,10 @@ impl App {
                 changed = false;
                 self.emit_tab(tab, "channel-files", ChannelFilesEvent { channel, entries, used, capacity, max_file });
             }
+            ServerMsg::ChannelDescription { channel, mark, text } => {
+                changed = false;
+                self.emit_tab(tab, "channel-description", ChannelDescriptionEvent { channel, mark, text });
+            }
             ServerMsg::ChannelFilesChanged { channel } => {
                 changed = false;
                 self.emit_tab(tab, "channel-files-changed", channel);
@@ -2313,6 +2324,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("about", "Über Foxwave", 460.0, 320.0, false),
     ("update", "Updates", 520.0, 460.0, false),
     ("channel", "Kanal", 560.0, 720.0, true),
+    ("description", "Kanalbeschreibung", 980.0, 640.0, true),
     ("server", "Server bearbeiten", 600.0, 760.0, true),
     ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
     ("keys", "Berechtigungsschlüssel", 720.0, 560.0, true),

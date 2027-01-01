@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
-import { channelLabel, codecKbps, DEFAULT_CODEC, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type ChannelLifetime, type SpacerAlign } from "./api";
+import { COLORS } from "./markup";
+import { channelLabel, codecKbps, cssColor, DEFAULT_CODEC, MAX_SPACER_FILL, PLAIN_STYLE, type ChannelStyle, OPEN_ACCESS, SILENT_CHANNEL, parseSpacer, spacerName, type ChannelLifetime, type SpacerAlign } from "./api";
 import type {
   BanInfo,
   ChannelAccess,
@@ -165,17 +166,25 @@ export function ChannelDialog(p: {
   const [talkPower, setTalkPower] = useState(p.edit?.needed_talk_power ?? 0);
   const [access, setAccess] = useState<ChannelAccess>(p.edit?.access ?? OPEN_ACCESS);
   const existingSpacer = p.edit ? parseSpacer(p.edit.name) : null;
+  // A line spacer from older versions (or TeamSpeak) is one without text,
+  // filled up with its characters.
+  const oldLine = existingSpacer?.align === "repeat" ? [...existingSpacer.text].slice(0, MAX_SPACER_FILL).join("") || "─" : null;
   const [isSpacer, setIsSpacer] = useState(!!existingSpacer);
-  const [align, setAlign] = useState<SpacerAlign>(existingSpacer?.align ?? "center");
-  const [spacerText, setSpacerText] = useState(existingSpacer?.text ?? "");
-  const [name, setName] = useState(existingSpacer ? existingSpacer.text.trim() : (p.edit?.name ?? ""));
-  const shownSpacer = align === "repeat" ? spacerText || "─" : spacerText;
+  const [align, setAlign] = useState<SpacerAlign>(oldLine !== null ? "center" : (existingSpacer?.align ?? "center"));
+  const [spacerText, setSpacerText] = useState(oldLine !== null ? "" : (existingSpacer?.text ?? ""));
+  const [style, setStyle] = useState<ChannelStyle>(
+    oldLine !== null ? { ...p.edit!.style, fill: oldLine } : (p.edit?.style ?? PLAIN_STYLE),
+  );
+  const [name, setName] = useState(existingSpacer ? spacerText.trim() : (p.edit?.name ?? ""));
   /** The name sent to the server: plain, or TeamSpeak spacer syntax. */
   const finalName = (() => {
     if (!isSpacer) return name;
-    if (p.edit && existingSpacer && existingSpacer.align === align && existingSpacer.text === spacerText) return p.edit.name;
-    return spacerName(align, align === "repeat" ? shownSpacer : spacerText || " ", p.siblingNames);
+    if (p.edit && existingSpacer?.align === align && existingSpacer.text === spacerText) return p.edit.name;
+    // The server trims names, so they are compared without trailing spaces.
+    return spacerName(align, spacerText.trimEnd(), p.siblingNames);
   })();
+  /** Fill and font only mean something for spacers. */
+  const finalStyle = isSpacer ? style : { ...PLAIN_STYLE, color: style.color };
   const [topic, setTopic] = useState(p.edit?.topic ?? "");
   const [password, setPassword] = useState("");
   const [removePassword, setRemovePassword] = useState(false);
@@ -191,13 +200,16 @@ export function ChannelDialog(p: {
         EditChannel: {
           channel: p.edit.id,
           name: name !== p.edit.name ? name : null,
-          topic: topic !== p.edit.topic ? topic : null,
-          password: removePassword ? "" : password ? password : null,
-          codec: p.edit.codec.kind !== codec.kind || p.edit.codec.quality !== codec.quality ? codec : null,
+          // Spacers don't show these fields, so what was typed before
+          // switching must not be sent. Removing a password stays possible.
+          topic: !isSpacer && topic !== p.edit.topic ? topic : null,
+          password: removePassword ? "" : !isSpacer && password ? password : null,
+          codec: !isSpacer && (p.edit.codec.kind !== codec.kind || p.edit.codec.quality !== codec.quality) ? codec : null,
           icon: JSON.stringify(icon) !== JSON.stringify(p.edit.icon) ? icon : null,
           needed_talk_power: talkPower !== p.edit.needed_talk_power ? talkPower : null,
           access: JSON.stringify(access) !== JSON.stringify(p.edit.access) ? access : null,
           lifetime: lifetime !== p.edit.lifetime ? lifetime : null,
+          style: JSON.stringify(finalStyle) !== JSON.stringify(p.edit.style) ? finalStyle : null,
         },
       });
     } else {
@@ -205,13 +217,14 @@ export function ChannelDialog(p: {
         CreateChannel: {
           parent: p.parent,
           name,
-          topic,
-          password: password || null,
-          codec,
+          topic: isSpacer ? "" : topic,
+          password: isSpacer ? null : password || null,
+          codec: isSpacer ? DEFAULT_CODEC : codec,
           icon,
           needed_talk_power: talkPower,
           access,
           lifetime,
+          style: finalStyle,
         },
       });
     }
@@ -255,12 +268,12 @@ export function ChannelDialog(p: {
       {isSpacer ? (
         <>
           <label>
-            {align === "repeat" ? "Zeichen (wird über die ganze Breite wiederholt)" : "Text"}
+            Text
             <input
               autoFocus
-              maxLength={align === "repeat" ? 4 : 48}
+              maxLength={48}
               value={spacerText}
-              placeholder={align === "repeat" ? "─" : "z. B. Gaming"}
+              placeholder="z. B. Gaming oder ╚══► Gaming ◄══╝"
               onChange={(e) => setSpacerText(e.target.value)}
             />
           </label>
@@ -272,8 +285,25 @@ export function ChannelDialog(p: {
               </label>
             ))}
           </div>
+          <label>
+            Auffüllen mit (beliebige Zeichen, leer = aus)
+            <input
+              value={style.fill}
+              placeholder="z. B. ═ oder ~= oder •"
+              onChange={(e) => setStyle({ ...style, fill: [...e.target.value].slice(0, MAX_SPACER_FILL).join("") })}
+            />
+          </label>
+          <ColorPicker label="Farbe" value={style.color} onChange={(color) => setStyle({ ...style, color })} />
+          <div className="radios">
+            {FONTS.map(([key, label]) => (
+              <label key={key} className="check">
+                <input type="checkbox" checked={style[key]} onChange={(e) => setStyle({ ...style, [key]: e.target.checked })} />
+                {label}
+              </label>
+            ))}
+          </div>
           <div className="spacer-preview" title="Vorschau">
-            <SpacerLine align={align} text={shownSpacer || "\u00a0"} />
+            <SpacerLine align={align} text={spacerText} style={style} />
           </div>
         </>
       ) : (
@@ -303,55 +333,61 @@ export function ChannelDialog(p: {
             : "Der Kanal verschwindet, wenn der Server neu startet."}
         </p>
       )}
-      <label>
-        Thema
-        <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
-      </label>
-      <label>
-        {p.edit?.has_password ? "Neues Passwort (leer = unverändert)" : "Passwort (optional)"}
-        <input
-          type="password"
-          value={password}
-          disabled={removePassword}
-          onChange={(e) => setPassword(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && submit()}
-        />
-      </label>
+      {!isSpacer && (
+        <>
+          <label>
+            Thema
+            <input maxLength={256} value={topic} onChange={(e) => setTopic(e.target.value)} />
+          </label>
+          <label>
+            {p.edit?.has_password ? "Neues Passwort (leer = unverändert)" : "Passwort (optional)"}
+            <input
+              type="password"
+              value={password}
+              disabled={removePassword}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && submit()}
+            />
+          </label>
+        </>
+      )}
       {p.edit?.has_password && (
         <label className="check">
           <input type="checkbox" checked={removePassword} onChange={(e) => setRemovePassword(e.target.checked)} />
           Passwort entfernen
         </label>
       )}
-      <fieldset>
-        <legend>Audioqualität</legend>
-        <div className="radios">
-          <label className="check">
-            <input type="radio" checked={codec.kind === "Voice"} onChange={() => setCodec({ ...codec, kind: "Voice" })} />
-            Sprache
+      {!isSpacer && (
+        <fieldset>
+          <legend>Audioqualität</legend>
+          <div className="radios">
+            <label className="check">
+              <input type="radio" checked={codec.kind === "Voice"} onChange={() => setCodec({ ...codec, kind: "Voice" })} />
+              Sprache
+            </label>
+            <label className="check">
+              <input type="radio" checked={codec.kind === "Music"} onChange={() => setCodec({ ...codec, kind: "Music" })} />
+              Musik
+            </label>
+          </div>
+          <label>
+            Qualität: Stufe {codec.quality} ({codecKbps(codec)} kbit/s pro Sprecher)
+            <input
+              type="range"
+              min={0}
+              max={10}
+              step={1}
+              value={codec.quality}
+              onChange={(e) => setCodec({ ...codec, quality: Number(e.target.value) })}
+            />
           </label>
-          <label className="check">
-            <input type="radio" checked={codec.kind === "Music"} onChange={() => setCodec({ ...codec, kind: "Music" })} />
-            Musik
-          </label>
-        </div>
-        <label>
-          Qualität: Stufe {codec.quality} ({codecKbps(codec)} kbit/s pro Sprecher)
-          <input
-            type="range"
-            min={0}
-            max={10}
-            step={1}
-            value={codec.quality}
-            onChange={(e) => setCodec({ ...codec, quality: Number(e.target.value) })}
-          />
-        </label>
-        <p className="hint">
-          {codec.kind === "Music"
-            ? "Für Musik und Streams. Die Rauschunterdrückung ist in diesem Kanal aus."
-            : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
-        </p>
-      </fieldset>
+          <p className="hint">
+            {codec.kind === "Music"
+              ? "Für Musik und Streams. Die Rauschunterdrückung ist in diesem Kanal aus."
+              : "Für Gespräche. Stufe 6 reicht für sehr gute Sprachqualität."}
+          </p>
+        </fieldset>
+      )}
       <fieldset>
         <legend>Rechte</legend>
         <label>
@@ -393,6 +429,9 @@ export function ChannelDialog(p: {
       <fieldset>
         <legend>Icon</legend>
         <IconPicker value={icon} fallback="channel" onChange={setIcon} />
+        {!isSpacer && (
+          <ColorPicker label="Farbe (nicht für eigene Bilder)" value={style.color} onChange={(color) => setStyle({ ...style, color })} />
+        )}
       </fieldset>
       {p.extra}
       <div className="actions">
@@ -409,8 +448,47 @@ const ALIGNMENTS: [SpacerAlign, string][] = [
   ["center", "Mitte"],
   ["left", "Links"],
   ["right", "Rechts"],
-  ["repeat", "Linie"],
 ];
+
+const FONTS: ["bold" | "italic" | "caps", string][] = [
+  ["bold", "Fett"],
+  ["italic", "Kursiv"],
+  ["caps", "Großbuchstaben"],
+];
+
+function ColorPicker(p: { label: string; value: number | null; onChange: (color: number | null) => void }) {
+  const css = cssColor(p.value);
+  return (
+    <div className="color-picker">
+      <span>{p.label}</span>
+      <span className="swatches">
+        <button
+          className={p.value === null ? "swatch plain selected" : "swatch plain"}
+          title="Standard"
+          aria-label="Standard"
+          onClick={() => p.onChange(null)}
+        />
+        {COLORS.map(([name, value]) => (
+          <button
+            key={name}
+            className={css === value ? "swatch selected" : "swatch"}
+            style={{ background: value }}
+            title={name}
+            aria-label={name}
+            onClick={() => p.onChange(parseInt(value.slice(1), 16))}
+          />
+        ))}
+        <input
+          type="color"
+          title="Eigene Farbe"
+          aria-label="Eigene Farbe"
+          value={css ?? "#8b93a5"}
+          onChange={(e) => p.onChange(parseInt(e.target.value.slice(1), 16))}
+        />
+      </span>
+    </div>
+  );
+}
 
 export function VolumeDialog(p: {
   client: ClientInfo;
@@ -696,8 +774,25 @@ export function ServerSettingsDialog(p: {
   );
 }
 
-/** A spacer row: aligned text, or the text repeated across the width. */
-export function SpacerLine({ align, text }: { align: SpacerAlign; text: string }) {
-  const shown = align === "repeat" ? (text || "─").repeat(Math.ceil(240 / Math.max(1, text.length || 1))) : text;
-  return <div className={`spacer-line ${align}`}>{shown}</div>;
+/** A spacer row: aligned text with the fill characters in the free space.
+ * "repeat" is the line spacer of older versions: its text all along. */
+export function SpacerLine({ align, text, style = PLAIN_STYLE }: { align: SpacerAlign; text: string; style?: ChannelStyle }) {
+  const line = align === "repeat";
+  const pattern = line ? text || "─" : style.fill;
+  const shown = line ? "" : text;
+  const fill = pattern && <span className="spacer-fill" aria-hidden>{pattern.repeat(Math.ceil(400 / pattern.length))}</span>;
+  const look = [style.bold && "bold", style.italic && "italic", style.caps && "caps"].filter(Boolean).join(" ");
+  return (
+    <div className={`spacer-line ${align}`} style={{ color: cssColor(style.color) }}>
+      {shown.trim() ? (
+        <>
+          {align !== "left" && fill}
+          <span className={`spacer-text ${look}`}>{shown}</span>
+          {align !== "right" && fill}
+        </>
+      ) : (
+        fill
+      )}
+    </div>
+  );
 }

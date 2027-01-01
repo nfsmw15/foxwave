@@ -49,7 +49,7 @@ sudo journalctl -u foxwave-server | grep key
 
 1. Gib **UDP-Port 7744** in Firewall und Router frei.
 2. Verbinde dich mit dem Client.
-3. Löse den **Instanz-Schlüssel** aus der letzten Ausgabe ein: „Nutzer“ → „Instanz-Schlüssel einlösen …“. Damit gehört der Server dir.
+3. Löse den **Instanz-Schlüssel** aus der letzten Ausgabe ein: „Nutzer“ → „Instanz-Schlüssel einlösen …“. Damit gehört der Server dir. Zeig die Schlüssel niemandem: Wer sie hat, kann den Server übernehmen, solange sie nicht eingelöst sind.
 
 Der zweite Schlüssel (`privilege key`) macht jemanden zum Admin des Servers, ohne ihm die ganze Instanz zu geben. Mehr dazu, zu Windows, Updates und Sicherungen steht unter [Server betreiben](docs/BETRIEB.md).
 

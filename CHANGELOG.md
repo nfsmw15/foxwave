@@ -2,6 +2,18 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
+## 1.0.0-beta.5 (noch nicht veröffentlicht) · Protokoll 22
+
+Client und Server müssen zusammen aktualisiert werden. Vorher den Datenordner des Servers sichern: Ältere Server öffnen die Datenbank danach nicht mehr.
+
+- **Infobereich:** Ein Klick auf Kanal, Nutzer oder Server zeigt rechts alles Wichtige dazu. Der Chat sitzt darunter oder über die ganze Breite (Einstellungen → Darstellung), die Grenze lässt sich verschieben
+- **Kanalbeschreibungen** mit Überschriften, Farben, Listen, Zitaten und Links; der Editor zeigt sofort das Ergebnis
+- **Trenner frei gestalten:** beliebige Zeichen zum Auffüllen, Farbe, fett, kursiv und Großbuchstaben
+- Kanal-Icons können eine eigene Farbe haben, und neben dem Kanal steht, wie viele Leute darin sind
+- Das Thema steht im Infobereich statt neben dem Kanalnamen
+- Verbinden klappt auch, wenn IPv6 eingerichtet ist, aber nicht funktioniert: Der Client probiert dann gleich IPv4
+- Das Installationsskript für den Server zeigt die Admin-Schlüssel nicht mehr an und warnt davor, sie weiterzugeben
+
 ## 1.0.0-beta.4 (1. Januar 2027) · Protokoll 21
 
 - Der Client hängt sich nicht mehr auf, wenn er sich nach einem Verbindungsabbruch neu verbindet

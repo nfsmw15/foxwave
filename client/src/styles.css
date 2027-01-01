@@ -139,17 +139,58 @@ input[type="range"] {
 .main {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(260px, 38%) 1fr;
+  grid-template:
+    "tree info" var(--info-share)
+    "tree split" 5px
+    "tree chat" minmax(0, 1fr) / minmax(260px, 36%) minmax(0, 1fr);
   min-height: 0;
 }
+
+/* The chat below everything instead of only below the infos */
+.main.chat-bottom {
+  grid-template:
+    "tree info" var(--info-share)
+    "split split" 5px
+    "chat chat" minmax(0, 1fr) / minmax(260px, 36%) minmax(0, 1fr);
+}
+.main.no-info {
+  grid-template: "tree chat" minmax(0, 1fr) / minmax(260px, 36%) minmax(0, 1fr);
+}
 @media (max-width: 700px) {
-  .main {
-    grid-template-columns: 1fr;
-    grid-template-rows: 45% 55%;
+  .main,
+  .main.chat-bottom {
+    grid-template:
+      "tree" 40%
+      "info" 20%
+      "chat" minmax(0, 1fr) / minmax(0, 1fr);
   }
+  .main.no-info {
+    grid-template:
+      "tree" 45%
+      "chat" minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .splitter {
+    display: none;
+  }
+}
+.info-pane {
+  grid-area: info;
+  overflow: auto;
+  min-width: 0;
+}
+.splitter {
+  grid-area: split;
+  cursor: row-resize;
+  touch-action: none;
+  border-top: 1px solid var(--border);
+}
+.splitter:hover,
+.splitter:active {
+  background: var(--accent);
 }
 
 .tree-pane {
+  grid-area: tree;
   border-right: 1px solid var(--border);
   overflow: auto;
   padding: 6px 0;
@@ -168,7 +209,7 @@ input[type="range"] {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 5px 10px 5px 8px;
   cursor: default;
   user-select: none;
   white-space: nowrap;
@@ -185,7 +226,9 @@ input[type="range"] {
 .row.client:hover {
   background: var(--panel-2);
 }
-.row.channel.selected {
+.row.channel.selected,
+.row.client.selected,
+.row.server.selected {
   background: var(--selected);
 }
 .row .icon {
@@ -193,11 +236,11 @@ input[type="range"] {
   width: 16px;
   text-align: center;
 }
-.row .topic {
+.row .count {
   color: var(--muted);
   font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 14px;
+  text-align: right;
 }
 .row.client.me .name {
   font-weight: 600;
@@ -224,6 +267,7 @@ input[type="range"] {
 }
 
 .chat-pane {
+  grid-area: chat;
   min-width: 0;
   min-height: 0;
 }
@@ -772,20 +816,39 @@ textarea {
 }
 .spacer-line {
   flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 17px;
   overflow: hidden;
-  white-space: nowrap;
+  white-space: pre;
   font-size: 12px;
-  letter-spacing: 0.02em;
 }
 .spacer-line.center {
-  text-align: center;
+  justify-content: center;
 }
 .spacer-line.right {
-  text-align: right;
+  justify-content: flex-end;
 }
-.spacer-line.repeat {
-  letter-spacing: 0;
-  text-overflow: clip;
+.spacer-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.02em;
+}
+.spacer-text.bold {
+  font-weight: 700;
+}
+.spacer-text.italic {
+  font-style: italic;
+}
+.spacer-text.caps {
+  text-transform: uppercase;
+}
+.spacer-fill {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 .spacer-preview {
   min-height: 30px;
@@ -1590,16 +1653,6 @@ body.dialog-window #root {
   color-scheme: light;
 }
 
-/* Chat under the channel tree instead of next to it */
-.main.chat-bottom {
-  grid-template-columns: 1fr;
-  grid-template-rows: minmax(160px, 1fr) minmax(200px, 42%);
-}
-.main.chat-bottom .tree-pane {
-  border-right: none;
-  border-bottom: 1px solid var(--border);
-}
-
 /* Settings: sections on the left */
 .settings-layout {
   display: grid;
@@ -1787,4 +1840,166 @@ fieldset {
   display: block;
   width: 100%;
   margin-top: 6px;
+}
+
+/* Info panel: what was picked in the tree */
+.info {
+  padding: 16px 20px;
+}
+.info-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.info-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.info-title {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.info-title h2 {
+  margin: 0;
+  font-size: 19px;
+}
+.info-title p {
+  margin: 2px 0 0;
+  color: var(--muted);
+}
+.info-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.info-facts {
+  margin: 12px 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+.info-about {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Channel descriptions */
+.markup {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.markup a {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.markup .link-host {
+  color: var(--muted);
+  font-size: 12px;
+}
+.markup .md-h1,
+.markup .md-h2,
+.markup .md-h3 {
+  font-weight: 700;
+  margin: 8px 0 3px;
+}
+.markup .md-h1 {
+  font-size: 18px;
+}
+.markup .md-h2 {
+  font-size: 15px;
+}
+.markup > :first-child {
+  margin-top: 0;
+}
+.markup .md-gap {
+  height: 8px;
+}
+.markup ul,
+.markup ol {
+  margin: 3px 0;
+  padding-left: 22px;
+}
+.markup blockquote {
+  margin: 6px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+  background: var(--panel-2);
+}
+.markup hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}
+.markup code {
+  background: var(--panel-2);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.md-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.md-editor {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 300px;
+}
+.md-editor textarea {
+  resize: none;
+  height: 100%;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.md-preview {
+  overflow: auto;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.swatches {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+button.swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+}
+button.swatch.plain {
+  background: linear-gradient(135deg, var(--panel-2) 46%, var(--muted) 46%, var(--muted) 54%, var(--panel-2) 54%);
+}
+button.swatch.selected {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.swatches input[type="color"] {
+  width: 34px;
+  height: 26px;
+  padding: 2px;
+}
+.color-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
 }

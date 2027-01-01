@@ -47,7 +47,7 @@ Beim ersten Start stehen zwei Schlüssel im Log. Jeder gilt einmal, danach ist e
 
 Betreibst du den Server selbst, nimm den Instanz-Schlüssel. Den Berechtigungsschlüssel kannst du jemand anderem geben. Weitere Berechtigungsschlüssel erzeugen Admins im Client.
 
-Solange es keinen Admin gibt, kann jeder mit dem Schlüssel einer werden. Löse ihn deshalb gleich ein und gib das Log nicht weiter.
+Solange es keinen Admin gibt, kann jeder mit dem Schlüssel einer werden. Löse ihn deshalb gleich ein und gib das Log nicht weiter. Das Installationsskript zeigt die Schlüssel nicht an, sondern nur den Befehl dafür: `sudo journalctl -u foxwave-server | grep key`.
 
 ## Einstellungen
 
