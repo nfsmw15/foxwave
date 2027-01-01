@@ -3,14 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { channelLabel, type ChannelInfo } from "./api";
 import { Modal } from "./Dialogs";
 import { COLORS, Markup, MAX_DESCRIPTION } from "./markup";
-
-const LINE_MARK = /^(#{1,3}|-|>) /;
-
-export function markLines(block: string, mark: string): string {
-  const lines = block.split("\n");
-  const remove = lines.every((l) => LINE_MARK.exec(l)?.[0] === mark);
-  return lines.map((l) => (remove ? "" : mark) + l.replace(LINE_MARK, "")).join("\n");
-}
+import { toggleLineMark, toggleLook, type Edited, type Look } from "./markupEdit";
 
 export function DescriptionDialog(p: {
   channel: ChannelInfo;
@@ -38,25 +31,18 @@ export function DescriptionDialog(p: {
     setTouched(true);
     setText(t);
   };
-  /** Puts marks around the selection (or a sample to type over). */
-  const wrap = (before: string, after: string, sample: string) => {
+  const edit = (f: (from: number, to: number) => Edited) => {
     const el = area.current;
-    if (!el) return;
-    const [a, b] = [el.selectionStart, el.selectionEnd];
-    const inner = text.slice(a, b) || sample;
-    change(text.slice(0, a) + before + inner + after + text.slice(b), a + before.length, a + before.length + inner.length);
+    if (el) change(...f(el.selectionStart, el.selectionEnd));
   };
-  /** Starts every selected line with a mark instead of the one it has; the
-   * same mark again takes it away. */
-  const prefix = (mark: string) => {
-    const el = area.current;
-    if (!el) return;
-    const start = text.slice(0, el.selectionStart).lastIndexOf("\n") + 1;
-    const block = text.slice(start, el.selectionEnd);
-    const marked = markLines(block, mark);
-    const end = start + marked.length;
-    change(text.slice(0, start) + marked + text.slice(el.selectionEnd), end);
-  };
+  const prefix = (mark: string) => edit((a, b) => toggleLineMark(text, a, b, mark));
+  const look = (l: Look, sample: string) => edit((a, b) => toggleLook(text, a, b, l, sample));
+  const link = () =>
+    edit((a, b) => {
+      const label = text.slice(a, b).replace(/\n/g, " ") || "Text";
+      return [text.slice(0, a) + `[${label}](https://)` + text.slice(b), a + 1, a + 1 + label.length];
+    });
+  const rule = () => edit((_, b) => [text.slice(0, b) + "\n---\n" + text.slice(b), b + 5, b + 5]);
 
   const length = [...text].length;
   const loading = p.text === null;
@@ -64,13 +50,13 @@ export function DescriptionDialog(p: {
     <Modal title={`Beschreibung von „${channelLabel(p.channel.name)}“`} onClose={p.onClose}>
       <div className="md-tools">
         <button onClick={() => prefix("# ")}>Überschrift</button>
-        <button title="Fett" onClick={() => wrap("**", "**", "fett")}><b>F</b></button>
-        <button title="Kursiv" onClick={() => wrap("*", "*", "kursiv")}><i>K</i></button>
-        <button title="Durchgestrichen" onClick={() => wrap("~~", "~~", "durchgestrichen")}><s>S</s></button>
+        <button title="Fett" onClick={() => look("bold", "fett")}><b>F</b></button>
+        <button title="Kursiv" onClick={() => look("italic", "kursiv")}><i>K</i></button>
+        <button title="Durchgestrichen" onClick={() => look("strike", "durchgestrichen")}><s>S</s></button>
         <button onClick={() => prefix("- ")}>Liste</button>
         <button onClick={() => prefix("> ")}>Zitat</button>
-        <button onClick={() => wrap("[", "](https://)", "Text")}>Link</button>
-        <button onClick={() => wrap("", "\n---\n", "")}>Linie</button>
+        <button onClick={link}>Link</button>
+        <button onClick={rule}>Linie</button>
         <span className="swatches">
           {COLORS.map(([name, value]) => (
             <button
@@ -79,7 +65,7 @@ export function DescriptionDialog(p: {
               style={{ background: value }}
               title={`Farbe: ${name}`}
               aria-label={`Farbe: ${name}`}
-              onClick={() => wrap(`{${name}}`, "{/}", "Text")}
+              onClick={() => look({ color: name }, "Text")}
             />
           ))}
         </span>

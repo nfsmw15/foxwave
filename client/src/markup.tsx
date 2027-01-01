@@ -22,8 +22,9 @@ function colorOf(name: string): string | null {
   return known ? known[1] : /^#[0-9a-f]{6}$/i.test(name) ? name : null;
 }
 
+/** Bold may contain italic and the other way round ("***a** b*"). */
 const INLINE =
-  /\*\*(.+?)\*\*|~~(.+?)~~|\*([^\s*][^*]*?)\*|`([^`]+)`|\{([^{}\s]{2,10})\}(.+?)\{\/\}|\[([^\[\]]+)\]\((https?:\/\/[^\s<>"'()]+)\)|(https?:\/\/[^\s<>"']+)/i;
+  /\*\*((?:[^*]|\*[^*]+\*)+?)\*\*|~~(.+?)~~|\*(?!\s)((?:\*\*[^*]+\*\*|[^*])+?)\*(?!\*)|`([^`]+)`|\{([^{}\s]{2,10})\}(.+?)\{\/\}|\[([^\[\]]+)\]\((https?:\/\/[^\s<>"'()]+)\)|(https?:\/\/[^\s<>"']+)/i;
 
 function Link({ url, children }: { url: string; children: ReactNode }) {
   return (
@@ -40,6 +41,17 @@ function host(url: string): string {
   } catch {
     return url;
   }
+}
+
+/** What a color spans, past colors within it: up to its own "{/}". */
+function upToItsEnd(text: string): string | null {
+  let open = 1;
+  for (const m of text.matchAll(/\{([^{}\s]{1,10})\}/g)) {
+    if (m[1] === "/") open--;
+    else if (colorOf(m[1])) open++;
+    if (!open) return text.slice(0, m.index);
+  }
+  return null;
 }
 
 function inline(text: string, depth = 0): ReactNode {
@@ -60,7 +72,12 @@ function inline(text: string, depth = 0): ReactNode {
     else if (code) out.push(<code>{code}</code>);
     else if (color) {
       const value = colorOf(color);
-      if (value) out.push(<span style={{ color: value }}>{inline(colored, depth + 1)}</span>);
+      if (value) {
+        const open = color.length + 2;
+        const inside = upToItsEnd(rest.slice(m.index + open)) ?? colored;
+        used = open + inside.length + 3;
+        out.push(<span style={{ color: value }}>{inline(inside, depth + 1)}</span>);
+      }
       else {
         // Not a color: plain text, but what follows may still be markup.
         used = 1;
