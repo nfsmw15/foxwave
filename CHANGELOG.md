@@ -2,7 +2,7 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
-## 1.0.0-beta.4 (noch nicht veröffentlicht) · Protokoll 21
+## 1.0.0-beta.4 (1. Januar 2027) · Protokoll 21
 
 - Der Client hängt sich nicht mehr auf, wenn er sich nach einem Verbindungsabbruch neu verbindet
 - Der Server meldet sich beim Beenden ab: Clients merken es sofort statt erst nach 30 Sekunden und verbinden sich neu, sobald er wieder da ist
