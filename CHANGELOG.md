@@ -2,7 +2,7 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
-## 1.0.0-beta.5 (noch nicht veröffentlicht) · Protokoll 22
+## 1.0.0-beta.5 (1. Januar 2027) · Protokoll 22
 
 Client und Server müssen zusammen aktualisiert werden. Vorher den Datenordner des Servers sichern: Ältere Server öffnen die Datenbank danach nicht mehr.
 
