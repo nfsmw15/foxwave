@@ -3,6 +3,7 @@
 
 mod channel_files;
 pub mod config_file;
+pub mod data_dir;
 mod db;
 mod files;
 mod instance;
@@ -423,6 +424,11 @@ impl Server {
     /// Must be called inside a tokio runtime.
     pub fn bind(config: Config) -> anyhow::Result<Self> {
         let existed = config.data_dir.exists();
+        let shown = std::path::absolute(&config.data_dir).unwrap_or_else(|_| config.data_dir.clone());
+        tracing::info!("data directory: {}", shown.display());
+        if !data_dir::in_use(&config.data_dir) {
+            tracing::warn!("no server data there yet, starting a new, empty server");
+        }
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating {}", config.data_dir.display()))?;
         #[cfg(unix)]

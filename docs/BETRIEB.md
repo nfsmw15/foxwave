@@ -26,7 +26,11 @@ Der Dienst läuft unter einem eigenen Benutzer ohne Rechte in einer systemd-Sand
 
 ## Installation unter Windows
 
-`foxwave-server-windows-x86_64.exe` in einen eigenen Ordner legen und dort in der Eingabeaufforderung starten. Die Daten landen im Unterordner `data`. Fragt die Windows-Firewall nach, den Zugriff erlauben. Einen Windows-Dienst gibt es noch nicht, der Server läuft nur, solange das Fenster offen ist.
+`foxwave-server-windows-x86_64.exe` in einen eigenen Ordner legen und dort in der Eingabeaufforderung starten. Die Daten landen im Ordner `data` neben dem Programm; der genaue Pfad steht beim Start im Fenster (`data directory`). Fragt die Windows-Firewall nach, den Zugriff erlauben. Einen Windows-Dienst gibt es noch nicht, der Server läuft nur, solange das Fenster offen ist. Zum Beenden **Strg+C** drücken.
+
+**Zum Aktualisieren** den Server beenden, den ganzen Ordner als Sicherung kopieren und die `.exe` durch die neue ersetzen. Eine Datenbank namens `voicechat.db` wird dabei übernommen. Die Dateien mit `-wal` am Ende gehören zur Datenbank: Immer den ganzen Ordner kopieren, nie nur die `.db`.
+
+Steht beim Start `no server data there yet`, obwohl es schon einen Server gab, sucht er am falschen Ort. Dann beenden und den richtigen Ordner angeben: `foxwave-server-windows-x86_64.exe --data-dir "C:\Pfad\zu\data"`.
 
 ## Erreichbarkeit
 

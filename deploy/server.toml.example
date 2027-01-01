@@ -12,7 +12,8 @@ ip = "::"
 port = 7744
 
 [storage]
-# Zertifikat, Server-Daten, Icons und Dateien.
+# Zertifikat, Server-Daten, Icons und Dateien. Ohne Angabe der Ordner "data"
+# im aktuellen Verzeichnis, unter Windows neben dem Programm.
 # Beim systemd-Dienst ist das /var/lib/foxwave (vom Dienst vorgegeben).
 #data_dir = "data"
 # Wie viele Tage die Daten eines gelöschten virtuellen Servers (Kanäle,

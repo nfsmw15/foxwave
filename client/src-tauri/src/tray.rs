@@ -170,7 +170,7 @@ pub mod sni {
         }
 
         /// Left click.
-        fn activate(&mut self, _x: i32, _y: i32) {
+        fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
             crate::show_main_window(&self.handle);
         }
 
@@ -179,7 +179,7 @@ pub mod sni {
             let item = |label: &str, f: fn(&mut SniTray)| -> ksni::MenuItem<Self> {
                 StandardItem {
                     label: label.into(),
-                    activate: Box::new(f),
+                    activate: Box::new(move |tray, _xdg_token| f(tray)),
                     ..Default::default()
                 }
                 .into()

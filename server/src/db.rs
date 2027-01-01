@@ -31,7 +31,7 @@ use crate::state::KnownClientRecord;
 
 pub const DB_FILE: &str = "foxwave.db";
 /// Its name before the renaming.
-const OLD_DB_FILE: &str = "voicechat.db";
+pub const OLD_DB_FILE: &str = "voicechat.db";
 
 /// Gives the database of older versions its new name.
 pub fn adopt_old_file(data_dir: &Path) -> anyhow::Result<()> {

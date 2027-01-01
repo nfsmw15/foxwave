@@ -2,7 +2,14 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
-## 1.0.0-beta.2 (noch nicht veröffentlicht) · Protokoll 21
+## 1.0.0-beta.3 (noch nicht veröffentlicht) · Protokoll 21
+
+- Server unter Windows: Die Daten liegen jetzt immer im Ordner `data` neben dem Programm, egal von wo es gestartet wird. Liegen sie nur am bisherigen Ort, bleiben sie dort
+- Der Server zeigt beim Start, welchen Datenordner er benutzt, und sagt deutlich, wenn er leer neu anfängt
+- Abhängigkeiten aktualisiert, drei nicht mehr gepflegte oder fehlerhafte Pakete sind weg
+- Anleitung: Server unter Windows aktualisieren und sichern
+
+## 1.0.0-beta.2 (1. Januar 2027) · Protokoll 21
 
 - **Updates:** Foxwave meldet neue Versionen und installiert sie auf Knopfdruck. Die Suche fragt einmal am Tag bei GitHub nach und lässt sich in den Einstellungen abschalten
 - Abhängigkeiten aktualisiert (Sicherheitskorrektur in zbus)

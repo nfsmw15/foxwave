@@ -20,7 +20,8 @@ struct Args {
     /// Address and UDP port to listen on ([::] also accepts IPv4).
     #[arg(long, env = "FOXWAVE_BIND")]
     bind: Option<SocketAddr>,
-    /// Directory for certificate and server data.
+    /// Directory for certificate and server data (default: `data` in the
+    /// current directory, on Windows next to the program).
     #[arg(long, env = "FOXWAVE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "FOXWAVE_NAME")]
@@ -115,7 +116,7 @@ async fn run() -> anyhow::Result<()> {
     });
     let server = Server::bind(Config {
         bind,
-        data_dir: args.data_dir.or(file.storage.data_dir).unwrap_or_else(|| "data".into()),
+        data_dir: args.data_dir.or(file.storage.data_dir).unwrap_or_else(foxwave_server::data_dir::default_dir),
         server_name: args.name.or(new.name).unwrap_or_else(|| "Mein Voice-Server".into()),
         description: args
             .description
