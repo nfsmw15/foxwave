@@ -17,6 +17,8 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
 
   const setProgram = (i: number, change: Partial<Activity["programs"][number]>) =>
     set({ programs: a.programs.map((x, n) => (n === i ? { ...x, ...change } : x)) });
+  const preview = (x: Activity["programs"][number]) =>
+    x.text.trim() && !x.game ? x.text : a.template.split(PLACEHOLDER).join(x.text.trim() || x.program);
   const hide = (game: string) => set({ hidden: [...a.hidden, game] });
   const isHidden = (game: string) => a.hidden.some((h) => h.toLowerCase() === game.toLowerCase());
 
@@ -46,8 +48,9 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
 
       <h3>Eigene Programme</h3>
       <p className="hint">
-        Für Spiele ohne Steam und anderes, zum Beispiel OBS mit „Streamt gerade“. Ohne Text gilt der Text von oben. Laufen
-        mehrere, zählt das oberste, und sie gehen vor Steam-Spielen.
+        Bei „Spiel“ trägst du den Namen ein, der im Text oben für {PLACEHOLDER} steht. Bei „Eigener Text“ steht im Status
+        genau das, was du einträgst, zum Beispiel „Streamt gerade“ für OBS. Laufen mehrere, zählt das oberste, und sie
+        gehen vor Steam-Spielen.
       </p>
       {a.programs.map((x, i) => (
         <div key={i} className="activity-row">
@@ -58,11 +61,20 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
             disabled={!a.enabled}
             onChange={(e) => setProgram(i, { program: e.target.value })}
           />
+          <select
+            value={x.game ? "game" : "text"}
+            aria-label="Art"
+            disabled={!a.enabled}
+            onChange={(e) => setProgram(i, { game: e.target.value === "game" })}
+          >
+            <option value="game">Spiel</option>
+            <option value="text">Eigener Text</option>
+          </select>
           <input
             value={x.text}
             maxLength={80}
-            placeholder={a.template.split(PLACEHOLDER).join(x.program || "…")}
-            aria-label="Text"
+            placeholder={x.game ? "Name des Spiels" : "Text im Status"}
+            aria-label={x.game ? "Name des Spiels" : "Text im Status"}
             disabled={!a.enabled}
             onChange={(e) => setProgram(i, { text: e.target.value })}
           />
@@ -74,6 +86,7 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
           >
             ×
           </button>
+          {x.program.trim() && <span className="hint">Im Status: {preview(x)}</span>}
         </div>
       ))}
       <div className="activity-add">
@@ -81,7 +94,7 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
           value=""
           aria-label="Laufendes Programm hinzufügen"
           disabled={!a.enabled}
-          onChange={(e) => set({ programs: [...a.programs, { program: e.target.value, text: "" }] })}
+          onChange={(e) => set({ programs: [...a.programs, { program: e.target.value, text: "", game: true }] })}
         >
           <option value="">Laufendes Programm hinzufügen …</option>
           {running.programs.map((name) => (
@@ -93,7 +106,7 @@ export function ActivitySection(p: { value: Activity; onChange: (v: Activity) =>
         <button disabled={!a.enabled} onClick={look}>
           Neu suchen
         </button>
-        <button disabled={!a.enabled} onClick={() => set({ programs: [...a.programs, { program: "", text: "" }] })}>
+        <button disabled={!a.enabled} onClick={() => set({ programs: [...a.programs, { program: "", text: "", game: true }] })}>
           Selbst eintragen
         </button>
       </div>

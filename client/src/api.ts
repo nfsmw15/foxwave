@@ -504,8 +504,8 @@ export interface Activity {
   enabled: boolean;
   /** Text for games, "{spiel}" stands for the name. */
   template: string;
-  /** The first running one counts; without a text the template is used. */
-  programs: { program: string; text: string }[];
+  /** The first running one counts. `text` is the whole status, or for a game the name used in the template. */
+  programs: { program: string; text: string; game: boolean }[];
   /** Games that are never shown. */
   hidden: string[];
 }

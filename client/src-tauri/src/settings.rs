@@ -121,8 +121,10 @@ pub struct Activity {
 #[serde(default)]
 pub struct ActivityProgram {
     pub program: String,
-    /// Empty: the template with the program's name.
+    /// The whole status, or with `game` the name for the template
+    /// (empty: the program's own name).
     pub text: String,
+    pub game: bool,
 }
 
 impl Default for Activity {

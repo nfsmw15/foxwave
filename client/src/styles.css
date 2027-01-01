@@ -1708,9 +1708,12 @@ body.dialog-window #root {
 }
 .activity-row {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+  grid-template-columns: minmax(0, 2fr) auto minmax(0, 2fr) auto;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
+}
+.activity-row .hint {
+  grid-column: 1 / -1;
 }
 .activity-add {
   display: flex;

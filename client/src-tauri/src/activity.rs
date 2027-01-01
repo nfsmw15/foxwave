@@ -78,7 +78,11 @@ fn status_text(activity: &Activity, processes: &[Process], game: Option<&str>) -
         let wanted = program_name(&p.program);
         let runs = !wanted.is_empty()
             && processes.iter().flat_map(|p| &p.names).any(|n| n.to_lowercase() == wanted.to_lowercase());
-        runs.then(|| if p.text.trim().is_empty() { fill(wanted) } else { p.text.clone() })
+        runs.then(|| match p.text.trim() {
+            "" => fill(wanted),
+            name if p.game => fill(name),
+            text => text.to_string(),
+        })
     });
     let text = program.or_else(|| {
         let game = game?;
@@ -346,8 +350,9 @@ mod tests {
     fn own_programs_before_games_and_hidden_games() {
         let mut a = Activity {
             programs: vec![
-                ActivityProgram { program: "obs64.exe".into(), text: "Streamt gerade".into() },
-                ActivityProgram { program: "Minecraft".into(), text: String::new() },
+                ActivityProgram { program: "obs64.exe".into(), text: "Streamt gerade".into(), game: false },
+                ActivityProgram { program: "Minecraft".into(), text: String::new(), game: true },
+                ActivityProgram { program: "WizardGraphicalClient.exe".into(), text: "Wizard101".into(), game: true },
                 ActivityProgram::default(),
             ],
             hidden: vec!["peinlich ".into()],
@@ -357,6 +362,7 @@ mod tests {
         assert_eq!(status_text(&a, &running(&["bash"]), Some("Portal")).as_deref(), Some("Spielt Portal"));
         assert_eq!(status_text(&a, &running(&["OBS64"]), Some("Portal")).as_deref(), Some("Streamt gerade"));
         assert_eq!(status_text(&a, &running(&["minecraft"]), None).as_deref(), Some("Spielt Minecraft"));
+        assert_eq!(status_text(&a, &running(&["WizardGraphicalClient"]), None).as_deref(), Some("Spielt Wizard101"));
         assert_eq!(status_text(&a, &[], Some("Peinlich")), None);
         a.template = "  ".into();
         assert_eq!(status_text(&a, &[], Some("Portal")), None);
