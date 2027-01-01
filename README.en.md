@@ -3,7 +3,7 @@
 <p align="center">Free voice and text chat for your own server.</p>
 <p align="center"><a href="README.md">Deutsch</a> · <b>English</b></p>
 
-Foxwave is for friends, clubs and teams who want to talk without depending on someone else's service. You run the server, everyone else connects with the client. If you know TeamSpeak, you will feel at home.
+Foxwave is for friends, clubs and teams who want to talk without depending on someone else's service. You run the server, everyone else connects with the client.
 
 ![The Foxwave client with channels, users and chat](docs/bilder/client.png)
 
@@ -65,5 +65,3 @@ The client only connects to the servers you choose. Please report vulnerabilitie
 ## License
 
 [GNU AGPL 3.0](LICENSE). You may use, change and share Foxwave. If you distribute a modified version or offer it to others over a network, you must publish its source code too. Licenses of the libraries used: [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
-
-Foxwave is an independent project and not affiliated with TeamSpeak.
