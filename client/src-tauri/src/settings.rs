@@ -78,6 +78,8 @@ pub struct Settings {
     pub default_identity: String,
     /// While connected, a favorite opens in a new tab (else it replaces the current server).
     pub favorites_new_tab: bool,
+    /// Ask GitHub once a day whether there is a new version.
+    pub check_updates: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +137,7 @@ impl Default for Settings {
             desktop_notifications: true,
             default_identity: "standard".into(),
             favorites_new_tab: true,
+            check_updates: true,
         }
     }
 }

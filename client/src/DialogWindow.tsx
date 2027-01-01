@@ -39,6 +39,7 @@ import { ChannelMembers } from "./ChannelMembers";
 import { InstanceDialog } from "./Instance";
 import { InviteDialog } from "./Invite";
 import { FilesDialog } from "./Files";
+import { UpdateDialog } from "./Updates";
 import { avatarArrived, iconArrived, iconUploaded } from "./icons";
 import { applyAppearance } from "./appearance";
 
@@ -229,6 +230,8 @@ export function DialogWindow({ kind, params }: { kind: WindowKind; params: Recor
             server={snap.connected ? { name: snap.server_name, version: snap.server_version } : null}
           />
         );
+      case "update":
+        return <UpdateDialog connected={snap.connected} onClose={close} />;
       case "channel": {
         const editId = typeof params.edit === "number" ? params.edit : null;
         const parent = typeof params.parent === "number" ? params.parent : null;

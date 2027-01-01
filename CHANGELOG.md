@@ -4,6 +4,9 @@ Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client
 
 ## 1.0.0-beta.2 (noch nicht veröffentlicht) · Protokoll 21
 
+- **Updates:** Foxwave meldet neue Versionen und installiert sie auf Knopfdruck. Die Suche fragt einmal am Tag bei GitHub nach und lässt sich in den Einstellungen abschalten
+- Abhängigkeiten aktualisiert (Sicherheitskorrektur in zbus)
+- Betreiber sehen im Client, wenn auf ihrem Server eine alte Version läuft
 - Neues Logo: ein Fuchs mit Funkwellen, als Programmsymbol, neben der Uhr und unter „Über Foxwave“
 - Symbol neben der Uhr: grau ohne Verbindung; der Punkt für neue Nachrichten ist jetzt blau statt orange
 - Pakete enthalten eine Beschreibung

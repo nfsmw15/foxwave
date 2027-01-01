@@ -51,8 +51,11 @@ Die End-to-End-Tests in `server/tests` starten einen echten Server und verbinden
 ## Veröffentlichen
 
 1. Version in `Cargo.toml`, `client/package.json` und `client/src-tauri/tauri.conf.json` erhöhen und das [Änderungsprotokoll](../CHANGELOG.md) ergänzen.
-2. Tag `v<Version>` pushen. GitHub baut die Pakete für Linux und Windows und legt einen Release-Entwurf mit Prüfsummen an.
-3. Entwurf prüfen und veröffentlichen.
+2. Im Änderungsprotokoll „noch nicht veröffentlicht“ durch das Datum ersetzen. Der Abschnitt erscheint auch im Updater des Clients.
+3. Tag `v<Version>` pushen. GitHub baut die Pakete für Linux und Windows, signiert sie und legt einen Release-Entwurf mit Prüfsummen und `latest.json` an.
+4. Entwurf prüfen und veröffentlichen, **nicht** als „Pre-release“: Solche übergeht der Updater. Ab jetzt bieten alle Clients die neue Version an.
+
+Der Updater liest `latest.json` aus dem neuesten Release. Signiert wird mit dem Schlüssel aus den Secrets `TAURI_SIGNING_PRIVATE_KEY` und `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; der öffentliche Teil steht in `tauri.conf.json`. Ohne den privaten Schlüssel nimmt kein installierter Client mehr Updates an.
 
 Ändert sich das Protokoll, `PROTOCOL_VERSION` in `shared/protocol` erhöhen: Client und Server müssen dieselbe Protokollversion haben.
 

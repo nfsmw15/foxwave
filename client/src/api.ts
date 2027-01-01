@@ -474,6 +474,7 @@ export interface Settings {
   default_identity: string;
   /** While connected, favorites open in a new tab (else they replace the current server). */
   favorites_new_tab: boolean;
+  check_updates: boolean;
 }
 
 export interface IdentityView {
@@ -491,6 +492,7 @@ export type WindowKind =
   | "license"
   | "thirdparty"
   | "about"
+  | "update"
   | "channel"
   | "server"
   | "groups"
@@ -663,6 +665,19 @@ export const FINGERPRINT_MISMATCH = "FINGERPRINT_MISMATCH:";
 /** First contact: the server's fingerprint, for the user to confirm. */
 export const NEW_SERVER = "NEW_SERVER:";
 
+export interface UpdateStatus {
+  current: string;
+  /** Newest published version, once a check succeeded. */
+  latest: string | null;
+  available: boolean;
+  notes: string;
+  /** This installation can replace itself. */
+  installable: boolean;
+  phase: "idle" | "checking" | "downloading" | "installing";
+  progress: number | null;
+  error: string | null;
+}
+
 export const api = {
   bootstrap: () => invoke<{ settings: Settings; uid: string; snapshot: Snapshot; tabs: TabsEvent }>("bootstrap"),
   newTab: () => invoke<number>("new_tab"),
@@ -732,6 +747,9 @@ export const api = {
   openLink: (url: string) => invoke<void>("open_link", { url }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   quit: () => invoke<void>("quit_app"),
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateCheck: () => invoke<void>("update_check"),
+  updateInstall: () => invoke<void>("update_install"),
   /** Opens a dialog in its own window; `params` travels in the window's URL. */
   openWindow: (kind: WindowKind, params?: unknown) =>
     invoke<void>("open_window", {

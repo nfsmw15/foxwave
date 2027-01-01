@@ -18,6 +18,7 @@ Foxwave ist für alle, die mit Freunden, im Verein oder im Team reden wollen, oh
 - **Rechte:** Server- und Kanalgruppen, Kicks, Banns, Einladungslinks
 - **Mehrere Server:** in Tabs gleichzeitig verbunden; ein Server kann außerdem mehrere virtuelle Server beherbergen
 - **Verwaltung im Client:** Einstellungen, Gruppen und Nutzer ohne Konfigurationsdateien
+- **Updates:** Foxwave meldet neue Versionen und installiert sie auf Knopfdruck, jedes Paket ist signiert
 - **Kein Konto:** keine E-Mail-Adresse, keine Werbung, keine Auswertung deines Verhaltens
 
 ## Installieren
@@ -29,7 +30,7 @@ Alle Dateien gibt es unter [Releases](https://github.com/nfsmw15/foxwave/release
 | **Linux** (64 Bit) | `.deb` für Ubuntu ab 22.04, Linux Mint ab 21, Debian ab 12 | `foxwave-server-linux-x86_64.tar.gz` |
 | **Windows** (64 Bit) | `…-setup.exe` | `foxwave-server-windows-x86_64.exe` |
 
-Die Windows-Dateien sind noch nicht signiert, deshalb warnt Windows beim Start vor einem unbekannten Herausgeber. Ob eine Datei unverändert ist, zeigt der Vergleich mit `SHA256SUMS.txt` im selben Release ([so geht es](docs/CODE-SIGNING.md)).
+Die Windows-Dateien haben noch kein Zertifikat, das Windows kennt, deshalb warnt Windows beim Start vor einem unbekannten Herausgeber. Ob eine Datei unverändert ist, zeigt der Vergleich mit `SHA256SUMS.txt` im selben Release ([so geht es](docs/CODE-SIGNING.md)).
 
 ## Mit einem Server verbinden
 
@@ -56,7 +57,7 @@ Der zweite Schlüssel (`privilege key`) macht jemanden zum Admin des Servers, oh
 
 Die Verbindung zwischen Client und Server ist immer verschlüsselt (TLS 1.3). Eine **Ende-zu-Ende-Verschlüsselung gibt es nicht**: Wer den Server betreibt, könnte technisch mithören und Nachrichten lesen. Nutze also Server, deren Betreiber du vertraust.
 
-Der Client verbindet sich nur mit den Servern, die du auswählst. Was ein Server speichert, steht unter [Server betreiben](docs/BETRIEB.md#was-der-server-über-nutzer-speichert). Sicherheitslücken bitte [vertraulich melden](SECURITY.md).
+Der Client verbindet sich nur mit den Servern, die du auswählst. Einmal am Tag fragt er außerdem bei GitHub nach einer neuen Version; das lässt sich in den Einstellungen abschalten. Was ein Server speichert, steht unter [Server betreiben](docs/BETRIEB.md#was-der-server-über-nutzer-speichert). Sicherheitslücken bitte [vertraulich melden](SECURITY.md).
 
 ## Mehr
 

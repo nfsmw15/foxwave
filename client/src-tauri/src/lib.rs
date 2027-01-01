@@ -7,6 +7,8 @@ mod identities;
 mod migrate;
 mod settings;
 mod tray;
+#[cfg(desktop)]
+mod updates;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -548,6 +550,8 @@ pub struct App {
     transfers: files::Transfers,
     /// Uploads and downloads of channel files.
     file_queue: channel_files::Queue,
+    #[cfg(desktop)]
+    updates: updates::Updates,
 }
 
 /// What's needed to reconnect after the connection drops.
@@ -683,6 +687,8 @@ impl App {
             hotkeys: Mutex::new(HashMap::new()),
             transfers: files::Transfers::default(),
             file_queue: channel_files::Queue::default(),
+            #[cfg(desktop)]
+            updates: updates::Updates::default(),
         })
     }
 
@@ -2304,6 +2310,7 @@ const WINDOWS: &[(&str, &str, f64, f64, bool)] = &[
     ("license", "Lizenz", 720.0, 720.0, false),
     ("thirdparty", "Drittanbieter-Lizenzen", 760.0, 720.0, false),
     ("about", "Über Foxwave", 460.0, 320.0, false),
+    ("update", "Updates", 520.0, 460.0, false),
     ("channel", "Kanal", 560.0, 720.0, true),
     ("server", "Server bearbeiten", 600.0, 760.0, true),
     ("groups", "Gruppen & Rechte", 1060.0, 680.0, true),
@@ -2487,6 +2494,7 @@ pub fn run() {
                 })
                 .build(),
         );
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
     builder
         .plugin(tauri_plugin_opener::init())
@@ -2540,6 +2548,8 @@ pub fn run() {
                     Err(e) => tracing::warn!("tray icon unavailable: {e}"),
                 }
             }
+            #[cfg(desktop)]
+            tauri::async_runtime::spawn(updates::run(app.clone()));
             tauri::async_runtime::spawn(app.ticker());
             Ok(())
         })
@@ -2629,7 +2639,13 @@ pub fn run() {
             set_local_mute,
             open_link,
             copy_text,
-            audio_preview
+            audio_preview,
+            #[cfg(desktop)]
+            updates::update_status,
+            #[cfg(desktop)]
+            updates::update_check,
+            #[cfg(desktop)]
+            updates::update_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

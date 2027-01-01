@@ -18,6 +18,7 @@ Foxwave is for friends, clubs and teams who want to talk without depending on so
 - **Permissions:** server and channel groups, kicks, bans, invite links
 - **Several servers:** connected at the same time in tabs; one server can also host several virtual servers
 - **Managed from the client:** settings, groups and users without editing configuration files
+- **Updates:** Foxwave announces new versions and installs them at the push of a button, every package is signed
 - **No account:** no email address, no ads, no tracking
 
 ## Installation
@@ -29,7 +30,7 @@ All files are on the [releases page](https://github.com/nfsmw15/foxwave/releases
 | **Linux** (64-bit) | `.deb` for Ubuntu 22.04+, Linux Mint 21+, Debian 12+ | `foxwave-server-linux-x86_64.tar.gz` |
 | **Windows** (64-bit) | `…-setup.exe` | `foxwave-server-windows-x86_64.exe` |
 
-The Windows files are not signed yet, so Windows warns about an unknown publisher. To check that a file is unaltered, compare it with `SHA256SUMS.txt` in the same release ([details](docs/CODE-SIGNING.md)).
+The Windows files do not have a code signing certificate yet, so Windows warns about an unknown publisher. To check that a file is unaltered, compare it with `SHA256SUMS.txt` in the same release ([details](docs/CODE-SIGNING.md)).
 
 ## Connecting to a server
 
@@ -56,7 +57,7 @@ The second key (`privilege key`) makes someone admin of the server without handi
 
 The connection between client and server is always encrypted (TLS 1.3). There is **no end-to-end encryption**: whoever runs the server could technically listen in and read messages. Use servers whose operators you trust.
 
-The client only connects to the servers you choose. Please report vulnerabilities [privately](SECURITY.md).
+The client only connects to the servers you choose. Once a day it also asks GitHub for a new version; you can turn this off in the settings. Please report vulnerabilities [privately](SECURITY.md).
 
 ## More
 

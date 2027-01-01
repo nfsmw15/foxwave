@@ -18,6 +18,7 @@ import {
   type Snapshot,
   type WindowKind,
 } from "./api";
+import { UpdateBar, useUpdateStatus } from "./Updates";
 import { ChannelTree, type DropZone } from "./ChannelTree";
 import { Chat, chatKey, mentions, type ChatLine } from "./Chat";
 import { ConnectDialog } from "./ConnectDialog";
@@ -150,6 +151,7 @@ export default function App() {
   const [dialog, setDialog] = useState<Dialog>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const updateStatus = useUpdateStatus();
   const [selectedChannel, setSelectedChannel] = useState<number | null>(null);
   /** Loaded images by server address, then file id: one server can't supply another's pictures. */
   const [images, setImages] = useState<Record<string, Record<string, string | null>>>({});
@@ -824,6 +826,7 @@ export default function App() {
         { label: "Lizenz (AGPL-3.0) …", action: () => openWindow("license") },
         { label: "Drittanbieter-Lizenzen …", action: () => openWindow("thirdparty") },
         { separator: true },
+        { label: "Nach Updates suchen …", action: () => openWindow("update") },
         { label: "Über Foxwave …", action: () => openWindow("about") },
       ],
     },
@@ -966,6 +969,14 @@ export default function App() {
         </section>
       </main>
 
+      <UpdateBar
+        status={updateStatus}
+        server={
+          snap.connected && snap.instance_admin
+            ? { address: snap.address, name: snap.server_name, version: snap.server_version }
+            : null
+        }
+      />
       <footer className="statusbar">
         <span className={snap.connected ? "dot online" : connection.state === "reconnecting" ? "dot waiting" : "dot"} />
         {connection.state === "reconnecting" && !snap.connected ? (

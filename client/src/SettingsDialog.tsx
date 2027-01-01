@@ -383,6 +383,14 @@ export function SettingsDialog(p: {
                 />
                 Favoriten in einem neuen Tab öffnen (sonst ersetzen sie den Server im aktuellen Tab)
               </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={s.check_updates}
+                  onChange={(e) => set("check_updates", e.target.checked)}
+                />
+                Täglich nach Updates suchen (fragt bei GitHub nach, dabei wird deine IP-Adresse übertragen)
+              </label>
             </>
           )}
         </div>
