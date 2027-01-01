@@ -13,6 +13,7 @@ Passt zu Clients und Servern ab beta.5, es muss nicht alles gleichzeitig aktuali
 - „Über mich“ im Profil hat denselben Editor wie die Kanalbeschreibung, mit Farben, Listen und Links
 - Wer bannen darf, sieht im Infobereich eines Nutzers, ob er über IPv4 oder IPv6 verbunden ist, samt Adresse
 - Im Fenster „Mit Server verbinden“ verbindet ein Doppelklick auf einen gespeicherten Server sofort
+- Trenner können nicht mehr temporär sein. Wer nur temporäre Kanäle erstellen darf, bekommt die Auswahl „Trenner“ nicht mehr angezeigt
 - IPv6-Adressen in eckigen Klammern gehen auch ohne Port
 
 ## 1.0.0-beta.5 (1. Januar 2027) · Protokoll 22

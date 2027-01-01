@@ -27,6 +27,8 @@ use crate::persist::{
 
 const LIFETIME_BELOW: &str = "Ein Kanal kann nicht länger bestehen als sein Oberkanal";
 
+const TEMPORARY_SPACER: &str = "Trenner können nicht temporär sein";
+
 /// Uploaded icons kept at most (each up to MAX_ICON_BYTES).
 const MAX_STORED_ICONS: usize = 256;
 /// Icon downloads per client: sustained rate and burst.
@@ -1770,6 +1772,9 @@ impl State {
         let Some(name) = clean_name(&name, MAX_CHANNEL_NAME_LEN) else {
             return deny(ErrorCode::InvalidRequest, "Ungültiger Kanalname");
         };
+        if lifetime == ChannelLifetime::Temporary && parse_spacer(&name).is_some() {
+            return deny(ErrorCode::InvalidRequest, TEMPORARY_SPACER);
+        }
         if !valid_topic(&topic) {
             return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
         }
@@ -1966,6 +1971,12 @@ impl State {
             }
             None => None,
         };
+        if (name.is_some() || lifetime.is_some())
+            && lifetime.unwrap_or(current) == ChannelLifetime::Temporary
+            && parse_spacer(name.as_deref().unwrap_or(&self.db.channels[&channel].name)).is_some()
+        {
+            return deny(ErrorCode::InvalidRequest, TEMPORARY_SPACER);
+        }
         if topic.as_deref().is_some_and(|t| !valid_topic(t)) {
             return deny(ErrorCode::InvalidRequest, "Ungültiges Thema");
         }

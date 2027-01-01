@@ -191,6 +191,10 @@ export function ChannelDialog(p: {
   const [codec, setCodec] = useState<Codec>(p.edit?.codec ?? DEFAULT_CODEC);
   const [icon, setIcon] = useState<Icon>(p.edit?.icon ?? "Default");
 
+  // A temporary spacer would vanish as soon as nobody sits in it.
+  const lastingKind = p.lifetimes.find((l) => l !== "Temporary");
+  const lifetimes = isSpacer ? p.lifetimes.filter((l) => l !== "Temporary") : p.lifetimes;
+
   const valid = isSpacer || !!name.trim();
   const submit = () => {
     if (!valid) return;
@@ -241,7 +245,7 @@ export function ChannelDialog(p: {
 
   return (
     <Modal title={title} onClose={p.onClose}>
-      <div className="radios">
+      {(lastingKind || existingSpacer) && <div className="radios">
         <label className="check">
           <input
             type="radio"
@@ -259,12 +263,13 @@ export function ChannelDialog(p: {
             checked={isSpacer}
             onChange={() => {
               setIsSpacer(true);
+              if (lifetime === "Temporary" && lastingKind) setLifetime(lastingKind);
               if (!spacerText) setSpacerText(name);
             }}
           />
           Trenner (Zwischenüberschrift oder Linie im Kanalbaum)
         </label>
-      </div>
+      </div>}
       {isSpacer ? (
         <>
           <label>
@@ -312,11 +317,11 @@ export function ChannelDialog(p: {
           <input autoFocus maxLength={64} value={name} onChange={(e) => setName(e.target.value)} />
         </label>
       )}
-      {p.lifetimes.length > 1 && (
+      {lifetimes.length > 1 && (
         <label>
           Bestehen
           <select value={lifetime} onChange={(e) => setLifetime(e.target.value as ChannelLifetime)}>
-            {LIFETIMES.filter(([l]) => p.lifetimes.includes(l)).map(([l, label]) => (
+            {LIFETIMES.filter(([l]) => lifetimes.includes(l)).map(([l, label]) => (
               <option key={l} value={l}>
                 {label}
               </option>

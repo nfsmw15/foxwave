@@ -3588,3 +3588,59 @@ async fn temporary_subchannels_need_their_own_right() {
     user.session.send(create_msg("Oben", None, ChannelLifetime::Temporary)).unwrap();
     expect_msg(&mut user.events, |m| matches!(m, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. })).await;
 }
+
+#[tokio::test]
+async fn spacers_cannot_be_temporary() {
+    let server = start_server().await;
+    let mut admin = join_admin(&server, "admin", &test_identity()).await;
+    let mut user = join(&server, "user").await;
+    let create = |name: &str, lifetime| ClientMsg::CreateChannel {
+        parent: None,
+        name: name.into(),
+        topic: String::new(),
+        password: None,
+        codec: Codec::DEFAULT,
+        icon: Icon::Default,
+        needed_talk_power: 0,
+        access: ChannelAccess::default(),
+        lifetime,
+        style: Default::default(),
+    };
+    let edit = |channel, name: Option<&str>, lifetime| ClientMsg::EditChannel {
+        channel,
+        name: name.map(Into::into),
+        topic: None,
+        password: None,
+        codec: None,
+        icon: None,
+        needed_talk_power: None,
+        access: None,
+        lifetime,
+        style: None,
+    };
+    let refused = |m: &ServerMsg| matches!(m, ServerMsg::Error { code: ErrorCode::InvalidRequest, message } if message.contains("Trenner"));
+
+    user.session.send(create("[cspacer]Meins", ChannelLifetime::Temporary)).unwrap();
+    expect_msg(&mut user.events, refused).await;
+    // Nor by renaming an own channel afterwards.
+    user.session.send(create("Meins", ChannelLifetime::Temporary)).unwrap();
+    let ServerMsg::ChannelCreated(own) =
+        expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == "Meins")).await
+    else {
+        unreachable!()
+    };
+    user.session.send(edit(own.id, Some("[cspacer]Meins"), None)).unwrap();
+    expect_msg(&mut user.events, refused).await;
+    user.session.send(edit(own.id, Some("Deins"), None)).unwrap();
+    expect_msg(&mut user.events, |m| matches!(m, ServerMsg::ChannelUpdated(c) if c.name == "Deins")).await;
+
+    // Lasting ones stay possible, but don't become temporary.
+    admin.session.send(create("[cspacer]Bau", ChannelLifetime::Permanent)).unwrap();
+    let ServerMsg::ChannelCreated(spacer) =
+        expect_msg(&mut admin.events, |m| matches!(m, ServerMsg::ChannelCreated(c) if c.name == "[cspacer]Bau")).await
+    else {
+        unreachable!()
+    };
+    admin.session.send(edit(spacer.id, None, Some(ChannelLifetime::Temporary))).unwrap();
+    expect_msg(&mut admin.events, refused).await;
+}
