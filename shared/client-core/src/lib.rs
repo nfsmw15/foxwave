@@ -588,13 +588,7 @@ async fn dial_one(addr: SocketAddr, pinned: Option<&str>) -> Result<Dialed, Conn
 /// between IPv6 and IPv4.
 async fn resolve(address: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let address = address.trim();
-    let with_port = if address.parse::<SocketAddr>().is_ok() || has_port(address) {
-        address.to_string()
-    } else if address.contains(':') {
-        format!("[{address}]:{DEFAULT_PORT}")
-    } else {
-        format!("{address}:{DEFAULT_PORT}")
-    };
+    let with_port = with_port(address);
     let found = tokio::net::lookup_host(&with_port)
         .await
         .with_context(|| format!("Adresse {address} nicht gefunden"))?;
@@ -619,6 +613,17 @@ fn alternate(found: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
     out.truncate(MAX_ADDRESSES);
     out
+}
+
+/// Adds the default port if there is none: `host`, `1.2.3.4`, `::1` or `[::1]`.
+fn with_port(address: &str) -> String {
+    if address.parse::<SocketAddr>().is_ok() || has_port(address) {
+        address.to_string()
+    } else if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{DEFAULT_PORT}")
+    } else {
+        format!("{address}:{DEFAULT_PORT}")
+    }
 }
 
 /// `host:port` or `[v6]:port`, but not a bare IPv6 address.
@@ -766,7 +771,21 @@ mod link_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_vserver, version_message, PROTOCOL_VERSION};
+    use super::{split_vserver, version_message, with_port, PROTOCOL_VERSION};
+
+    #[test]
+    fn default_port_is_added_to_every_kind_of_address() {
+        for (given, full) in [
+            ("example.org", "example.org:7744"),
+            ("example.org:1", "example.org:1"),
+            ("10.0.0.1", "10.0.0.1:7744"),
+            ("::1", "[::1]:7744"),
+            ("[::1]", "[::1]:7744"),
+            ("[::1]:1", "[::1]:1"),
+        ] {
+            assert_eq!(with_port(given), full);
+        }
+    }
 
     #[test]
     fn version_mismatch_names_the_side_to_update() {

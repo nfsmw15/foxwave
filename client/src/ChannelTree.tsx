@@ -14,6 +14,8 @@ interface Props {
   onChannelMenu: (ch: ChannelInfo, x: number, y: number) => void;
   onClientMenu: (c: ClientInfo, x: number, y: number) => void;
   onServerMenu: (x: number, y: number) => void;
+  /** Right click on the free space around the channels. */
+  onEmptyMenu: (x: number, y: number) => void;
   onMove: (c: ClientInfo, ch: ChannelInfo) => void;
   groupName: (id: number) => string;
   /** uids muted locally by us */
@@ -198,7 +200,14 @@ export function ChannelTree(p: Props) {
   };
 
   return (
-    <div className="tree">
+    <div
+      className="tree"
+      onContextMenu={(e) => {
+        // Rows have their own menus and stop the event.
+        e.preventDefault();
+        p.onEmptyMenu(e.clientX, e.clientY);
+      }}
+    >
       <div
         className={`row server${drop?.id === "server" ? " drop-into" : ""}${p.selected?.kind === "server" ? " selected" : ""}`}
         onClick={() => p.onSelect({ kind: "server" })}

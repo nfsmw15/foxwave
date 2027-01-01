@@ -200,6 +200,11 @@ input[type="range"] {
   padding: 24px;
   text-align: center;
 }
+/* Fills the pane and always leaves free space below for a right click. */
+.tree {
+  min-height: 100%;
+  padding-bottom: 48px;
+}
 .tree ul {
   list-style: none;
   margin: 0;

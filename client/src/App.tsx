@@ -630,17 +630,20 @@ export default function App() {
     });
 
   /** What may be done with the server; shared by its context menu and the menu bar. */
-  const serverItems = (): MenuItem[] => {
+  const serverItems = (createFirst = false): MenuItem[] => {
     const items: MenuItem[] = [{ label: "Einladen …", action: openInvite }];
+    const create: MenuItem[] =
+      snap.perms.create_channel || snap.perms.create_temporary_channel
+        ? [{ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) }]
+        : [];
+    if (createFirst && create.length) items.unshift(...create, { separator: true });
     if (snap.instance_admin)
       items.push({
         label: "Instanz verwalten …",
         action: () => openWindow("instance"),
       });
     if (snap.perms.edit_server) items.push({ label: "Server bearbeiten …", action: openServerSettings });
-    if (snap.perms.create_channel || snap.perms.create_temporary_channel) {
-      items.push({ label: "Kanal erstellen …", action: () => openWindow("channel", { parent: null }) });
-    }
+    if (!createFirst) items.push(...create);
     // Also for channel admins: they see the rights of their channels there.
     const channelRights = Object.values(snap.channel_perms ?? {}).some((x) => x.assign_channel_groups);
     if (snap.perms.manage_groups || snap.perms.assign_groups || channelRights)
@@ -652,8 +655,9 @@ export default function App() {
     return items;
   };
 
-  const serverMenu = (x: number, y: number) => {
-    const items = serverItems();
+  /** On the free space below the channels creating one comes first. */
+  const serverMenu = (x: number, y: number, createFirst = false) => {
+    const items = serverItems(createFirst);
     if (!snap.instance_admin) items.push({ separator: true }, { label: "Instanz-Schlüssel einlösen …", action: redeemInstanceKey });
     setMenu({ x, y, items });
   };
@@ -969,6 +973,7 @@ export default function App() {
               onChannelMenu={channelMenu}
               onClientMenu={clientMenu}
               onServerMenu={serverMenu}
+              onEmptyMenu={(x, y) => serverMenu(x, y, true)}
               onMove={moveClient}
               groupName={groupName}
               localMutes={settings?.local_mutes ?? []}
