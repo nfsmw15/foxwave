@@ -2,6 +2,7 @@
 import { useEffect, useState, type DragEvent } from "react";
 import { api, type IdentityView } from "./api";
 import type { Bookmark, ChannelInfo, Settings } from "./api";
+import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { Modal } from "./Dialogs";
 
 /** "Parent/Child" path of a channel, used to find it again on every server start. */
@@ -53,6 +54,25 @@ export function FavoritesDialog(p: {
   const [selection, setSelection] = useState<Selection>(list.length ? { kind: "bookmark", index: 0 } : null);
   const [dragged, setDragged] = useState<Dragged | null>(null);
   const [hint, setHint] = useState<{ key: string; where: "before" | "after" | "into" } | null>(null);
+  /** Context menu of the favorite at `index`. */
+  const [menu, setMenu] = useState<{ x: number; y: number; index: number } | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // Only the menu closes, not the whole window.
+      e.stopPropagation();
+      e.preventDefault();
+      close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [menu]);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [identities, setIdentities] = useState<IdentityView[]>([]);
   useEffect(() => {
@@ -114,6 +134,23 @@ export function FavoritesDialog(p: {
     setList(next);
     setSelection({ kind: "bookmark", index: at });
   };
+  /** Entries to move the favorite at `index` into a folder or out of it. */
+  const moveItems = (index: number): MenuItem[] => {
+    const now = folderOf(list[index]);
+    const move = (folder: string | null) => () => {
+      if (folder === now) return;
+      const rest = list.filter((_, i) => i !== index);
+      setList([...rest, { ...list[index], folder }]);
+      setSelection({ kind: "bookmark", index: rest.length });
+    };
+    if (!folders.length) return [{ label: "Noch keine Ordner vorhanden", disabled: true, action: () => {} }];
+    return [
+      { header: "In Ordner verschieben" },
+      ...folders.map((f) => ({ label: f, checked: f === now, action: move(f) })),
+      { separator: true },
+      { label: "Ohne Ordner", checked: now === null, action: move(null) },
+    ];
+  };
   const dropFolder = (target: string, where: "before" | "after") => {
     if (dragged?.kind !== "folder" || dragged.name === target) return;
     const rest = folders.filter((f) => f !== dragged.name);
@@ -139,6 +176,11 @@ export function FavoritesDialog(p: {
           hint?.key === `b${i}` ? ` drop-${hint.where}` : ""
         }`}
         onClick={() => setSelection({ kind: "bookmark", index: i })}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setSelection({ kind: "bookmark", index: i });
+          setMenu({ x: e.clientX, y: e.clientY, index: i });
+        }}
         onDragStart={(e) => {
           startDrag(e);
           setDragged({ kind: "bookmark", index: i });
@@ -236,7 +278,7 @@ export function FavoritesDialog(p: {
               −
             </button>
           </div>
-          <p className="hint">Zum Sortieren oder in einen Ordner ziehen. Doppelklick auf einen Ordner klappt ihn zu.</p>
+          <p className="hint">Zum Sortieren oder in einen Ordner ziehen (oder Rechtsklick). Doppelklick auf einen Ordner klappt ihn zu.</p>
         </div>
         {selection?.kind === "folder" ? (
           <div className="group-editor">
@@ -251,7 +293,7 @@ export function FavoritesDialog(p: {
               />
             </label>
             <p className="hint">
-              Favoriten kommen in den Ordner, indem du sie links darauf ziehst oder beim Favoriten unter „Ordner“ auswählst.
+              Favoriten kommen in den Ordner, indem du sie links darauf ziehst oder per Rechtsklick auf den Favoriten verschiebst.
             </p>
             <p className="hint">Beim Entfernen eines Ordners bleiben seine Favoriten erhalten.</p>
           </div>
@@ -269,19 +311,6 @@ export function FavoritesDialog(p: {
                 onChange={(e) => update({ address: e.target.value })}
               />
             </label>
-            {folders.length > 0 && (
-              <label>
-                Ordner
-                <select value={folderOf(current) ?? ""} onChange={(e) => update({ folder: e.target.value || null })}>
-                  <option value="">(ohne Ordner)</option>
-                  {folders.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
             <div className="grid">
               <label>
                 Nickname
@@ -340,6 +369,7 @@ export function FavoritesDialog(p: {
           <p className="hint">Noch keine Favoriten. Mit „+ Favorit“ hinzufügen.</p>
         )}
       </div>
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={moveItems(menu.index)} onClose={() => setMenu(null)} />}
       <div className="actions">
         <span className="grow" />
         <button onClick={p.onClose}>Abbrechen</button>

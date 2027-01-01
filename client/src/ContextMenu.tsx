@@ -49,9 +49,9 @@ export function MenuEntries(p: { items: MenuItem[]; onClose: () => void }) {
 export function ContextMenu(p: { x: number; y: number; items: MenuItem[]; onClose: () => void }) {
   // Keep the menu inside the window.
   const x = Math.min(p.x, window.innerWidth - 250);
-  const y = Math.min(p.y, window.innerHeight - p.items.length * 32 - 12);
+  const y = Math.max(4, Math.min(p.y, window.innerHeight - p.items.length * 32 - 12));
   return (
-    <ul className="menu" role="menu" style={{ left: x, top: y }} onClick={(e) => e.stopPropagation()}>
+    <ul className="menu" role="menu" style={{ left: x, top: y, maxHeight: window.innerHeight - y - 4, overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
       <MenuEntries items={p.items} onClose={p.onClose} />
     </ul>
   );
