@@ -8,6 +8,7 @@ Passt zu Clients und Servern ab beta.5, es muss nicht alles gleichzeitig aktuali
 
 - Rechtsklick auf die freie Fläche unter den Kanälen öffnet das Server-Menü, „Kanal erstellen …“ steht dort ganz oben
 - **Neues Recht „Temporäre Unterkanäle erstellen“.** Wer nur temporäre Kanäle erstellen darf, kann das jetzt ganz oben und im eigenen Kanal, aber nicht mehr in jedem fremden. Freigeben lässt es sich je Gruppe oder in einzelnen Kanälen. Dafür muss der Server aktualisiert werden, Clients ab beta.5 passen weiter dazu
+- **Status aus Spielen und Programmen** (Einstellungen → Spielstatus, ab Werk aus): Steam-Spiele erkennt Foxwave von selbst, andere Programme lassen sich mit eigenem Text eintragen. Läuft nichts mehr, steht dort wieder der eigene Status. Gesucht wird nur auf dem eigenen Computer
 - Infobereich: schlichte Symbole statt großer Knöpfe. Die Kanalbeschreibung lässt sich auch per Rechtsklick auf den Kanal öffnen
 - „Über mich“ im Profil hat denselben Editor wie die Kanalbeschreibung, mit Farben, Listen und Links
 - Wer bannen darf, sieht im Infobereich eines Nutzers, ob er über IPv4 oder IPv6 verbunden ist, samt Adresse

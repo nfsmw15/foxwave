@@ -1,6 +1,7 @@
 //! Tauri client: owns the server connection and audio engine and mirrors the
 //! server state to the web UI through events.
 
+mod activity;
 mod channel_files;
 mod files;
 mod identities;
@@ -583,6 +584,10 @@ pub struct App {
     transfers: files::Transfers,
     /// Uploads and downloads of channel files.
     file_queue: channel_files::Queue,
+    /// Status text for what's running right now, shown instead of our own.
+    activity: Mutex<Option<String>>,
+    /// The settings for it changed.
+    activity_changed: tokio::sync::Notify,
     #[cfg(desktop)]
     updates: updates::Updates,
 }
@@ -720,6 +725,8 @@ impl App {
             hotkeys: Mutex::new(HashMap::new()),
             transfers: files::Transfers::default(),
             file_queue: channel_files::Queue::default(),
+            activity: Mutex::new(None),
+            activity_changed: tokio::sync::Notify::new(),
             #[cfg(desktop)]
             updates: updates::Updates::default(),
         })
@@ -1894,10 +1901,10 @@ impl App {
         // Every window shows the same settings.
         self.emit("settings", new.clone());
         if old.profile != new.profile {
-            let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
-            for tab in ids {
-                self.send_profile(tab, true);
-            }
+            self.send_profile_everywhere();
+        }
+        if old.activity != new.activity {
+            self.activity_changed.notify_one();
         }
         let devices_changed = old.input_device != new.input_device || old.output_device != new.output_device;
         let running = self.audio.lock().unwrap().is_some();
@@ -1909,10 +1916,29 @@ impl App {
         self.register_ptt()
     }
 
+    /// Shows a status for what's running, or our own again.
+    #[cfg(desktop)]
+    fn set_activity(&self, text: Option<String>) {
+        let old = std::mem::replace(&mut *self.activity.lock().unwrap(), text.clone());
+        if old != text {
+            self.send_profile_everywhere();
+        }
+    }
+
+    fn send_profile_everywhere(&self) {
+        let ids: Vec<TabId> = self.tabs.lock().unwrap().keys().copied().collect();
+        for tab in ids {
+            self.send_profile(tab, true);
+        }
+    }
+
     /// Tells a server our profile (after connecting, unless there is none,
     /// and whenever it changes).
     fn send_profile(&self, tab: TabId, changed: bool) {
-        let profile = self.settings.lock().unwrap().profile.clone();
+        let mut profile = self.settings.lock().unwrap().profile.clone();
+        if let Some(text) = self.activity.lock().unwrap().clone() {
+            profile.status = text;
+        }
         if (profile.is_empty() && !changed) || self.with_active(tab, |_| ()).is_none() {
             return;
         }
@@ -2624,6 +2650,8 @@ pub fn run() {
             }
             #[cfg(desktop)]
             tauri::async_runtime::spawn(updates::run(app.clone()));
+            #[cfg(desktop)]
+            tauri::async_runtime::spawn(activity::run(app.clone()));
             tauri::async_runtime::spawn(app.ticker());
             Ok(())
         })
@@ -2714,6 +2742,7 @@ pub fn run() {
             open_link,
             copy_text,
             audio_preview,
+            activity::running_programs,
             #[cfg(desktop)]
             updates::update_status,
             #[cfg(desktop)]

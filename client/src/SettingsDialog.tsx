@@ -3,6 +3,7 @@ import { api, errorText, type Device, type Settings, type TransmitMode } from ".
 import { Modal } from "./Dialogs";
 import { LevelMeter } from "./App";
 import { applyAppearance } from "./appearance";
+import { ActivitySection } from "./ActivitySection";
 import { IdentitiesSection } from "./Identities";
 
 const MODIFIER_CODES = new Set([
@@ -28,7 +29,7 @@ function accelerator(e: React.KeyboardEvent): string | null {
   return parts.join("+");
 }
 
-type Section = "audio" | "keys" | "look" | "notify" | "general" | "identities";
+type Section = "audio" | "keys" | "look" | "notify" | "activity" | "general" | "identities";
 
 export function SettingsDialog(p: {
   settings: Settings;
@@ -105,6 +106,7 @@ export function SettingsDialog(p: {
     ["keys", "Tastenkürzel"],
     ["look", "Darstellung"],
     ["notify", "Benachrichtigungen"],
+    ["activity", "Spielstatus"],
     ["general", "Allgemein"],
     ["identities", "Identitäten"],
   ];
@@ -356,6 +358,8 @@ export function SettingsDialog(p: {
           {section === "identities" && (
             <IdentitiesSection onDefaultChanged={(id) => set("default_identity", id)} />
           )}
+
+          {section === "activity" && <ActivitySection value={s.activity} onChange={(v) => set("activity", v)} />}
 
           {section === "general" && (
             <>

@@ -496,6 +496,18 @@ export interface Settings {
   /** While connected, favorites open in a new tab (else they replace the current server). */
   favorites_new_tab: boolean;
   check_updates: boolean;
+  activity: Activity;
+}
+
+/** Shows a running game or program instead of the own status. */
+export interface Activity {
+  enabled: boolean;
+  /** Text for games, "{spiel}" stands for the name. */
+  template: string;
+  /** The first running one counts; without a text the template is used. */
+  programs: { program: string; text: string }[];
+  /** Games that are never shown. */
+  hidden: string[];
 }
 
 export interface IdentityView {
@@ -719,6 +731,7 @@ export const api = {
   closeTab: (tab: number) => invoke<void>("close_tab", { tab }),
   tabSnapshot: (tab: number) => invoke<Snapshot>("tab_snapshot", { tab }),
   listDevices: () => invoke<{ inputs: Device[]; outputs: Device[] }>("list_devices"),
+  runningPrograms: () => invoke<{ game: string | null; programs: string[] }>("running_programs"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   connect: (
     address: string,

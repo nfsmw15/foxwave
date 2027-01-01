@@ -80,6 +80,8 @@ pub struct Settings {
     pub favorites_new_tab: bool,
     /// Ask GitHub once a day whether there is a new version.
     pub check_updates: bool,
+    /// Status from games and programs.
+    pub activity: Activity,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -97,6 +99,41 @@ pub struct Profile {
     pub about: String,
     /// PNG or JPEG, base64.
     pub avatar: Option<String>,
+}
+
+/// Stands for the game in the template.
+pub const GAME_PLACEHOLDER: &str = "{spiel}";
+
+/// Shows what's running instead of the own status.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Activity {
+    pub enabled: bool,
+    /// Text for games, with `{spiel}` for the name.
+    pub template: String,
+    /// Programs with a text of their own, the first running one counts.
+    pub programs: Vec<ActivityProgram>,
+    /// Games (by name) that are never shown.
+    pub hidden: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityProgram {
+    pub program: String,
+    /// Empty: the template with the program's name.
+    pub text: String,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            template: format!("Spielt {GAME_PLACEHOLDER}"),
+            programs: Vec::new(),
+            hidden: Vec::new(),
+        }
+    }
 }
 
 impl Profile {
@@ -138,6 +175,7 @@ impl Default for Settings {
             default_identity: "standard".into(),
             favorites_new_tab: true,
             check_updates: true,
+            activity: Activity::default(),
         }
     }
 }
