@@ -374,6 +374,14 @@ export function SettingsDialog(p: {
               <label className="check">
                 <input
                   type="checkbox"
+                  checked={s.hide_from_taskbar}
+                  onChange={(e) => set("hide_from_taskbar", e.target.checked)}
+                />
+                Nicht in der Taskleiste anzeigen, nur als Symbol bei der Uhr (auch bei offenem Fenster)
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
                   checked={s.hear_background}
                   onChange={(e) => set("hear_background", e.target.checked)}
                 />

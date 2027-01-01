@@ -478,6 +478,8 @@ export interface Settings {
   sounds_enabled: boolean;
   sounds_volume: number;
   close_to_tray: boolean;
+  /** No taskbar button, only the icon next to the clock. */
+  hide_from_taskbar: boolean;
   local_mutes: string[];
   /** Favorites folders in their order (also empty ones). */
   bookmark_folders: string[];

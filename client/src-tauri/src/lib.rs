@@ -1903,6 +1903,12 @@ impl App {
         if old.profile != new.profile {
             self.send_profile_everywhere();
         }
+        #[cfg(desktop)]
+        if old.hide_from_taskbar != new.hide_from_taskbar {
+            if let Some(main) = self.handle.get_webview_window("main") {
+                let _ = main.set_skip_taskbar(self.skip_taskbar());
+            }
+        }
         if old.activity != new.activity {
             self.activity_changed.notify_one();
         }
@@ -1914,6 +1920,18 @@ impl App {
             audio.apply(&new.audio());
         }
         self.register_ptt()
+    }
+
+    /// Whether our windows stay out of the taskbar. Never without a tray
+    /// icon: there would be no way back to them.
+    #[cfg(desktop)]
+    fn skip_taskbar(&self) -> bool {
+        // On Linux the fallback tray claims to work even if nothing shows it.
+        #[cfg(target_os = "linux")]
+        let tray = self.sni.lock().unwrap().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let tray = self.tray_ok.load(Ordering::Relaxed);
+        tray && self.settings.lock().unwrap().hide_from_taskbar
     }
 
     /// Shows a status for what's running, or our own again.
@@ -2428,7 +2446,7 @@ async fn open_window(app: AppState<'_>, kind: String, params: Option<String>) ->
     }
     #[cfg(desktop)]
     if let Some(main) = app.handle.get_webview_window("main") {
-        builder = builder.parent(&main).map_err(|e| e.to_string())?;
+        builder = builder.parent(&main).map_err(|e| e.to_string())?.skip_taskbar(app.skip_taskbar());
     }
     let dialog = builder.build().map_err(|e| e.to_string())?;
     #[cfg(desktop)]
@@ -2469,6 +2487,8 @@ fn centered_within(pos: i32, size: i32, want: i32, area_pos: i32, area_size: i32
 #[tauri::command]
 fn show_window(window: tauri::WebviewWindow) {
     let _ = window.show();
+    #[cfg(desktop)]
+    keep_off_taskbar(&window);
     let _ = window.set_focus();
 }
 
@@ -2496,7 +2516,17 @@ pub(crate) fn show_main_window(handle: &AppHandle) {
     if let Some(w) = handle.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
+        #[cfg(desktop)]
+        keep_off_taskbar(&w);
         let _ = w.set_focus();
+    }
+}
+
+/// Windows adds the taskbar button again whenever a window appears.
+#[cfg(desktop)]
+fn keep_off_taskbar(window: &tauri::WebviewWindow) {
+    if window.state::<Arc<App>>().skip_taskbar() {
+        let _ = window.set_skip_taskbar(true);
     }
 }
 
@@ -2649,6 +2679,10 @@ pub fn run() {
                 }
             }
             #[cfg(desktop)]
+            if let Some(main) = tauri_app.get_webview_window("main") {
+                keep_off_taskbar(&main);
+            }
+            #[cfg(desktop)]
             tauri::async_runtime::spawn(updates::run(app.clone()));
             #[cfg(desktop)]
             tauri::async_runtime::spawn(activity::run(app.clone()));
@@ -2683,6 +2717,15 @@ pub fn run() {
                 if *focused {
                     app.update_tray(|s| s.unread = false);
                 }
+            }
+            // Without a taskbar button a minimized window would be left as a
+            // stub above the taskbar: it goes to the tray instead.
+            #[cfg(windows)]
+            if matches!(event, tauri::WindowEvent::Resized(_))
+                && window.is_minimized().unwrap_or(false)
+                && window.state::<Arc<App>>().skip_taskbar()
+            {
+                let _ = window.hide();
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.state::<Arc<App>>();

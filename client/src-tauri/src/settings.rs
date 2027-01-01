@@ -56,6 +56,8 @@ pub struct Settings {
     pub sounds_volume: f32,
     /// Closing the window keeps the client running in the tray.
     pub close_to_tray: bool,
+    /// No taskbar button, only the tray icon.
+    pub hide_from_taskbar: bool,
     /// Users (by uid) we don't want to hear, independent of the server.
     pub local_mutes: HashSet<String>,
     /// Favorites folders in their order (also empty ones).
@@ -165,6 +167,7 @@ impl Default for Settings {
             sounds_enabled: true,
             sounds_volume: 0.5,
             close_to_tray: true,
+            hide_from_taskbar: false,
             local_mutes: HashSet::new(),
             bookmark_folders: Vec::new(),
             profile: Profile::default(),
