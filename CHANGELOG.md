@@ -5,6 +5,7 @@ Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client
 ## 1.0.0-beta.6 (noch nicht veröffentlicht)
 
 - Rechtsklick auf die freie Fläche unter den Kanälen öffnet das Server-Menü, „Kanal erstellen …“ steht dort ganz oben
+- Infobereich: schlichte Symbole statt großer Knöpfe. Die Kanalbeschreibung lässt sich auch per Rechtsklick auf den Kanal öffnen
 - IPv6-Adressen in eckigen Klammern gehen auch ohne Port
 
 ## 1.0.0-beta.5 (1. Januar 2027) · Protokoll 22

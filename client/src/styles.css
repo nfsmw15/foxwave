@@ -1882,8 +1882,25 @@ fieldset {
 }
 .info-buttons {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 2px;
+}
+.info-buttons > button:not(.info-tool) {
+  margin-right: 8px;
+}
+.info-tool {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+.info-tool:hover {
+  background: var(--panel-2);
+  color: var(--text);
 }
 .info-facts {
   margin: 12px 0;

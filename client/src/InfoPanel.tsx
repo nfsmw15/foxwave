@@ -11,7 +11,7 @@ import {
   type ClientInfo,
   type Snapshot,
 } from "./api";
-import { AvatarView, IconView } from "./icons";
+import { AvatarView, IconView, ToolIcon, type ToolIconName } from "./icons";
 import { Markup } from "./markup";
 
 export type Selection = { kind: "server" } | { kind: "channel"; id: number } | { kind: "client"; id: number };
@@ -59,6 +59,15 @@ function Panel(p: { icon: ReactNode; title: string; sub?: string; facts: (string
   );
 }
 
+/** Quiet on purpose: what the panel is about are the infos. */
+function Tool(p: { icon: ToolIconName; label: string; onClick: () => void }) {
+  return (
+    <button className="info-tool" title={p.label} aria-label={p.label} onClick={p.onClick}>
+      <ToolIcon name={p.icon} />
+    </button>
+  );
+}
+
 const users = (n: number) => (n === 1 ? "1 Nutzer" : `${n} Nutzer`);
 
 export function InfoPanel(p: Props) {
@@ -102,9 +111,9 @@ export function InfoPanel(p: Props) {
         ]}
         buttons={
           c.id === snap.my_id ? (
-            <button onClick={p.onEditProfile}>Profil bearbeiten …</button>
+            <Tool icon="edit" label="Profil bearbeiten …" onClick={p.onEditProfile} />
           ) : (
-            <button onClick={() => p.onMessage(c)}>Nachricht</button>
+            <Tool icon="message" label="Private Nachricht" onClick={() => p.onMessage(c)} />
           )
         }
       >
@@ -141,11 +150,11 @@ export function InfoPanel(p: Props) {
       buttons={
         <>
           {mine !== ch.id && <button onClick={() => p.onJoin(ch)}>Betreten</button>}
-          {snap.channel_files && here.browse_files && <button onClick={() => p.onFiles(ch)}>Dateien …</button>}
+          {snap.channel_files && here.browse_files && <Tool icon="files" label="Dateien …" onClick={() => p.onFiles(ch)} />}
           {here.edit_channel && (
             <>
-              <button onClick={() => p.onDescribe(ch)}>Beschreibung …</button>
-              <button onClick={() => p.onEdit(ch)}>Bearbeiten …</button>
+              <Tool icon="text" label="Beschreibung …" onClick={() => p.onDescribe(ch)} />
+              <Tool icon="settings" label="Kanal bearbeiten …" onClick={() => p.onEdit(ch)} />
             </>
           )}
         </>

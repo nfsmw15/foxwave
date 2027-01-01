@@ -453,10 +453,10 @@ export default function App() {
     if (here.create_channel || here.create_temporary_channel)
       items.push({ label: "Unterkanal erstellen …", action: () => openWindow("channel", { parent: ch.id }) });
     if (here.edit_channel)
-      items.push({
-        label: "Bearbeiten …",
-        action: () => openWindow("channel", { parent: ch.parent, edit: ch.id }),
-      });
+      items.push(
+        { label: "Beschreibung …", action: () => openWindow("description", { channel: ch.id }) },
+        { label: "Bearbeiten …", action: () => openWindow("channel", { parent: ch.parent, edit: ch.id }) },
+      );
     if (here.delete_channel)
       items.push({
         label: "Löschen",
