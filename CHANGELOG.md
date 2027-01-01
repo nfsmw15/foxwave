@@ -12,7 +12,7 @@ Passt zu Clients und Servern ab beta.5, es muss nicht alles gleichzeitig aktuali
 - Infobereich: schlichte Symbole statt großer Knöpfe. Die Kanalbeschreibung lässt sich auch per Rechtsklick auf den Kanal öffnen
 - „Über mich“ im Profil hat denselben Editor wie die Kanalbeschreibung, mit Farben, Listen und Links
 - Wer bannen darf, sieht im Infobereich eines Nutzers, ob er über IPv4 oder IPv6 verbunden ist, samt Adresse
-- Foxwave lässt sich aus der Taskleiste ausblenden (Einstellungen → Allgemein), dann ist es nur noch als Symbol bei der Uhr zu sehen
+- Foxwave lässt sich aus der Taskleiste ausblenden (Einstellungen → Allgemein), dann ist es nur noch im Systembereich neben der Uhr zu sehen
 - Im Fenster „Mit Server verbinden“ verbindet ein Doppelklick auf einen gespeicherten Server sofort
 - Trenner können nicht mehr temporär sein. Wer nur temporäre Kanäle erstellen darf, bekommt die Auswahl „Trenner“ nicht mehr angezeigt
 - IPv6-Adressen in eckigen Klammern gehen auch ohne Port

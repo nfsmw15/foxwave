@@ -369,7 +369,7 @@ export function SettingsDialog(p: {
                   checked={s.close_to_tray}
                   onChange={(e) => set("close_to_tray", e.target.checked)}
                 />
-                Beim Schließen im Systembereich weiterlaufen (Beenden über das Tray-Symbol)
+                Beim Schließen im Systembereich neben der Uhr weiterlaufen (beenden mit Rechtsklick auf das Symbol)
               </label>
               <label className="check">
                 <input
@@ -377,7 +377,7 @@ export function SettingsDialog(p: {
                   checked={s.hide_from_taskbar}
                   onChange={(e) => set("hide_from_taskbar", e.target.checked)}
                 />
-                Nicht in der Taskleiste anzeigen, nur als Symbol bei der Uhr (auch bei offenem Fenster)
+                Nur im Systembereich anzeigen, nicht in der Taskleiste
               </label>
               <label className="check">
                 <input
