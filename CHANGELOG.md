@@ -2,6 +2,12 @@
 
 Das Neueste steht oben. „Protokoll“ nennt die Version der Verbindung: Client und Server müssen dieselbe haben.
 
+## 1.0.0-beta.7 (2. Januar 2027) · Protokoll 23
+
+Client und Server müssen gemeinsam auf beta.7 aktualisiert werden; beta.6 und älter (Protokoll 22) passen nicht mehr dazu. **Das ist der letzte Pflicht-Gleichschritt:** Ab beta.7 können sich neuere und ältere Versionen miteinander verbinden — es fehlen dann nur die jeweils neueren Funktionen. So lässt sich künftig etwa der eigene Server aktualisieren, ohne dass alle Clients sofort nachziehen müssen. Der Datenordner muss diesmal nicht gesichert werden, an der Datenbank ändert sich nichts.
+
+- **Versionen müssen nicht mehr exakt übereinstimmen.** Beim Verbinden handeln Server und Client aus, was beide beherrschen. Kennt eine Seite eine neuere Nachricht noch nicht, überspringt sie sie, statt die Verbindung abzubrechen. Unter der Haube; im Alltag merkt man nur, dass ein Update nicht mehr alle auf einmal zwingt
+
 ## 1.0.0-beta.6 (2. Januar 2027) · Protokoll 22
 
 Passt zu Clients und Servern ab beta.5, es muss nicht alles gleichzeitig aktualisiert werden. Vor dem Server-Update den Datenordner sichern: Ältere Server öffnen die Datenbank danach nicht mehr.

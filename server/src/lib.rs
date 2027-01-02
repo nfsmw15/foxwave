@@ -749,14 +749,22 @@ async fn handle_connection(
     let downloads = Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_PER_CLIENT));
 
     let result = loop {
-        let msg = match read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await {
-            Ok(body) => decode::<ClientMsg>(&body),
+        let body = match read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await {
+            Ok(body) => body,
             Err(e) => break e,
         };
-        let msg = match msg {
+        let msg = match decode::<ClientMsg>(&body) {
             Ok(msg) => msg,
-            // Malformed input is a broken or hostile client; drop it.
-            Err(e) => break e,
+            Err(e) => {
+                // A newer client may send a message this build doesn't know yet
+                // (its variant index is past our end). That is not an error: skip
+                // it and carry on. Anything within our range that fails to decode
+                // is a broken or hostile client; drop it.
+                if variant_index(&body).is_some_and(|v| v >= CLIENT_MSG_VARIANTS) {
+                    continue;
+                }
+                break e;
+            }
         };
         if is_instance_request(&msg) {
             if !vs.state.lock().admit(id) {
@@ -1081,11 +1089,14 @@ async fn handshake(incoming: quinn::Incoming, ip: IpAddr, shared: &Shared) -> an
 
     let body = read_frame_bytes(&mut recv, MAX_CLIENT_FRAME_LEN).await?;
     match hello_version(&body) {
-        Some(PROTOCOL_VERSION) => {}
+        // From MIN_PROTOCOL_VERSION up, the client negotiates capabilities and
+        // its protocol is an append-only superset of ours: we admit it even if
+        // it is newer than us (we simply ignore what we don't know), and speak
+        // our own level. Older clients predate this and stay a hard cut.
+        Some(v) if v >= MIN_PROTOCOL_VERSION => {}
         Some(v) => {
             // Clients read the server's number from this text, keep its start.
-            let old = if v < PROTOCOL_VERSION { "Client" } else { "Server" };
-            let message = format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den {old} aktualisieren.");
+            let message = format!("Server spricht Protokoll {PROTOCOL_VERSION}, Client {v}. Bitte den Client aktualisieren.");
             reject(&mut send, ErrorCode::VersionMismatch, message).await.ok();
             return Ok(None);
         }

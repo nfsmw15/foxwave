@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "foxwave-audio"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "foxwave-client"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "foxwave-client-core"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "foxwave-protocol"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 dependencies = [
  "bytes",
  "postcard",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "foxwave-server"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 dependencies = [
  "anyhow",
  "argon2",

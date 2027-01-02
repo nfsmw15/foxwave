@@ -1032,6 +1032,8 @@ impl State {
             channel_groups: self.db.channel_groups.values().cloned().collect(),
             default_channel_group: self.db.default_channel_group,
             my_channel_groups,
+            server_protocol: PROTOCOL_VERSION,
+            capabilities: Capabilities::ALL,
         };
         Ok((id, welcome))
     }

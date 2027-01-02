@@ -3,7 +3,7 @@ resolver = "2"
 members = ["shared/protocol", "server", "shared/client-core", "shared/audio", "client/src-tauri"]
 
 [workspace.package]
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/nfsmw15/foxwave"

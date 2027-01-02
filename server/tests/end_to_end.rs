@@ -3514,12 +3514,15 @@ async fn a_dead_address_does_not_hold_up_the_next() {
     assert_eq!(found.expect("waits for the dead address").unwrap(), server.fingerprint);
 }
 
-/// The server's refusal must say which side is too old, in the form clients
-/// read the server's protocol number from.
+/// Clients older than the negotiation minimum are a hard cut and get a refusal
+/// that names the server's protocol number. A client from a newer protocol is
+/// an append-only superset, so the version gate admits it (capability
+/// negotiation then hides what the server doesn't know); it is stopped only by
+/// the ordinary checks, never by a version mismatch.
 #[tokio::test]
-async fn other_protocol_versions_are_told_who_has_to_update() {
+async fn old_clients_are_refused_but_newer_ones_get_in() {
     let s = start_server().await;
-    for (version, who) in [(PROTOCOL_VERSION - 1, "Client"), (PROTOCOL_VERSION + 1, "Server")] {
+    async fn ask(s: &TestServer, version: u32) -> ServerMsg {
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         ep.set_default_client_config(accept_pinned(&s.fingerprint));
         let conn = ep.connect(s.addr.parse().unwrap(), SERVER_NAME).unwrap().await.unwrap();
@@ -3532,15 +3535,93 @@ async fn other_protocol_versions_are_told_who_has_to_update() {
             server_password: None,
             vserver: String::new(),
             invite: None,
+            capabilities: Capabilities::ALL,
         };
         write_frame(&mut send, &hello).await.unwrap();
-        let answer = timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap();
-        let ServerMsg::Error { code: ErrorCode::VersionMismatch, message } = answer else {
-            panic!("unexpected answer: {answer:?}");
-        };
-        assert!(message.starts_with(&format!("Server spricht Protokoll {PROTOCOL_VERSION}, ")), "{message}");
-        assert!(message.ends_with(&format!("Bitte den {who} aktualisieren.")), "{message}");
+        timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap()
     }
+
+    // Below the minimum: refused, with the upgrade message clients parse.
+    let answer = ask(&s, MIN_PROTOCOL_VERSION - 1).await;
+    let ServerMsg::Error { code: ErrorCode::VersionMismatch, message } = answer else {
+        panic!("too-old client should get VersionMismatch: {answer:?}");
+    };
+    assert!(message.starts_with(&format!("Server spricht Protokoll {PROTOCOL_VERSION}, ")), "{message}");
+    assert!(message.ends_with("Bitte den Client aktualisieren."), "{message}");
+
+    // From the future: admitted at the version gate. It is stopped next by the
+    // security-level check (the forged key can't meet it), not by the version.
+    let answer = ask(&s, PROTOCOL_VERSION + 5).await;
+    assert!(
+        !matches!(answer, ServerMsg::Error { code: ErrorCode::VersionMismatch, .. }),
+        "a newer client must pass the version gate, got: {answer:?}"
+    );
+}
+
+/// The whole point of the capability window, end to end: a client from a future
+/// protocol — a higher version, and a message whose variant this server has
+/// never seen — is served like anyone else. The server admits it, skips the
+/// unknown message instead of dropping the connection, and still answers the
+/// messages it does know.
+#[tokio::test]
+async fn a_future_client_is_served_and_unknown_messages_skipped() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let s = start_server().await;
+    let id = test_identity(); // meets TEST_LEVEL, so the proof-of-work passes
+    let key = SigningKey::from_bytes(&id.secret());
+
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(accept_pinned(&s.fingerprint));
+    let conn = ep.connect(s.addr.parse().unwrap(), SERVER_NAME).unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+    // A Hello from a protocol well past ours.
+    let hello = ClientMsg::Hello {
+        version: PROTOCOL_VERSION + 9,
+        nickname: "zukunft".into(),
+        public_key: id.public_key(),
+        pow_counter: id.counter(),
+        server_password: None,
+        vserver: String::new(),
+        invite: None,
+        capabilities: Capabilities::ALL,
+    };
+    write_frame(&mut send, &hello).await.unwrap();
+
+    // Challenge / Auth, signed with the same identity.
+    let ServerMsg::Challenge { nonce } =
+        timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap()
+    else {
+        panic!("expected a challenge for the future client");
+    };
+    let mut binding = [0u8; 32];
+    conn.export_keying_material(&mut binding, AUTH_EXPORTER_LABEL, b"").unwrap();
+    let signature = key.sign(&auth_message(&nonce, &binding)).to_bytes().to_vec();
+    write_frame(&mut send, &ClientMsg::Auth { signature }).await.unwrap();
+
+    // Admitted: the newer client gets a Welcome like anyone else.
+    let welcome = timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap();
+    assert!(matches!(welcome, ServerMsg::Welcome(_)), "future client should be welcomed, got {welcome:?}");
+
+    // A message from a variant this build doesn't know (index one past its end).
+    // The server must skip it, not drop the connection.
+    let unknown = [CLIENT_MSG_VARIANTS as u8];
+    send.write_all(&(unknown.len() as u32).to_be_bytes()).await.unwrap();
+    send.write_all(&unknown).await.unwrap();
+
+    // A message it does know still gets through and is answered.
+    write_frame(&mut send, &ClientMsg::Ping { nonce: 777 }).await.unwrap();
+    let mut pong = None;
+    for _ in 0..12 {
+        match timeout(Duration::from_secs(5), read_frame::<_, ServerMsg>(&mut recv)).await.unwrap().unwrap() {
+            ServerMsg::Pong { nonce } => {
+                pong = Some(nonce);
+                break;
+            }
+            _ => {} // history and other frames may arrive first; look past them
+        }
+    }
+    assert_eq!(pong, Some(777), "server kept serving the known Ping after skipping the unknown message");
 }
 
 /// Temporary channels below other people's channels are a right of their own.

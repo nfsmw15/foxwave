@@ -316,6 +316,7 @@ async fn connect_once(
             server_password: server_password.filter(|p| !p.is_empty()).map(str::to_string),
             vserver: vserver.to_string(),
             invite: invite.filter(|t| !t.is_empty()).map(str::to_string),
+            capabilities: Capabilities::ALL,
         },
     )
     .await
@@ -353,22 +354,34 @@ async fn connect_once(
     let reader_events = event_tx.clone();
     let reader_conn = conn.clone();
     tokio::spawn(async move {
+        // Turns a read/decode failure into the reason shown to the user.
+        let reason_for = |e: FrameError| match reader_conn.close_reason() {
+            // Shown to the user without quinn's wording around it.
+            Some(quinn::ConnectionError::ApplicationClosed(c)) if c.reason == SERVER_STOPPING.as_bytes() => {
+                SERVER_STOPPING.to_string()
+            }
+            Some(r) => r.to_string(),
+            None => e.to_string(),
+        };
         let reason = loop {
-            match read_frame::<_, ServerMsg>(&mut recv).await {
+            let body = match read_frame_bytes(&mut recv, MAX_FRAME_LEN).await {
+                Ok(body) => body,
+                Err(e) => break reason_for(e),
+            };
+            match decode::<ServerMsg>(&body) {
                 Ok(msg) => {
                     if reader_events.send(Event::Message(msg)).await.is_err() {
                         return;
                     }
                 }
                 Err(e) => {
-                    break match reader_conn.close_reason() {
-                        // Shown to the user without quinn's wording around it.
-                        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.reason == SERVER_STOPPING.as_bytes() => {
-                            SERVER_STOPPING.to_string()
-                        }
-                        Some(r) => r.to_string(),
-                        None => e.to_string(),
+                    // A newer server may send a message this build doesn't know
+                    // yet (variant index past our end); skip it and read on.
+                    // Anything else is a corrupt frame and ends the connection.
+                    if variant_index(&body).is_some_and(|v| v >= SERVER_MSG_VARIANTS) {
+                        continue;
                     }
+                    break reason_for(e);
                 }
             }
         };

@@ -8,10 +8,71 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
+/// Oldest protocol a peer may speak and still be let in. From this version on,
+/// client and server negotiate capabilities (see [`Capabilities`]) instead of
+/// demanding an exact match, so newer and older peers connect and only miss
+/// each other's newer features. Version 22 and below are a hard cut: they
+/// predate this negotiation and cannot be admitted.
+///
+/// The rules that keep this working (never relax them):
+///   * A shipped `ClientMsg`/`ServerMsg` variant is frozen: never change its
+///     fields. A new message is a new variant, appended at the END (postcard
+///     numbers variants by order; a reordering would reinterpret old bytes).
+///     A peer that meets a variant it doesn't know skips it (see
+///     [`variant_index`]) instead of dropping the connection.
+///   * The handshake messages `Hello` and `Welcome` may grow: append a field
+///     at the end. postcard ignores trailing bytes, so an older reader drops
+///     the new field; a newer reader must treat a missing trailing field as
+///     "feature absent" (decode the known prefix, default the rest).
+///   * New permission bits are always fine: `Permissions` stays a `u64`.
+pub const MIN_PROTOCOL_VERSION: u32 = 23;
 /// ALPN stays fixed across protocol versions so old clients still reach the
 /// version check and get a readable error instead of a TLS failure.
 pub const ALPN: &[u8] = b"voicechat/1";
+
+/// Number of `ClientMsg` variants this build knows; a frame whose variant
+/// index is at least this comes from a newer peer and is skipped, not treated
+/// as corrupt. Update it (and the same for [`SERVER_MSG_VARIANTS`]) whenever a
+/// variant is appended.
+pub const CLIENT_MSG_VARIANTS: u32 = 68;
+/// Number of `ServerMsg` variants this build knows; see [`CLIENT_MSG_VARIANTS`].
+pub const SERVER_MSG_VARIANTS: u32 = 48;
+
+/// The enum variant index an encoded `ClientMsg`/`ServerMsg` frame would decode
+/// to, read without decoding the rest (postcard puts the variant index first
+/// as a varint). Used to tell a message from a newer peer (index at or beyond
+/// what this build knows) from a genuinely corrupt one.
+pub fn variant_index(body: &[u8]) -> Option<u32> {
+    postcard::take_from_bytes::<u32>(body).ok().map(|(v, _)| v)
+}
+
+/// Optional features a peer supports, exchanged in [`Hello`] and [`Welcome`].
+/// Each side uses only the intersection, so a feature is active for a
+/// connection only if both ends have its bit. New bits are appended over time;
+/// an unknown bit from a newer peer is simply ignored, which is why a plain
+/// `u64` is enough and never needs a layout change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities(pub u64);
+
+impl Capabilities {
+    /// No optional features. A peer that sends this (or none at all) gets the
+    /// frozen base protocol every version 23+ peer supports.
+    pub const NONE: Self = Self(0);
+
+    /// Everything this build knows; sent to the peer so it learns our side.
+    pub const ALL: Self = Self(0);
+
+    /// Whether every bit in `other` is set here.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The features both sides support.
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
 /// Deliberately not 9987, which TeamSpeak uses.
 /// Why a stopping server closes the connection.
 pub const SERVER_STOPPING: &str = "Server wird beendet";
@@ -479,6 +540,9 @@ pub enum ClientMsg {
         vserver: String,
         /// Invite token from an invite link; replaces the server password.
         invite: Option<String>,
+        /// Optional features the client supports (appended in protocol 23;
+        /// older clients are a hard cut and never reach here).
+        capabilities: Capabilities,
     },
     Auth {
         signature: Vec<u8>,
@@ -1196,6 +1260,12 @@ pub struct Welcome {
     /// Our own channel group assignments: (channel, group). They also apply
     /// to subchannels without an assignment of their own.
     pub my_channel_groups: Vec<(ChannelId, GroupId)>,
+    /// The server's protocol number, so the client can compare numerically
+    /// instead of parsing it from an error string (appended in protocol 23).
+    pub server_protocol: u32,
+    /// Optional features the server supports; the client uses only the
+    /// intersection with its own (appended in protocol 23).
+    pub capabilities: Capabilities,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1610,6 +1680,7 @@ mod tests {
             server_password: None,
             vserver: String::new(),
             invite: None,
+            capabilities: Capabilities::ALL,
         };
         assert_eq!(hello_version(&postcard::to_stdvec(&hello).unwrap()), Some(PROTOCOL_VERSION));
         // A version-1 Hello had only (version, nickname, public_key).
@@ -1621,6 +1692,54 @@ mod tests {
         assert_eq!(hello_version(&postcard::to_stdvec(&old).unwrap()), Some(1));
         let ping = ClientMsg::Ping { nonce: 1 };
         assert_eq!(hello_version(&postcard::to_stdvec(&ping).unwrap()), None);
+    }
+
+    #[test]
+    fn variant_index_spots_a_future_message() {
+        // A known message's index is below the count we maintain, and it decodes.
+        let known = postcard::to_stdvec(&ClientMsg::Auth { signature: vec![1, 2] }).unwrap();
+        assert!(variant_index(&known).unwrap() < CLIENT_MSG_VARIANTS);
+        assert!(decode::<ClientMsg>(&known).is_ok());
+        // A newer peer sends a variant one past the end of our enum. postcard
+        // writes the discriminant as a leading varint (68 fits in one byte), so
+        // we can forge such a frame: the index says "future", and decoding it
+        // as a ClientMsg fails — which is exactly how the loop tells a message
+        // to skip from one that is corrupt.
+        assert!(CLIENT_MSG_VARIANTS < 128);
+        let future = vec![CLIENT_MSG_VARIANTS as u8, 0, 0, 0];
+        assert_eq!(variant_index(&future), Some(CLIENT_MSG_VARIANTS));
+        assert!(variant_index(&future).unwrap() >= CLIENT_MSG_VARIANTS);
+        assert!(decode::<ClientMsg>(&future).is_err());
+    }
+
+    #[test]
+    fn capabilities_intersect_to_the_common_set() {
+        let a = Capabilities(0b1011);
+        let b = Capabilities(0b0110);
+        assert_eq!(a.intersect(b), Capabilities(0b0010));
+        assert!(a.contains(Capabilities(0b0001)));
+        assert!(!a.contains(Capabilities(0b0100)));
+        // An unknown future bit in the peer's set is simply not in the common set.
+        assert_eq!(Capabilities(0b0001).intersect(Capabilities(1 << 40)), Capabilities::NONE);
+    }
+
+    #[test]
+    fn an_old_reader_ignores_an_appended_handshake_field() {
+        // postcard ignores trailing bytes: a reader that predates an appended
+        // field still decodes the message and just misses the new field. This
+        // is what lets Hello/Welcome grow without breaking older 23+ peers.
+        #[derive(Serialize)]
+        struct NewWelcomeTail {
+            your_id: ClientId,
+            extra_future_field: u64,
+        }
+        #[derive(Deserialize)]
+        struct OldWelcomeHead {
+            your_id: ClientId,
+        }
+        let bytes = postcard::to_stdvec(&NewWelcomeTail { your_id: 7, extra_future_field: 99 }).unwrap();
+        let head: OldWelcomeHead = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(head.your_id, 7);
     }
 
     #[test]
@@ -1724,6 +1843,8 @@ mod tests {
                 .collect(),
             default_channel_group: 3,
             my_channel_groups: (0..MAX_CONFIGURABLE_CHANNELS as u32).map(|c| (c, u32::MAX)).collect(),
+            server_protocol: PROTOCOL_VERSION,
+            capabilities: Capabilities::ALL,
             your_id: 1,
             instance_admin: true,
             server: ServerInfo {
